@@ -12,6 +12,7 @@ token.json
 
 # Python
 venv/
+.venv/
 __pycache__/
 *.pyc
 
