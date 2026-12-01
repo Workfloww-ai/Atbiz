@@ -14,8 +14,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "AT BiZ | Enterprise Workforce & Recruitment Platform",
-  description: "Automated Resume Desk, Multi-Tenant Operations & Workforce Management",
+  title: "Lucid Intelligence | Enterprise Recruitment Platform",
+  description: "Lucid Intelligence Enterprise Recruitment & Operations Platform for AT BiZ",
 };
 
 export default function RootLayout({
