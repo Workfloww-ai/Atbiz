@@ -52,8 +52,9 @@ interface ClientOption {
 const AVAILABLE_MODULES = [
   { id: "resume_desk", name: "Resume Desk", desc: "Resume intake, search & digital filters" },
   { id: "pipeline", name: "Pipeline", desc: "Recruitment stages & Kanban board" },
+  { id: "offers", name: "Offer Management", desc: "Offer templates, PDF generation & dispatch" },
   { id: "attendance", name: "Attendance", desc: "Shift logs, biometrics & site muster" },
-  { id: "onboarding", name: "Onboarding", desc: "Offer letters & document verification" },
+  { id: "onboarding", name: "Onboarding", desc: "Offer acceptance & document verification" },
   { id: "employees", name: "Employees", desc: "Active workforce & site allocations" },
   { id: "mis", name: "MIS & Reports", desc: "Analytics & operational reporting" },
 ];
@@ -438,10 +439,7 @@ export default function TeamPage() {
                 <Building2 className="w-4 h-4 text-white" />
               </div>
               <div className="hidden sm:block">
-                <span className="font-bold text-sm text-slate-900 tracking-tight">Lucid Intelligence</span>
-                <span className="text-[10px] uppercase font-semibold ml-2 px-1.5 py-0.2 bg-slate-100 text-slate-700 border border-slate-200 rounded">
-                  Client: AT BiZ
-                </span>
+                <span className="font-bold text-sm text-slate-900 tracking-tight">Kreww</span>
               </div>
             </Link>
 
@@ -454,6 +452,12 @@ export default function TeamPage() {
                 className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
               >
                 Resume Desk
+              </Link>
+              <Link
+                href="/offers"
+                className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
+              >
+                Offers
               </Link>
               <span className="px-2.5 py-1 text-xs font-semibold text-slate-900 bg-slate-100 rounded-md">
                 Team Management
@@ -950,16 +954,15 @@ export default function TeamPage() {
                         <div
                           key={mod.id}
                           onClick={() => toggleInviteModule(mod.id)}
-                          className={`p-2.5 rounded-lg border text-xs cursor-pointer transition flex items-start gap-2.5 ${
-                            isChecked
+                          className={`p-2.5 rounded-lg border text-xs cursor-pointer transition flex items-start gap-2.5 ${isChecked
                               ? "bg-slate-50 border-slate-900 text-slate-900"
                               : "border-slate-200 text-slate-600 hover:bg-slate-50/50"
-                          }`}
+                            }`}
                         >
                           <input
                             type="checkbox"
                             checked={isChecked}
-                            onChange={() => {}}
+                            onChange={() => { }}
                             className="mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
                           />
                           <div>
@@ -991,9 +994,8 @@ export default function TeamPage() {
                         return (
                           <label
                             key={c.id}
-                            className={`flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs cursor-pointer transition ${
-                              isChecked ? "bg-slate-100 font-semibold text-slate-900" : "text-slate-700 hover:bg-slate-50"
-                            }`}
+                            className={`flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs cursor-pointer transition ${isChecked ? "bg-slate-100 font-semibold text-slate-900" : "text-slate-700 hover:bg-slate-50"
+                              }`}
                           >
                             <input
                               type="checkbox"
@@ -1110,9 +1112,8 @@ export default function TeamPage() {
                     return (
                       <label
                         key={mod.id}
-                        className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs cursor-pointer transition ${
-                          isChecked ? "bg-slate-50 border-slate-900 font-semibold text-slate-900" : "border-slate-200 text-slate-600"
-                        }`}
+                        className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs cursor-pointer transition ${isChecked ? "bg-slate-50 border-slate-900 font-semibold text-slate-900" : "border-slate-200 text-slate-600"
+                          }`}
                       >
                         <input
                           type="checkbox"
@@ -1135,9 +1136,8 @@ export default function TeamPage() {
                     return (
                       <label
                         key={c.id}
-                        className={`flex items-center gap-2 px-2 py-1 rounded text-xs cursor-pointer ${
-                          isChecked ? "bg-slate-100 font-semibold text-slate-900" : "text-slate-700 hover:bg-slate-50"
-                        }`}
+                        className={`flex items-center gap-2 px-2 py-1 rounded text-xs cursor-pointer ${isChecked ? "bg-slate-100 font-semibold text-slate-900" : "text-slate-700 hover:bg-slate-50"
+                          }`}
                       >
                         <input
                           type="checkbox"

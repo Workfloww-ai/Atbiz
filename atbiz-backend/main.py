@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers import ingest, candidates, whatsapp, users
+from app.routers import ingest, candidates, whatsapp, users, offers
 from app.services.scheduler import scheduler
 
 @asynccontextmanager
@@ -14,8 +14,8 @@ async def lifespan(app: FastAPI):
     scheduler.stop()
 
 app = FastAPI(
-    title="Lucid Intelligence API",
-    description="Lucid Intelligence Recruitment and Workforce Platform Backend (Client: AT BiZ)",
+    title="Kreww API",
+    description="Kreww Recruitment and Workforce Platform Backend (Client: AT BiZ)",
     version="1.0.0",
     lifespan=lifespan
 )
@@ -34,12 +34,13 @@ app.include_router(ingest.router)
 app.include_router(candidates.router)
 app.include_router(whatsapp.router)
 app.include_router(users.router)
+app.include_router(offers.router)
 
 @app.get("/")
 def home():
     return {
         "status": "success",
-        "message": "Lucid Intelligence Backend is running (Client: AT BiZ)",
+        "message": "Kreww Backend is running (Client: AT BiZ)",
         "version": "1.0.0",
         "docs_url": "/docs"
     }

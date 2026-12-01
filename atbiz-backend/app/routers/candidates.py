@@ -1,10 +1,13 @@
-from fastapi import APIRouter, HTTPException, Query, Body
+from fastapi import APIRouter, HTTPException, Query, Body, Depends
 from typing import Optional, Dict, Any, List
-from datetime import datetime
+from datetime import datetime, timezone
 from app.database import get_supabase
 from app.config import settings
+from app.dependencies.auth import AuthUser, get_current_user
 
 router = APIRouter(prefix="/api/candidates", tags=["Candidates"])
+
+LOCAL_FALLBACK_USER_ID = "00000000-0000-0000-0000-000000000001"
 
 # Stage to Display Status mapping
 STAGE_TO_DISPLAY = {
@@ -27,6 +30,53 @@ DISPLAY_TO_STAGE = {
     "Accepted": ("joined", "active"),
     "Rejected": ("rejected", "rejected"),
 }
+
+
+def _resolve_tenant_id(user: AuthUser, tenant_id: Optional[str]) -> str:
+    """Resolve the active tenant ID respecting developer cross-tenant overrides."""
+    if user.is_developer and tenant_id:
+        return tenant_id
+    return user.tenant_id or tenant_id or settings.DEFAULT_TENANT_ID
+
+
+def _format_stage_display(stage: Optional[str]) -> Optional[str]:
+    if not stage:
+        return None
+    return STAGE_TO_DISPLAY.get(stage, stage)
+
+
+def _enrich_status_history(supabase, history_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Batch-resolve changer profile names/emails for application_status_history rows."""
+    if not history_rows:
+        return []
+
+    changer_ids = list({r["changed_by"] for r in history_rows if r.get("changed_by")})
+    profiles_map: Dict[str, Dict[str, Any]] = {}
+    if changer_ids:
+        prof_res = supabase.table("profiles")\
+            .select("id, full_name, email")\
+            .in_("id", changer_ids)\
+            .execute()
+        profiles_map = {p["id"]: p for p in (prof_res.data or [])}
+
+    enriched: List[Dict[str, Any]] = []
+    for r in history_rows:
+        changer_id = r.get("changed_by")
+        prof = profiles_map.get(changer_id) if changer_id else None
+        enriched.append({
+            "id": r.get("id"),
+            "application_id": r.get("application_id"),
+            "from_stage": r.get("from_stage"),
+            "to_stage": r.get("to_stage"),
+            "from_status": _format_stage_display(r.get("from_stage")),
+            "to_status": _format_stage_display(r.get("to_stage")),
+            "changed_by": changer_id,
+            "changed_by_name": prof.get("full_name") if prof else "System",
+            "changed_by_email": prof.get("email") if prof else None,
+            "remarks": r.get("remarks"),
+            "changed_at": r.get("created_at"),
+        })
+    return enriched
 
 
 @router.get("/meta/tree")
@@ -173,13 +223,14 @@ def list_candidates(
     limit: int = 50,
     sort_by: Optional[str] = "created_at",
     sort_order: Optional[str] = "desc",
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
 ):
     """
     Fast query endpoint for Dashboard with site, client, role/position filters, status, search,
     sorting, and pagination.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
     start = (page - 1) * limit
@@ -295,7 +346,29 @@ def list_candidates(
             .eq("tenant_id", t_id)\
             .in_("candidate_id", c_ids)\
             .execute()
-        apps_map = {a["candidate_id"]: a for a in (apps_res.data or [])}
+        apps_data = apps_res.data or []
+        apps_map = {a["candidate_id"]: a for a in apps_data}
+
+        app_ids = [a["id"] for a in apps_data if a.get("id")]
+        latest_history_by_app: Dict[str, Dict[str, Any]] = {}
+        if app_ids:
+            hist_res = supabase.table("application_status_history")\
+                .select("id, application_id, from_stage, to_stage, changed_by, remarks, created_at")\
+                .eq("tenant_id", t_id)\
+                .in_("application_id", app_ids)\
+                .order("created_at", desc=True)\
+                .execute()
+            latest_raw_rows: List[Dict[str, Any]] = []
+            seen_apps = set()
+            for row in (hist_res.data or []):
+                aid = row.get("application_id")
+                if aid and aid not in seen_apps:
+                    seen_apps.add(aid)
+                    latest_raw_rows.append(row)
+            for enriched_row in _enrich_status_history(supabase, latest_raw_rows):
+                aid = enriched_row.get("application_id")
+                if aid:
+                    latest_history_by_app[aid] = enriched_row
 
         for c in candidate_list:
             app = apps_map.get(c["id"])
@@ -305,6 +378,7 @@ def list_candidates(
             c["stage"] = stage
             c["app_status"] = app["status"] if app else "active"
             c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
+            c["last_status_change"] = latest_history_by_app.get(app["id"]) if app else None
             c["flags"] = attrs.get("flags", [])
             c["is_renamed"] = bool(attrs.get("is_renamed", False))
             c["notes"] = attrs.get("notes", [])
@@ -353,59 +427,135 @@ def list_candidates(
 def update_candidate_status(
     candidate_id: str,
     payload: Dict[str, Any] = Body(...),
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
 ):
     """
-    Update a candidate's status from the Resume Desk dropdown.
-    Updates applications.stage and records history.
+    Update a candidate's status from the Resume Desk or Pipeline dropdown.
+    Updates applications.stage and records who changed it and when in application_status_history.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
-    new_display_status = payload.get("status")
+    new_display_status = (payload.get("status") or "").strip()
     if not new_display_status:
         raise HTTPException(status_code=400, detail="Status is required")
+    if new_display_status not in DISPLAY_TO_STAGE:
+        raise HTTPException(status_code=400, detail=f"Unsupported status: '{new_display_status}'")
 
-    mapped_stage, mapped_status = DISPLAY_TO_STAGE.get(new_display_status, ("applied", "active"))
+    mapped_stage, mapped_status = DISPLAY_TO_STAGE[new_display_status]
+    target_application_id = payload.get("application_id")
 
     # Fetch active application for candidate
-    app_res = supabase.table("applications")\
-        .select("id, stage, status")\
+    app_query = supabase.table("applications")\
+        .select("id, client_id, site_id, stage, status")\
         .eq("tenant_id", t_id)\
-        .eq("candidate_id", candidate_id)\
-        .execute()
+        .eq("candidate_id", candidate_id)
+    if target_application_id:
+        app_query = app_query.eq("id", target_application_id)
+
+    app_res = app_query.execute()
 
     if not app_res.data:
         raise HTTPException(status_code=404, detail="Application not found for candidate")
 
     app = app_res.data[0]
+    if not user.is_admin and not user.can_access_client(app["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client")
+
     old_stage = app["stage"]
+    old_status = app["status"]
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     # Update application
     supabase.table("applications").update({
         "stage": mapped_stage,
         "status": mapped_status,
-        "updated_at": datetime.utcnow().isoformat() + "Z"
+        "updated_at": now_iso,
     }).eq("id", app["id"]).execute()
 
-    # Insert status history
-    try:
-        supabase.table("application_status_history").insert({
+    custom_remarks = (payload.get("remarks") or "").strip()
+    status_changed = (old_stage != mapped_stage) or (old_status != mapped_status)
+
+    last_status_change = None
+    if status_changed or custom_remarks:
+        changed_by_id = None if user.id == LOCAL_FALLBACK_USER_ID else user.id
+        old_display = _format_stage_display(old_stage) or old_stage
+        remarks = custom_remarks or f"Updated from '{old_display}' to '{new_display_status}'"
+
+        hist_insert = supabase.table("application_status_history").insert({
             "tenant_id": t_id,
             "application_id": app["id"],
             "from_stage": old_stage,
             "to_stage": mapped_stage,
-            "remarks": f"Updated via Resume Desk to '{new_display_status}'",
-            "changed_by": None
+            "changed_by": changed_by_id,
+            "remarks": remarks,
+            "created_at": now_iso,
         }).execute()
-    except Exception as e:
-        print(f"Warning logging status history: {e}")
+
+        inserted_row = (hist_insert.data or [{}])[0]
+        last_status_change = {
+            "id": inserted_row.get("id"),
+            "application_id": app["id"],
+            "from_stage": old_stage,
+            "to_stage": mapped_stage,
+            "from_status": old_display,
+            "to_status": new_display_status,
+            "changed_by": changed_by_id,
+            "changed_by_name": user.full_name,
+            "changed_by_email": user.email,
+            "remarks": remarks,
+            "changed_at": inserted_row.get("created_at") or now_iso,
+        }
 
     return {
         "status": "success",
         "display_status": new_display_status,
         "stage": mapped_stage,
-        "app_status": mapped_status
+        "app_status": mapped_status,
+        "last_status_change": last_status_change,
+    }
+
+
+def _fetch_enriched_history_for_apps(supabase, t_id: str, app_ids: List[str]) -> List[Dict[str, Any]]:
+    """Fetch and enrich all status history entries for the given application IDs."""
+    if not app_ids:
+        return []
+    hist_res = supabase.table("application_status_history")\
+        .select("id, application_id, from_stage, to_stage, changed_by, remarks, created_at")\
+        .eq("tenant_id", t_id)\
+        .in_("application_id", app_ids)\
+        .order("created_at", desc=True)\
+        .execute()
+    return _enrich_status_history(supabase, hist_res.data or [])
+
+
+@router.get("/{candidate_id}/status-history")
+def get_candidate_status_history(
+    candidate_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Fetch full chronological status change audit history for a candidate."""
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    apps_res = supabase.table("applications")\
+        .select("id, client_id")\
+        .eq("tenant_id", t_id)\
+        .eq("candidate_id", candidate_id)\
+        .execute()
+    apps_data = apps_res.data or []
+    if not apps_data:
+        return {"status": "success", "history": []}
+
+    if not user.is_admin and not any(user.can_access_client(a["client_id"]) for a in apps_data):
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client")
+
+    app_ids = [a["id"] for a in apps_data]
+    return {
+        "status": "success",
+        "history": _fetch_enriched_history_for_apps(supabase, t_id, app_ids),
     }
 
 
@@ -459,9 +609,13 @@ def add_candidate_note(
 
 
 @router.get("/{candidate_id}")
-def get_candidate(candidate_id: str, tenant_id: Optional[str] = None):
-    """Fetch complete candidate profile and applications."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+def get_candidate(
+    candidate_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Fetch complete candidate profile, applications, and status history."""
+    t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
     res = supabase.table("candidates")\
@@ -478,9 +632,18 @@ def get_candidate(candidate_id: str, tenant_id: Optional[str] = None):
     # Fetch applications
     apps_res = supabase.table("applications")\
         .select("id, client_id, site_id, stage, status, created_at")\
+        .eq("tenant_id", t_id)\
         .eq("candidate_id", candidate_id)\
         .execute()
-    candidate["applications"] = apps_res.data or []
+    apps_data = apps_res.data or []
+    if not user.is_admin and apps_data and not any(user.can_access_client(a["client_id"]) for a in apps_data):
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client")
+    candidate["applications"] = apps_data
+
+    app_ids = [a["id"] for a in apps_data if a.get("id")]
+    history = _fetch_enriched_history_for_apps(supabase, t_id, app_ids)
+    candidate["status_history"] = history
+    candidate["last_status_change"] = history[0] if history else None
 
     attrs = candidate.get("extracted_attributes") or {}
     candidate["notes"] = attrs.get("notes", [])

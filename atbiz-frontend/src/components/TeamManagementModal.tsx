@@ -48,8 +48,9 @@ interface TeamManagementModalProps {
 const AVAILABLE_MODULES = [
   { id: "resume_desk", name: "Resume Desk", desc: "Resume intake, search & digital filters" },
   { id: "pipeline", name: "Pipeline", desc: "Recruitment stages & Kanban board" },
+  { id: "offers", name: "Offer Management", desc: "Offer templates, PDF generation & dispatch" },
   { id: "attendance", name: "Attendance", desc: "Shift logs, biometrics & site muster" },
-  { id: "onboarding", name: "Onboarding", desc: "Offer letters & document verification" },
+  { id: "onboarding", name: "Onboarding", desc: "Offer acceptance & document verification" },
   { id: "employees", name: "Employees", desc: "Active workforce & site allocations" },
   { id: "mis", name: "MIS & Reports", desc: "Analytics & operational reporting" },
 ];
@@ -350,7 +351,7 @@ export default function TeamManagementModal({
               Team & Permissions
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : `Client: ${tenantName || "AT BiZ Workforce Solutions"}`} • Lucid Intelligence Workspace
+              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : `Client: ${tenantName || "AT BiZ Workforce Solutions"}`} • Kreww Workspace
             </p>
           </div>
           <button

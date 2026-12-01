@@ -1,0 +1,2303 @@
+"use client";
+
+import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useAuth } from "@/src/context/AuthContext";
+import {
+  AlertCircle,
+  ArrowLeft,
+  Building2,
+  Calendar,
+  CheckCircle2,
+  ChevronDown,
+  Clock,
+  Download,
+  Edit3,
+  Eye,
+  FileCheck,
+  FileText,
+  History,
+  LogOut,
+  Mail,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Upload,
+  UserCheck,
+  X,
+} from "lucide-react";
+
+interface PdfLayoutConfig {
+  page_size: "A4" | "LETTER";
+  font_family: "Helvetica" | "Times-Roman" | "Courier";
+  font_size: number;
+  margin_top_mm: number;
+  margin_bottom_mm: number;
+  margin_left_mm: number;
+  margin_right_mm: number;
+  primary_color: string;
+  accent_color: string;
+  text_color: string;
+  muted_color: string;
+  header_alignment: "left" | "center";
+  header_title: string;
+  header_subtitle: string;
+  show_header_divider: boolean;
+  show_subject_line: boolean;
+  subject_template: string;
+  show_candidate_block: boolean;
+  show_salary_table: boolean;
+  salary_table_title: string;
+  salary_col_label: string;
+  monthly_col_label: string;
+  annual_col_label: string;
+  total_row_label: string;
+  show_signature_block: boolean;
+  org_signatory_heading: string;
+  signatory_name: string;
+  signatory_title: string;
+  candidate_acceptance_heading: string;
+  footer_text: string;
+  logo_width_mm: number;
+}
+
+const FALLBACK_PDF_LAYOUT: PdfLayoutConfig = {
+  page_size: "A4",
+  font_family: "Helvetica",
+  font_size: 9.5,
+  margin_top_mm: 18,
+  margin_bottom_mm: 18,
+  margin_left_mm: 20,
+  margin_right_mm: 20,
+  primary_color: "#0f172a",
+  accent_color: "#f1f5f9",
+  text_color: "#1e293b",
+  muted_color: "#64748b",
+  header_alignment: "left",
+  header_title: "{{organization_name}}",
+  header_subtitle: "Offer Reference: {{offer_reference}} | Date: {{offer_date}} | Client: {{client_name}}",
+  show_header_divider: true,
+  show_subject_line: true,
+  subject_template: "Subject: Offer of Employment — {{designation}}",
+  show_candidate_block: true,
+  show_salary_table: true,
+  salary_table_title: "Compensation Summary",
+  salary_col_label: "Salary Component",
+  monthly_col_label: "Monthly (INR)",
+  annual_col_label: "Annual (INR)",
+  total_row_label: "Total Gross / Annual CTC",
+  show_signature_block: true,
+  org_signatory_heading: "For {{organization_name}}",
+  signatory_name: "Authorized Signatory",
+  signatory_title: "HR Operations",
+  candidate_acceptance_heading: "Candidate Acceptance",
+  footer_text: "Confidential Employment Offer • {{client_name}}",
+  logo_width_mm: 32,
+};
+
+interface OfferTemplate {
+  id: string;
+  tenant_id: string;
+  client_id: string | null;
+  client_name?: string;
+  template_name: string;
+  content: string;
+  variables_schema?: Record<string, any>;
+  pdf_layout?: Partial<PdfLayoutConfig>;
+  logo_storage_path?: string | null;
+  letterhead_storage_path?: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface PlaceholderMeta {
+  key: string;
+  label: string;
+  example: string;
+}
+
+interface OfferRecord {
+  id: string;
+  tenant_id: string;
+  application_id: string;
+  candidate_id?: string | null;
+  candidate_name: string;
+  candidate_email?: string | null;
+  candidate_phone?: string | null;
+  candidate_address?: string | null;
+  client_id: string;
+  client_name: string;
+  site_id: string;
+  site_name: string;
+  template_id?: string | null;
+  template_name?: string;
+  designation: string;
+  gross_salary_monthly: number;
+  ctc_annual: number;
+  salary_breakup: Record<string, any>;
+  joining_date: string;
+  valid_until: string;
+  offer_status: "draft" | "generated" | "sent" | "accepted" | "rejected" | "expired" | "cancelled";
+  is_expired?: boolean;
+  latest_document?: {
+    id: string;
+    storage_path: string;
+    created_at: string;
+  } | null;
+  latest_email?: {
+    id: string;
+    recipient_email: string;
+    delivery_status: string;
+    created_at: string;
+  } | null;
+  created_at: string;
+  updated_at: string;
+  rendered_preview?: string;
+}
+
+interface OfferStatusHistoryItem {
+  id: string;
+  from_status: string | null;
+  to_status: string;
+  reason?: string | null;
+  changed_by_name?: string;
+  changed_by_email?: string | null;
+  created_at: string;
+}
+
+interface OfferEmailLogItem {
+  id: string;
+  recipient_email: string;
+  subject: string;
+  provider: string;
+  provider_message_id?: string | null;
+  delivery_status: "sent" | "dev_logged" | "failed";
+  error_message?: string | null;
+  sent_by_name?: string;
+  created_at: string;
+}
+
+interface OfferDocumentItem {
+  id: string;
+  file_type: string;
+  storage_path: string;
+  hash_md5?: string | null;
+  created_at: string;
+}
+
+interface CandidateOption {
+  id: string;
+  first_name: string;
+  last_name?: string | null;
+  email?: string | null;
+  phone: string;
+  location?: string | null;
+  application_id?: string | null;
+  display_status?: string;
+  contextual_role?: string;
+  contextual_site?: string;
+  locations_present?: {
+    client_id?: string;
+    site_id?: string;
+    client_name?: string;
+    site_name?: string;
+    role_name?: string;
+  }[];
+}
+
+interface ClientOption {
+  id: string;
+  name: string;
+  sites: { id: string; name: string }[];
+}
+
+interface SalaryRow {
+  label: string;
+  amount: string;
+}
+
+const OFFER_STATUS_META: Record<
+  string,
+  { label: string; bg: string; text: string; border: string; dot: string }
+> = {
+  draft: {
+    label: "Draft",
+    bg: "bg-slate-100",
+    text: "text-slate-700",
+    border: "border-slate-200",
+    dot: "bg-slate-400",
+  },
+  generated: {
+    label: "PDF Ready",
+    bg: "bg-indigo-50",
+    text: "text-indigo-700",
+    border: "border-indigo-200",
+    dot: "bg-indigo-500",
+  },
+  sent: {
+    label: "Sent",
+    bg: "bg-amber-50",
+    text: "text-amber-700",
+    border: "border-amber-200",
+    dot: "bg-amber-500",
+  },
+  accepted: {
+    label: "Accepted",
+    bg: "bg-emerald-50",
+    text: "text-emerald-700",
+    border: "border-emerald-200",
+    dot: "bg-emerald-500",
+  },
+  rejected: {
+    label: "Rejected",
+    bg: "bg-rose-50",
+    text: "text-rose-700",
+    border: "border-rose-200",
+    dot: "bg-rose-500",
+  },
+  expired: {
+    label: "Expired",
+    bg: "bg-orange-50",
+    text: "text-orange-700",
+    border: "border-orange-200",
+    dot: "bg-orange-500",
+  },
+  cancelled: {
+    label: "Cancelled",
+    bg: "bg-slate-100",
+    text: "text-slate-500",
+    border: "border-slate-200",
+    dot: "bg-slate-400",
+  },
+};
+
+export default function OffersPage() {
+  const router = useRouter();
+  const {
+    user,
+    session,
+    profile,
+    loading: authLoading,
+    isAdmin,
+    canAccessModule,
+    logout,
+  } = useAuth();
+
+  const hasAccess = isAdmin || canAccessModule("offers") || canAccessModule("onboarding");
+
+  // Navigation & Tabs
+  const [activeTab, setActiveTab] = useState<"offers" | "templates">("offers");
+  const [userDropdownOpen, setUserDropdownOpen] = useState(false);
+
+  // Filters
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [clientFilter, setClientFilter] = useState("");
+
+  // Core Data
+  const [offers, setOffers] = useState<OfferRecord[]>([]);
+  const [loadingOffers, setLoadingOffers] = useState(true);
+  const [templates, setTemplates] = useState<OfferTemplate[]>([]);
+  const [loadingTemplates, setLoadingTemplates] = useState(false);
+  const [placeholders, setPlaceholders] = useState<PlaceholderMeta[]>([]);
+  const [defaultTemplateContent, setDefaultTemplateContent] = useState("");
+  const [defaultPdfLayout, setDefaultPdfLayout] = useState<PdfLayoutConfig>(FALLBACK_PDF_LAYOUT);
+  const [clients, setClients] = useState<ClientOption[]>([]);
+  const [candidatesList, setCandidatesList] = useState<CandidateOption[]>([]);
+
+  // Feedback Notice
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+
+  // Create Offer Modal
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [candSearch, setCandSearch] = useState("");
+  const [selectedCandidateId, setSelectedCandidateId] = useState("");
+  const [formTemplateId, setFormTemplateId] = useState("");
+  const [formDesignation, setFormDesignation] = useState("");
+  const [formCandidateAddress, setFormCandidateAddress] = useState("");
+  const [formGrossMonthly, setFormGrossMonthly] = useState("25000");
+  const [formCtcAnnual, setFormCtcAnnual] = useState("300000");
+  const [formJoiningDate, setFormJoiningDate] = useState("");
+  const [formValidUntil, setFormValidUntil] = useState("");
+  const [formGeneratePdf, setFormGeneratePdf] = useState(true);
+  const [salaryRows, setSalaryRows] = useState<SalaryRow[]>([
+    { label: "Basic Pay", amount: "12500" },
+    { label: "HRA", amount: "6250" },
+    { label: "Special Allowance", amount: "6250" },
+  ]);
+  const [creatingOffer, setCreatingOffer] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  // Offer Detail Drawer / Modal
+  const [activeOfferId, setActiveOfferId] = useState<string | null>(null);
+  const [activeOffer, setActiveOffer] = useState<OfferRecord | null>(null);
+  const [activeDocs, setActiveDocs] = useState<OfferDocumentItem[]>([]);
+  const [activeStatusHistory, setActiveStatusHistory] = useState<OfferStatusHistoryItem[]>([]);
+  const [activeEmailLogs, setActiveEmailLogs] = useState<OfferEmailLogItem[]>([]);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+
+  // Send Email inside Detail Modal
+  const [sendRecipient, setSendRecipient] = useState("");
+  const [sendSubject, setSendSubject] = useState("");
+  const [sendMessage, setSendMessage] = useState("");
+  const [statusReason, setStatusReason] = useState("");
+
+  // Template Modal
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [editingTemplate, setEditingTemplate] = useState<OfferTemplate | null>(null);
+  const [tplName, setTplName] = useState("");
+  const [tplClientId, setTplClientId] = useState("");
+  const [tplContent, setTplContent] = useState("");
+  const [tplSignatoryName, setTplSignatoryName] = useState("HR Operations Lead");
+  const [tplSignatoryTitle, setTplSignatoryTitle] = useState("Talent Acquisition & HR");
+  const [tplIsActive, setTplIsActive] = useState(true);
+  const [tplPdfLayout, setTplPdfLayout] = useState<PdfLayoutConfig>(FALLBACK_PDF_LAYOUT);
+  const [tplLogoPath, setTplLogoPath] = useState<string | null>(null);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [tplLetterheadPath, setTplLetterheadPath] = useState<string | null>(null);
+  const [tplPendingLetterheadFile, setTplPendingLetterheadFile] = useState<File | null>(null);
+  const [tplDragActive, setTplDragActive] = useState(false);
+  const [uploadingLetterhead, setUploadingLetterhead] = useState(false);
+  const [activePdfPreviewUrl, setActivePdfPreviewUrl] = useState<string | null>(null);
+  const [showPdfPreview, setShowPdfPreview] = useState(true);
+  const [previewingPdf, setPreviewingPdf] = useState(false);
+  const [tplPreviewMode, setTplPreviewMode] = useState(false);
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [tplError, setTplError] = useState<string | null>(null);
+
+  // Auth Guard
+  useEffect(() => {
+    if (!authLoading && !user) {
+      router.push("/login");
+    }
+  }, [authLoading, user, router]);
+
+  // Read URL query params safely on client mount (?tab=templates, ?action=create&candidate_id=...)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    const action = params.get("action");
+    const candidateId = params.get("candidate_id");
+    if (tab === "templates") {
+      setActiveTab("templates");
+    }
+    if (action === "create") {
+      setCreateModalOpen(true);
+      if (candidateId) {
+        setSelectedCandidateId(candidateId);
+      }
+    }
+  }, []);
+
+  // Set default dates for Create Offer form
+  useEffect(() => {
+    if (!formJoiningDate) {
+      const join = new Date();
+      join.setDate(join.getDate() + 14);
+      setFormJoiningDate(join.toISOString().slice(0, 10));
+    }
+    if (!formValidUntil) {
+      const valid = new Date();
+      valid.setDate(valid.getDate() + 7);
+      setFormValidUntil(valid.toISOString().slice(0, 10));
+    }
+  }, [formJoiningDate, formValidUntil]);
+
+  const authHeaders = (): Record<string, string> => {
+    const h: Record<string, string> = {};
+    if (session?.access_token) h["Authorization"] = `Bearer ${session.access_token}`;
+    return h;
+  };
+
+  // Fetch Offers
+  const fetchOffers = async () => {
+    setLoadingOffers(true);
+    try {
+      const params = new URLSearchParams({ limit: "100" });
+      if (statusFilter !== "all") params.set("status", statusFilter);
+      if (clientFilter) params.set("client_id", clientFilter);
+      if (searchQuery.trim()) params.set("search", searchQuery.trim());
+      const res = await fetch(`/api/offers?${params.toString()}`, { headers: authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setOffers(data.data || []);
+      }
+    } catch (err) {
+      console.error("Failed to fetch offers:", err);
+    } finally {
+      setLoadingOffers(false);
+    }
+  };
+
+  // Fetch Templates & Placeholders
+  const fetchTemplatesAndMeta = async () => {
+    setLoadingTemplates(true);
+    try {
+      const [tplRes, metaRes] = await Promise.all([
+        fetch("/api/offers/templates", { headers: authHeaders() }),
+        fetch("/api/offers/meta/placeholders", { headers: authHeaders() }),
+      ]);
+      if (tplRes.ok) {
+        const data = await tplRes.json();
+        setTemplates(data.templates || []);
+      }
+      if (metaRes.ok) {
+        const meta = await metaRes.json();
+        setPlaceholders(meta.placeholders || []);
+        setDefaultTemplateContent(meta.default_content || "");
+        if (meta.default_pdf_layout) {
+          setDefaultPdfLayout({ ...FALLBACK_PDF_LAYOUT, ...meta.default_pdf_layout });
+        }
+      }
+    } catch (err) {
+      console.error("Failed to fetch offer templates:", err);
+    } finally {
+      setLoadingTemplates(false);
+    }
+  };
+
+  // Fetch Clients & Candidates for creation
+  const fetchClientsAndCandidates = async () => {
+    try {
+      const [treeRes, candRes] = await Promise.all([
+        fetch("/api/candidates/meta/tree"),
+        fetch("/api/candidates?limit=200", { headers: authHeaders() }),
+      ]);
+      if (treeRes.ok) {
+        const treeData = await treeRes.json();
+        setClients(
+          (treeData.tree || []).map((c: any) => ({
+            id: c.id,
+            name: c.name,
+            sites: (c.sites || []).map((s: any) => ({ id: s.id, name: s.name })),
+          }))
+        );
+      }
+      if (candRes.ok) {
+        const candData = await candRes.json();
+        setCandidatesList(candData.data || []);
+      }
+    } catch (err) {
+      console.error("Failed to load candidates/clients:", err);
+    }
+  };
+
+  useEffect(() => {
+    if (!authLoading && user && hasAccess) {
+      fetchOffers();
+      fetchTemplatesAndMeta();
+      fetchClientsAndCandidates();
+    }
+  }, [authLoading, user, hasAccess, session?.access_token]);
+
+  useEffect(() => {
+    if (!authLoading && user && hasAccess) {
+      fetchOffers();
+    }
+  }, [statusFilter, clientFilter, searchQuery]);
+
+  // Prefill designation & client template when selecting a candidate
+  const selectedCandidateObj = useMemo(
+    () => candidatesList.find((c) => c.id === selectedCandidateId) || null,
+    [candidatesList, selectedCandidateId]
+  );
+
+  useEffect(() => {
+    if (!selectedCandidateObj) return;
+    const role =
+      selectedCandidateObj.contextual_role ||
+      selectedCandidateObj.locations_present?.[0]?.role_name ||
+      "";
+    if (role && !formDesignation) {
+      setFormDesignation(role);
+    }
+    if (selectedCandidateObj.location && !formCandidateAddress) {
+      setFormCandidateAddress(selectedCandidateObj.location);
+    }
+    const clientId = selectedCandidateObj.locations_present?.[0]?.client_id;
+    if (clientId && !formTemplateId) {
+      const match =
+        templates.find((t) => t.client_id === clientId && t.is_active) ||
+        templates.find((t) => !t.client_id && t.is_active);
+      if (match) setFormTemplateId(match.id);
+    }
+  }, [selectedCandidateObj, templates]);
+
+  // Open Offer Detail
+  const loadOfferPdfPreview = async (offerId: string) => {
+    try {
+      const res = await fetch(`/api/offers/${offerId}/document`, { headers: authHeaders() });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      setActivePdfPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+    } catch {
+      // Ignore preview fetch errors
+    }
+  };
+
+  const openOfferDetail = async (offerId: string) => {
+    setActiveOfferId(offerId);
+    setLoadingDetail(true);
+    setStatusReason("");
+    setSendSubject("");
+    setSendMessage("");
+    setShowPdfPreview(true);
+    setActivePdfPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    try {
+      const res = await fetch(`/api/offers/${offerId}`, { headers: authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setActiveOffer(data.offer);
+        setActiveDocs(data.documents || []);
+        setActiveStatusHistory(data.status_history || []);
+        setActiveEmailLogs(data.email_logs || []);
+        setSendRecipient(data.offer?.candidate_email || "");
+        if ((data.documents || []).length > 0) {
+          loadOfferPdfPreview(offerId);
+        }
+      }
+    } catch (err) {
+      console.error("Error loading offer detail:", err);
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
+  // Create Offer Submit
+  const handleCreateOffer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCandidateId) {
+      setCreateError("Please select a candidate.");
+      return;
+    }
+    setCreateError(null);
+    setCreatingOffer(true);
+
+    const breakupObj: Record<string, number> = {};
+    for (const row of salaryRows) {
+      const k = row.label.trim();
+      const val = parseFloat(row.amount);
+      if (k && !Number.isNaN(val)) {
+        breakupObj[k] = val;
+      }
+    }
+
+    try {
+      const res = await fetch("/api/offers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          candidate_id: selectedCandidateId,
+          application_id: selectedCandidateObj?.application_id || undefined,
+          template_id: formTemplateId || undefined,
+          designation: formDesignation.trim(),
+          candidate_address: formCandidateAddress.trim() || undefined,
+          gross_salary_monthly: parseFloat(formGrossMonthly) || 0,
+          ctc_annual: parseFloat(formCtcAnnual) || 0,
+          salary_breakup: breakupObj,
+          joining_date: formJoiningDate,
+          valid_until: formValidUntil,
+          generate_pdf: formGeneratePdf,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCreateError(data.detail || "Failed to create offer.");
+        setCreatingOffer(false);
+        return;
+      }
+
+      setCreateModalOpen(false);
+      setSelectedCandidateId("");
+      setFormDesignation("");
+      setFormCandidateAddress("");
+      setBannerSuccess("Offer created successfully.");
+      setTimeout(() => setBannerSuccess(null), 4000);
+      await fetchOffers();
+      if (data.offer?.id) {
+        openOfferDetail(data.offer.id);
+      }
+    } catch (err: any) {
+      setCreateError(err.message || "Unexpected error creating offer.");
+    } finally {
+      setCreatingOffer(false);
+    }
+  };
+
+  // Generate / Download PDF
+  const handleGeneratePdf = async (offerId: string) => {
+    setActionBusy("generate");
+    setBannerError(null);
+    try {
+      const res = await fetch(`/api/offers/${offerId}/generate-pdf`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBannerError(data.detail || "Failed to generate PDF.");
+        return;
+      }
+      setBannerSuccess("Offer letter PDF generated and stored.");
+      setTimeout(() => setBannerSuccess(null), 4000);
+      await fetchOffers();
+      if (activeOfferId === offerId) await openOfferDetail(offerId);
+    } catch (err: any) {
+      setBannerError(err.message || "Error generating PDF.");
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleDownloadPdf = async (offerId: string) => {
+    try {
+      const res = await fetch(`/api/offers/${offerId}/document`, { headers: authHeaders() });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setBannerError(err.detail || "No PDF available yet. Click 'Generate PDF' first.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err: any) {
+      setBannerError(err.message || "Failed to open offer PDF.");
+    }
+  };
+
+  // Send Email
+  const handleSendOfferEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeOfferId) return;
+    setActionBusy("send");
+    setBannerError(null);
+    try {
+      const res = await fetch(`/api/offers/${activeOfferId}/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          recipient_email: sendRecipient.trim() || undefined,
+          subject: sendSubject.trim() || undefined,
+          message: sendMessage.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBannerError(data.detail || "Failed to send offer email.");
+        return;
+      }
+      setBannerSuccess(
+        data.delivery?.delivery_status === "dev_logged"
+          ? "Offer email logged in development mode (RESEND_API_KEY not set)."
+          : `Offer letter PDF sent to ${sendRecipient}.`
+      );
+      setTimeout(() => setBannerSuccess(null), 5000);
+      await fetchOffers();
+      await openOfferDetail(activeOfferId);
+    } catch (err: any) {
+      setBannerError(err.message || "Error sending offer email.");
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  // Update Offer Status
+  const handleUpdateOfferStatus = async (offerId: string, newStatus: string) => {
+    setActionBusy(newStatus);
+    setBannerError(null);
+    try {
+      const res = await fetch(`/api/offers/${offerId}/status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          offer_status: newStatus,
+          reason: statusReason.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBannerError(data.detail || "Failed to update offer status.");
+        return;
+      }
+      setStatusReason("");
+      setBannerSuccess(`Offer status updated to '${newStatus}'.`);
+      setTimeout(() => setBannerSuccess(null), 4000);
+      await fetchOffers();
+      if (activeOfferId === offerId) await openOfferDetail(offerId);
+    } catch (err: any) {
+      setBannerError(err.message || "Error updating offer status.");
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  // Expire Overdue Offers
+  const handleExpireOverdue = async () => {
+    setActionBusy("expire");
+    try {
+      const res = await fetch("/api/offers/expire-overdue", {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setBannerSuccess(`Marked ${data.expired_count || 0} overdue offer(s) as expired.`);
+        setTimeout(() => setBannerSuccess(null), 4000);
+        fetchOffers();
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  // Template Modal Helpers
+  const openCreateTemplateModal = () => {
+    setEditingTemplate(null);
+    setTplName("");
+    setTplClientId("");
+    setTplContent(defaultTemplateContent);
+    setTplSignatoryName(defaultPdfLayout.signatory_name || "HR Operations Lead");
+    setTplSignatoryTitle(defaultPdfLayout.signatory_title || "Talent Acquisition & HR");
+    setTplPdfLayout({ ...defaultPdfLayout });
+    setTplLogoPath(null);
+    setTplLetterheadPath(null);
+    setTplPendingLetterheadFile(null);
+    setTplIsActive(true);
+    setTplPreviewMode(false);
+    setTplError(null);
+    setTemplateModalOpen(true);
+  };
+
+  const openEditTemplateModal = (tpl: OfferTemplate) => {
+    const mergedLayout: PdfLayoutConfig = {
+      ...defaultPdfLayout,
+      ...(tpl.pdf_layout || {}),
+    };
+    setEditingTemplate(tpl);
+    setTplName(tpl.template_name);
+    setTplClientId(tpl.client_id || "");
+    setTplContent(tpl.content);
+    setTplSignatoryName(mergedLayout.signatory_name || tpl.variables_schema?.signatory_name || "HR Operations Lead");
+    setTplSignatoryTitle(mergedLayout.signatory_title || tpl.variables_schema?.signatory_title || "Talent Acquisition & HR");
+    setTplPdfLayout(mergedLayout);
+    setTplLogoPath(tpl.logo_storage_path || null);
+    setTplLetterheadPath(tpl.letterhead_storage_path || null);
+    setTplPendingLetterheadFile(null);
+    setTplIsActive(tpl.is_active);
+    setTplPreviewMode(false);
+    setTplError(null);
+    setTemplateModalOpen(true);
+  };
+
+  const handleSaveTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTplError(null);
+    setSavingTemplate(true);
+    try {
+      const mergedLayout: PdfLayoutConfig = {
+        ...tplPdfLayout,
+        signatory_name: tplSignatoryName.trim() || "Authorized Signatory",
+        signatory_title: tplSignatoryTitle.trim() || "HR Operations",
+      };
+      const payload: Record<string, any> = {
+        template_name: tplName.trim(),
+        client_id: tplClientId || null,
+        clear_client: !tplClientId,
+        content: tplContent,
+        variables_schema: {
+          signatory_name: mergedLayout.signatory_name,
+          signatory_title: mergedLayout.signatory_title,
+        },
+        pdf_layout: mergedLayout,
+        is_active: tplIsActive,
+      };
+      const url = editingTemplate
+        ? `/api/offers/templates/${editingTemplate.id}`
+        : "/api/offers/templates";
+      const method = editingTemplate ? "PATCH" : "POST";
+      const res = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTplError(data.detail || "Failed to save template.");
+        return;
+      }
+      const savedTemplateId = data.template?.id || editingTemplate?.id;
+      if (tplPendingLetterheadFile && savedTemplateId) {
+        const lhForm = new FormData();
+        lhForm.append("file", tplPendingLetterheadFile);
+        const lhRes = await fetch(`/api/offers/templates/${savedTemplateId}/letterhead`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: lhForm,
+        });
+        if (!lhRes.ok) {
+          const lhErr = await lhRes.json().catch(() => ({}));
+          setTplError(lhErr.detail || "Template saved, but letterhead PDF upload failed.");
+          await fetchTemplatesAndMeta();
+          return;
+        }
+      }
+      setTplPendingLetterheadFile(null);
+      setTemplateModalOpen(false);
+      setBannerSuccess(editingTemplate ? "Offer template & PDF format updated." : "Offer template & PDF format created.");
+      setTimeout(() => setBannerSuccess(null), 4000);
+      fetchTemplatesAndMeta();
+    } catch (err: any) {
+      setTplError(err.message || "Unexpected error saving template.");
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const handleUploadTemplateLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !editingTemplate) return;
+    setUploadingLogo(true);
+    setTplError(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch(`/api/offers/templates/${editingTemplate.id}/logo`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTplError(data.detail || "Failed to upload client logo.");
+        return;
+      }
+      setTplLogoPath(data.logo_storage_path);
+      fetchTemplatesAndMeta();
+    } catch (err: any) {
+      setTplError(err.message || "Error uploading logo.");
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
+  const handleRemoveTemplateLogo = async () => {
+    if (!editingTemplate) return;
+    setUploadingLogo(true);
+    try {
+      const res = await fetch(`/api/offers/templates/${editingTemplate.id}/logo`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        setTplLogoPath(null);
+        fetchTemplatesAndMeta();
+      }
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
+  const handleUploadTemplateLetterhead = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !editingTemplate) return;
+    setUploadingLetterhead(true);
+    setTplError(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch(`/api/offers/templates/${editingTemplate.id}/letterhead`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTplError(data.detail || "Failed to upload letterhead PDF.");
+        return;
+      }
+      setTplLetterheadPath(data.letterhead_storage_path);
+      fetchTemplatesAndMeta();
+    } catch (err: any) {
+      setTplError(err.message || "Error uploading letterhead PDF.");
+    } finally {
+      setUploadingLetterhead(false);
+    }
+  };
+
+  const handleRemoveTemplateLetterhead = async () => {
+    if (!editingTemplate) return;
+    setUploadingLetterhead(true);
+    try {
+      const res = await fetch(`/api/offers/templates/${editingTemplate.id}/letterhead`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        setTplLetterheadPath(null);
+        fetchTemplatesAndMeta();
+      }
+    } finally {
+      setUploadingLetterhead(false);
+    }
+  };
+
+  const handlePreviewTemplatePdf = async () => {
+    setPreviewingPdf(true);
+    setTplError(null);
+    try {
+      const mergedLayout: PdfLayoutConfig = {
+        ...tplPdfLayout,
+        signatory_name: tplSignatoryName.trim() || "Authorized Signatory",
+        signatory_title: tplSignatoryTitle.trim() || "HR Operations",
+      };
+      const res = await fetch("/api/offers/templates/preview-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          content: tplContent,
+          pdf_layout: mergedLayout,
+          client_id: tplClientId || undefined,
+          template_id: editingTemplate?.id || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setTplError(err.detail || "Failed to generate PDF preview.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err: any) {
+      setTplError(err.message || "Failed to preview PDF.");
+    } finally {
+      setPreviewingPdf(false);
+    }
+  };
+
+  const handleDeleteTemplate = async (tplId: string) => {
+    if (!confirm("Delete this offer template?")) return;
+    try {
+      const res = await fetch(`/api/offers/templates/${tplId}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        setBannerSuccess("Template deleted.");
+        setTimeout(() => setBannerSuccess(null), 3000);
+        fetchTemplatesAndMeta();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setBannerError(err.detail || "Failed to delete template.");
+      }
+    } catch (err: any) {
+      setBannerError(err.message || "Error deleting template.");
+    }
+  };
+
+  const insertPlaceholder = (key: string) => {
+    setTplContent((prev) => `${prev}${prev.endsWith(" ") || prev.endsWith("\n") ? "" : " "}{{${key}}}`);
+  };
+
+  const renderSampleTemplatePreview = useMemo(() => {
+    let out = tplContent || "";
+    for (const p of placeholders) {
+      out = out.replaceAll(`{{${p.key}}}`, p.example);
+    }
+    return out;
+  }, [tplContent, placeholders]);
+
+  const formatTime = (iso?: string | null) => {
+    if (!iso) return "—";
+    try {
+      return new Date(iso).toLocaleDateString("en-IN", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+      });
+    } catch {
+      return iso;
+    }
+  };
+
+  const formatDateOnly = (iso?: string | null) => {
+    if (!iso) return "—";
+    try {
+      return new Date(iso).toLocaleDateString("en-IN", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      });
+    } catch {
+      return iso;
+    }
+  };
+
+  const formatMoney = (val?: number | null) =>
+    Number(val || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+
+  // KPI Metrics
+  const stats = useMemo(() => {
+    return {
+      total: offers.length,
+      draftOrReady: offers.filter((o) => o.offer_status === "draft" || o.offer_status === "generated").length,
+      sent: offers.filter((o) => o.offer_status === "sent").length,
+      accepted: offers.filter((o) => o.offer_status === "accepted").length,
+      rejectedOrExpired: offers.filter((o) => o.offer_status === "rejected" || o.offer_status === "expired").length,
+    };
+  }, [offers]);
+
+  const filteredCandidates = useMemo(() => {
+    const q = candSearch.trim().toLowerCase();
+    if (!q) return candidatesList.slice(0, 50);
+    return candidatesList
+      .filter((c) => {
+        const name = `${c.first_name} ${c.last_name || ""}`.toLowerCase();
+        return name.includes(q) || (c.email || "").toLowerCase().includes(q) || c.phone.includes(q);
+      })
+      .slice(0, 50);
+  }, [candidatesList, candSearch]);
+
+  if (authLoading) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-[#f8fafc]">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <RefreshCw className="w-6 h-6 animate-spin text-slate-800" />
+          <p className="text-xs font-semibold text-slate-700">Loading Offer Management...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-[#f8fafc]">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <RefreshCw className="w-5 h-5 animate-spin text-slate-400" />
+          <p className="text-xs text-slate-500">Redirecting to login...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasAccess) {
+    return (
+      <div className="min-h-screen bg-[#f8fafc] flex flex-col items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8 text-center shadow-lg">
+          <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center mx-auto mb-4 text-amber-600">
+            <ShieldCheck className="w-6 h-6" />
+          </div>
+          <h2 className="text-base font-bold text-slate-900">Offer Management Permission Required</h2>
+          <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+            Your account does not currently have access to the Offer Management module. Ask your administrator to enable it in Team Management.
+          </p>
+          <div className="mt-6">
+            <Link
+              href="/resume-desk"
+              className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-black text-white text-xs font-semibold rounded-lg transition"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back to Workspace</span>
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#f8fafc] text-slate-800 flex flex-col font-sans selection:bg-slate-900 selection:text-white">
+      {/* Top Navbar */}
+      <header className="w-full bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
+          <div className="flex items-center gap-4">
+            <Link href="/" className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-slate-900 flex items-center justify-center text-white shadow-xs">
+                <Building2 className="w-4 h-4 text-white" />
+              </div>
+              <div className="hidden sm:block">
+                <span className="font-bold text-sm text-slate-900 tracking-tight">Kreww</span>
+              </div>
+            </Link>
+
+            <span className="text-slate-300">/</span>
+
+            <nav className="flex items-center gap-1">
+              <Link
+                href="/resume-desk"
+                className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
+              >
+                Resume Desk
+              </Link>
+              <span className="px-2.5 py-1 text-xs font-semibold text-slate-900 bg-slate-100 rounded-md">
+                Offers
+              </span>
+              {isAdmin && (
+                <Link
+                  href="/team"
+                  className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
+                >
+                  Team
+                </Link>
+              )}
+            </nav>
+          </div>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setUserDropdownOpen((prev) => !prev)}
+              className="flex items-center gap-2 px-2.5 py-1 rounded-md border border-slate-200 hover:bg-slate-50 transition cursor-pointer"
+            >
+              <div className="w-5 h-5 rounded-full bg-slate-900 text-white flex items-center justify-center font-medium text-[10px]">
+                {profile?.full_name?.charAt(0).toUpperCase() || user.email?.charAt(0).toUpperCase() || "U"}
+              </div>
+              <span className="font-medium text-slate-700 text-xs hidden sm:inline max-w-[130px] truncate">
+                {profile?.full_name || user.email?.split("@")[0]}
+              </span>
+              <ChevronDown className="w-3 h-3 text-slate-400" />
+            </button>
+
+            {userDropdownOpen && (
+              <>
+                <div className="fixed inset-0 z-30" onClick={() => setUserDropdownOpen(false)} />
+                <div className="absolute right-0 mt-1.5 w-52 bg-white border border-slate-200 rounded-md shadow-lg py-1.5 z-40 text-xs">
+                  <div className="px-3 py-2 border-b border-slate-100">
+                    <div className="font-semibold text-slate-900 truncate">{profile?.full_name || "User"}</div>
+                    <div className="text-[11px] text-slate-400 truncate">{user.email}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setUserDropdownOpen(false);
+                      await logout();
+                      router.push("/login");
+                    }}
+                    className="w-full text-left px-3 py-1.5 text-rose-600 hover:bg-rose-50 flex items-center gap-2 font-medium transition cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
+        {/* Notifications */}
+        {bannerError && (
+          <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{bannerError}</span>
+            </div>
+            <button onClick={() => setBannerError(null)} className="text-rose-500 hover:text-rose-700">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+        {bannerSuccess && (
+          <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>{bannerSuccess}</span>
+            </div>
+            <button onClick={() => setBannerSuccess(null)} className="text-emerald-600 hover:text-emerald-800">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Banner */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white border border-slate-200 p-5 rounded-xl shadow-xs">
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-lg font-bold text-slate-900">Offer Letter Management</h1>
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium border border-slate-200">
+                {profile?.tenant_name || "AT BiZ Workforce Solutions"}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Configure client-specific templates, generate PDF offer letters, dispatch via email, and track acceptance history.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={openCreateTemplateModal}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg transition cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 text-slate-500" />
+              <span>Upload / New Template</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreateError(null);
+                setCreateModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-slate-900 hover:bg-black text-white rounded-lg transition shadow-xs cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Create Offer Letter</span>
+            </button>
+          </div>
+        </div>
+
+        {/* KPI Cards */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
+            <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">Total Offers</div>
+            <div className="text-2xl font-bold text-slate-900 mt-1">{stats.total}</div>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
+            <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">Draft / Ready</div>
+            <div className="text-2xl font-bold text-indigo-700 mt-1">{stats.draftOrReady}</div>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
+            <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">Sent</div>
+            <div className="text-2xl font-bold text-amber-600 mt-1">{stats.sent}</div>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
+            <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">Accepted</div>
+            <div className="text-2xl font-bold text-emerald-700 mt-1">{stats.accepted}</div>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
+            <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">Rejected / Expired</div>
+            <div className="text-2xl font-bold text-rose-600 mt-1">{stats.rejectedOrExpired}</div>
+          </div>
+        </div>
+
+        {/* Sub-Tabs */}
+        <div className="flex items-center gap-6 border-b border-slate-200 px-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab("offers")}
+            className={`py-2.5 text-xs flex items-center gap-2 border-b-2 transition cursor-pointer ${activeTab === "offers"
+                ? "border-slate-900 text-slate-900 font-semibold"
+                : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
+              }`}
+          >
+            <FileCheck className="w-3.5 h-3.5" />
+            <span>Offer Letters ({offers.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("templates")}
+            className={`py-2.5 text-xs flex items-center gap-2 border-b-2 transition cursor-pointer ${activeTab === "templates"
+                ? "border-slate-900 text-slate-900 font-semibold"
+                : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
+              }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Client Offer Templates ({templates.length})</span>
+          </button>
+        </div>
+
+        {/* TAB 1: OFFERS LIST */}
+        {activeTab === "offers" && (
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-slate-50/50">
+              <div className="flex items-center gap-2 flex-1 flex-wrap">
+                <div className="relative flex-1 min-w-[200px] max-w-sm">
+                  <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search candidate, role, email, client..."
+                    className="w-full pl-9 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-slate-400"
+                  />
+                </div>
+
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 font-medium"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="draft">Draft</option>
+                  <option value="generated">PDF Ready</option>
+                  <option value="sent">Sent</option>
+                  <option value="accepted">Accepted</option>
+                  <option value="rejected">Rejected</option>
+                  <option value="expired">Expired</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+
+                <select
+                  value={clientFilter}
+                  onChange={(e) => setClientFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 font-medium"
+                >
+                  <option value="">All Clients</option>
+                  {clients.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleExpireOverdue}
+                  disabled={actionBusy === "expire"}
+                  className="px-2.5 py-1.5 text-[11px] font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg transition cursor-pointer disabled:opacity-50"
+                  title="Mark past-due open offers as Expired"
+                >
+                  {actionBusy === "expire" ? "Checking..." : "Expire Overdue"}
+                </button>
+                <button
+                  type="button"
+                  onClick={fetchOffers}
+                  className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-200/60 rounded-md transition cursor-pointer"
+                  title="Refresh Offers"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingOffers ? "animate-spin text-slate-900" : ""}`} />
+                </button>
+              </div>
+            </div>
+
+            {loadingOffers ? (
+              <div className="py-16 text-center text-xs text-slate-400">
+                <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2" />
+                <span>Loading offers...</span>
+              </div>
+            ) : offers.length === 0 ? (
+              <div className="py-16 text-center text-xs text-slate-500">
+                <p className="font-semibold text-slate-700 text-sm">No offer letters yet</p>
+                <p className="text-slate-400 mt-1">
+                  Create an offer letter from a candidate application to generate a PDF and send via email.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setCreateModalOpen(true)}
+                  className="mt-4 px-3.5 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-black transition cursor-pointer"
+                >
+                  + Create Offer Letter
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#f8fafc] border-b border-slate-200 text-slate-500 text-[11px] font-semibold uppercase tracking-wider">
+                    <tr>
+                      <th className="px-4 py-3">Candidate</th>
+                      <th className="px-4 py-3">Role &amp; Client Site</th>
+                      <th className="px-4 py-3">Compensation</th>
+                      <th className="px-4 py-3">Joining &amp; Validity</th>
+                      <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3">Document &amp; Delivery</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {offers.map((o) => {
+                      const meta = OFFER_STATUS_META[o.offer_status] || OFFER_STATUS_META.draft;
+                      return (
+                        <tr key={o.id} className="hover:bg-slate-50/70 transition-colors">
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-slate-900">{o.candidate_name}</div>
+                            <div className="text-[11px] text-slate-400">
+                              {o.candidate_email || o.candidate_phone || "No contact"}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-medium text-slate-800">{o.designation}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {o.client_name} • {o.site_name}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-slate-900">
+                              ₹{formatMoney(o.gross_salary_monthly)}/mo
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              CTC ₹{formatMoney(o.ctc_annual)}/yr
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="text-slate-700">Join: {formatDateOnly(o.joining_date)}</div>
+                            <div className={`text-[11px] ${o.is_expired ? "text-rose-600 font-semibold" : "text-slate-400"}`}>
+                              Valid: {formatDateOnly(o.valid_until)} {o.is_expired ? "(Overdue)" : ""}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${meta.bg} ${meta.text} ${meta.border}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} />
+                              {meta.label}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-[11px]">
+                            <div className="flex flex-col gap-0.5">
+                              {o.latest_document ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDownloadPdf(o.id)}
+                                  className="inline-flex items-center gap-1 text-indigo-600 hover:underline font-medium cursor-pointer w-fit"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>PDF Stored</span>
+                                </button>
+                              ) : (
+                                <span className="text-slate-400">No PDF yet</span>
+                              )}
+                              {o.latest_email && (
+                                <span className="text-[10px] text-slate-500 truncate max-w-[180px]">
+                                  Email ({o.latest_email.delivery_status}) → {o.latest_email.recipient_email}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => openOfferDetail(o.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-md transition shadow-2xs cursor-pointer"
+                            >
+                              <span>Manage &amp; Track</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 2: CLIENT OFFER TEMPLATES */}
+        {activeTab === "templates" && (
+          <div className="space-y-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-4 flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">Client-Specific Offer Templates</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Configure reusable templates per client with dynamic placeholders like{" "}
+                  <code className="bg-slate-100 px-1 rounded">{"{{candidate_name}}"}</code> and{" "}
+                  <code className="bg-slate-100 px-1 rounded">{"{{salary_breakup_table}}"}</code>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={openCreateTemplateModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-black text-white rounded-lg transition cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Template</span>
+              </button>
+            </div>
+
+            {loadingTemplates ? (
+              <div className="bg-white border border-slate-200 rounded-xl py-12 text-center text-xs text-slate-400">
+                Loading templates...
+              </div>
+            ) : templates.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-xl py-12 text-center text-xs text-slate-500">
+                <p className="font-semibold text-slate-700">No custom templates configured yet</p>
+                <p className="text-slate-400 mt-1">
+                  A built-in default template is used automatically, or create client-specific templates for RIL, JLL, etc.
+                </p>
+                <button
+                  type="button"
+                  onClick={openCreateTemplateModal}
+                  className="mt-4 px-3.5 py-1.5 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-black transition cursor-pointer"
+                >
+                  Create First Template
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {templates.map((tpl) => (
+                  <div
+                    key={tpl.id}
+                    className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs flex flex-col justify-between gap-3"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">{tpl.template_name}</h3>
+                          <span className="inline-block mt-1 text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                            {tpl.client_name || "All Clients (Default)"}
+                          </span>
+                          {tpl.letterhead_storage_path && (
+                            <span className="inline-block mt-1 ml-1.5 text-[10px] font-semibold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              Letterhead PDF
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${tpl.is_active
+                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              : "bg-slate-100 text-slate-500 border-slate-200"
+                            }`}
+                        >
+                          {tpl.is_active ? "Active" : "Inactive"}
+                        </span>
+                      </div>
+                      <pre className="mt-3 p-2.5 bg-slate-50 border border-slate-200/80 rounded-lg text-[11px] text-slate-600 font-sans whitespace-pre-wrap line-clamp-4">
+                        {tpl.content}
+                      </pre>
+                    </div>
+                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px]">
+                      <span className="text-slate-400">Updated {formatDateOnly(tpl.updated_at)}</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditTemplateModal(tpl)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition cursor-pointer font-medium"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTemplate(tpl.id)}
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded transition cursor-pointer"
+                            title="Delete Template"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* CREATE OFFER MODAL */}
+      {createModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-2xs">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Create &amp; Generate Offer Letter</h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Select a candidate application, enter compensation terms, and generate the offer PDF.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreateModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-md cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateOffer} className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+              {createError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{createError}</span>
+                </div>
+              )}
+
+              {/* Candidate Picker */}
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Candidate <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={candSearch}
+                  onChange={(e) => setCandSearch(e.target.value)}
+                  placeholder="Filter candidates by name, email, or phone..."
+                  className="w-full px-3 py-1.5 mb-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs"
+                />
+                <select
+                  required
+                  value={selectedCandidateId}
+                  onChange={(e) => setSelectedCandidateId(e.target.value)}
+                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs"
+                >
+                  <option value="">-- Select Candidate --</option>
+                  {filteredCandidates.map((c) => {
+                    const site = c.locations_present?.[0];
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {c.first_name} {c.last_name || ""} ({c.phone})
+                        {site?.client_name ? ` — ${site.client_name} / ${site.site_name}` : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+                {selectedCandidateObj && (
+                  <div className="mt-1.5 p-2 bg-slate-50 border border-slate-200 rounded text-[11px] text-slate-600 flex flex-wrap gap-3">
+                    <span>Email: <strong>{selectedCandidateObj.email || "Missing"}</strong></span>
+                    <span>Status: <strong>{selectedCandidateObj.display_status || "New"}</strong></span>
+                    <span>
+                      Site: <strong>{selectedCandidateObj.locations_present?.[0]?.client_name || "—"} — {selectedCandidateObj.locations_present?.[0]?.site_name || "—"}</strong>
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Offer Designation <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={formDesignation}
+                    onChange={(e) => setFormDesignation(e.target.value)}
+                    placeholder="e.g. Site Supervisor"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Offer Template</label>
+                  <select
+                    value={formTemplateId}
+                    onChange={(e) => setFormTemplateId(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg"
+                  >
+                    <option value="">Auto (Client Template or Standard Default)</option>
+                    {templates
+                      .filter((t) => t.is_active)
+                      .map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.template_name} ({t.client_name || "All Clients"})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Candidate Address
+                </label>
+                <textarea
+                  rows={2}
+                  value={formCandidateAddress}
+                  onChange={(e) => setFormCandidateAddress(e.target.value)}
+                  placeholder="House/Flat No, Street, City, State, PIN"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Monthly Gross (INR)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    required
+                    value={formGrossMonthly}
+                    onChange={(e) => {
+                      setFormGrossMonthly(e.target.value);
+                      const num = parseFloat(e.target.value);
+                      if (!Number.isNaN(num)) setFormCtcAnnual(String(Math.round(num * 12)));
+                    }}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Annual CTC (INR)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    required
+                    value={formCtcAnnual}
+                    onChange={(e) => setFormCtcAnnual(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Joining Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={formJoiningDate}
+                    onChange={(e) => setFormJoiningDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Valid Until</label>
+                  <input
+                    type="date"
+                    required
+                    value={formValidUntil}
+                    onChange={(e) => setFormValidUntil(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              {/* Salary Breakup */}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="font-semibold text-slate-700">Monthly Salary Breakup (INR)</label>
+                  <button
+                    type="button"
+                    onClick={() => setSalaryRows((prev) => [...prev, { label: "", amount: "" }])}
+                    className="text-[11px] font-semibold text-slate-700 hover:text-slate-950 cursor-pointer"
+                  >
+                    + Add Component
+                  </button>
+                </div>
+                <div className="space-y-1.5 border border-slate-200 rounded-lg p-2.5 bg-slate-50/50">
+                  {salaryRows.map((row, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Component (e.g. Basic Pay)"
+                        value={row.label}
+                        onChange={(e) => {
+                          const next = [...salaryRows];
+                          next[idx].label = e.target.value;
+                          setSalaryRows(next);
+                        }}
+                        className="flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded"
+                      />
+                      <input
+                        type="number"
+                        placeholder="Monthly Amount"
+                        value={row.amount}
+                        onChange={(e) => {
+                          const next = [...salaryRows];
+                          next[idx].amount = e.target.value;
+                          setSalaryRows(next);
+                        }}
+                        className="w-36 px-2.5 py-1.5 bg-white border border-slate-200 rounded"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setSalaryRows((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={formGeneratePdf}
+                  onChange={(e) => setFormGeneratePdf(e.target.checked)}
+                  className="rounded border-slate-300 text-slate-900"
+                />
+                <span>Immediately generate and store Offer Letter PDF</span>
+              </label>
+
+              <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateModalOpen(false)}
+                  className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingOffer}
+                  className="px-4 py-2 font-semibold bg-slate-900 hover:bg-black text-white rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {creatingOffer ? "Creating..." : formGeneratePdf ? "Create & Preview Offer PDF" : "Save Draft"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* OFFER DETAIL / SEND / STATUS MODAL */}
+      {activeOfferId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-2xs">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-3xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {activeOffer ? `Offer: ${activeOffer.candidate_name}` : "Loading Offer..."}
+                </h3>
+                {activeOffer && (
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {activeOffer.designation} • {activeOffer.client_name} ({activeOffer.site_name})
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveOfferId(null);
+                  setActiveOffer(null);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-md cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {loadingDetail || !activeOffer ? (
+              <div className="py-16 text-center text-xs text-slate-400">
+                <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2" />
+                <span>Loading offer details &amp; history...</span>
+              </div>
+            ) : (
+              <div className="p-5 overflow-y-auto space-y-5 flex-1 text-xs">
+                {/* Top Summary + PDF Actions */}
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-slate-900 text-sm">
+                        ₹{formatMoney(activeOffer.gross_salary_monthly)}/mo
+                      </span>
+                      <span className="text-slate-400">•</span>
+                      <span className="text-slate-600">CTC ₹{formatMoney(activeOffer.ctc_annual)}/yr</span>
+                      <span
+                        className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).bg
+                          } ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).text} ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).border
+                          }`}
+                      >
+                        {(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).label}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Joining: <strong>{formatDateOnly(activeOffer.joining_date)}</strong> • Valid Until:{" "}
+                      <strong>{formatDateOnly(activeOffer.valid_until)}</strong> • Template:{" "}
+                      <strong>{activeOffer.template_name}</strong>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={actionBusy === "generate"}
+                      onClick={() => handleGeneratePdf(activeOffer.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${actionBusy === "generate" ? "animate-spin" : ""}`} />
+                      <span>{activeDocs.length > 0 ? "Regenerate PDF" : "Generate PDF"}</span>
+                    </button>
+                    {activeDocs.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setShowPdfPreview((p) => !p)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>{showPdfPreview ? "Hide Preview" : "Preview PDF"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadPdf(activeOffer.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Open / Download PDF</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Inline Offer Letter PDF Preview */}
+                {activeDocs.length > 0 && showPdfPreview && activePdfPreviewUrl && (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-100">
+                    <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] font-semibold text-slate-700">
+                      <span>Offer Letter PDF Preview</span>
+                      <span className="text-slate-400 font-normal">Review before sending via email</span>
+                    </div>
+                    <iframe
+                      src={activePdfPreviewUrl}
+                      title="Offer Letter PDF Preview"
+                      className="w-full h-96 bg-white"
+                    />
+                  </div>
+                )}
+
+                {/* Send Offer Email Panel */}
+                {activeOffer.offer_status !== "rejected" &&
+                  activeOffer.offer_status !== "expired" &&
+                  activeOffer.offer_status !== "cancelled" && (
+                    <form onSubmit={handleSendOfferEmail} className="p-4 border border-slate-200 rounded-xl space-y-3">
+                      <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                        <Mail className="w-4 h-4 text-slate-700" />
+                        <span>Dispatch Offer Letter PDF via Email</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Recipient Email
+                          </label>
+                          <input
+                            type="email"
+                            required
+                            value={sendRecipient}
+                            onChange={(e) => setSendRecipient(e.target.value)}
+                            placeholder="candidate@example.com"
+                            className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Email Subject (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            value={sendSubject}
+                            onChange={(e) => setSendSubject(e.target.value)}
+                            placeholder={`Offer of Employment: ${activeOffer.designation}`}
+                            className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Additional Note to Candidate (Optional)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={sendMessage}
+                          onChange={(e) => setSendMessage(e.target.value)}
+                          placeholder="Add joining instructions or personalized greeting..."
+                          className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
+                        />
+                      </div>
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={actionBusy === "send"}
+                          className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-black text-white rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>{actionBusy === "send" ? "Sending..." : "Send Offer PDF via Email"}</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                {/* Status Transition Controls */}
+                <div className="p-4 border border-slate-200 rounded-xl space-y-2.5">
+                  <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <UserCheck className="w-4 h-4 text-slate-700" />
+                    <span>Update Offer Status</span>
+                  </div>
+                  <input
+                    type="text"
+                    value={statusReason}
+                    onChange={(e) => setStatusReason(e.target.value)}
+                    placeholder="Reason / remarks (optional, recorded in audit history)..."
+                    className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    {(["accepted", "rejected", "expired", "cancelled", "sent", "draft"] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        disabled={!!actionBusy || activeOffer.offer_status === st}
+                        onClick={() => handleUpdateOfferStatus(activeOffer.id, st)}
+                        className={`px-3 py-1 rounded-lg border text-[11px] font-semibold capitalize transition cursor-pointer disabled:opacity-40 ${st === "accepted"
+                            ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                            : st === "rejected"
+                              ? "border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                          }`}
+                      >
+                        Mark {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Audit Logs: Email Delivery + Status History */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="border border-slate-200 rounded-xl p-3.5 space-y-2">
+                    <div className="font-bold text-slate-800 flex items-center gap-1.5 text-xs">
+                      <Mail className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Email Delivery History ({activeEmailLogs.length})</span>
+                    </div>
+                    {activeEmailLogs.length === 0 ? (
+                      <p className="text-[11px] text-slate-400 italic">No emails dispatched yet.</p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                        {activeEmailLogs.map((em) => (
+                          <div key={em.id} className="p-2 bg-slate-50 border border-slate-200/70 rounded text-[11px]">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-800 truncate">{em.recipient_email}</span>
+                              <span
+                                className={`px-1.5 py-0.2 rounded text-[10px] font-semibold ${em.delivery_status === "sent"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : em.delivery_status === "dev_logged"
+                                      ? "bg-amber-100 text-amber-800"
+                                      : "bg-rose-100 text-rose-800"
+                                  }`}
+                              >
+                                {em.delivery_status}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 mt-0.5 truncate">{em.subject}</div>
+                            <div className="text-[10px] text-slate-400 mt-0.5">
+                              By {em.sent_by_name || "System"} • {formatTime(em.created_at)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="border border-slate-200 rounded-xl p-3.5 space-y-2">
+                    <div className="font-bold text-slate-800 flex items-center gap-1.5 text-xs">
+                      <History className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Offer Status History ({activeStatusHistory.length})</span>
+                    </div>
+                    {activeStatusHistory.length === 0 ? (
+                      <p className="text-[11px] text-slate-400 italic">No status history recorded.</p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                        {activeStatusHistory.map((h) => (
+                          <div key={h.id} className="p-2 bg-slate-50 border border-slate-200/70 rounded text-[11px]">
+                            <div className="font-semibold text-slate-800">
+                              {h.from_status || "new"} → {h.to_status}
+                            </div>
+                            {h.reason && <div className="text-[10px] text-slate-600 mt-0.5">{h.reason}</div>}
+                            <div className="text-[10px] text-slate-400 mt-0.5">
+                              By {h.changed_by_name || "System"} • {formatTime(h.created_at)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* CREATE / EDIT TEMPLATE MODAL */}
+      {templateModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-2xs">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-3xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {editingTemplate ? "Edit Offer Template" : "Upload Offer Template"}
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Give your template a name and upload your pre-designed PDF. Candidate details, CTC, and location will be filled automatically when sending.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTemplateModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-md cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveTemplate} className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+              {tplError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{tplError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Template Name <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={tplName}
+                    onChange={(e) => setTplName(e.target.value)}
+                    placeholder="e.g. RIL Field Operations Offer"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Client Scope</label>
+                  <select
+                    value={tplClientId}
+                    onChange={(e) => setTplClientId(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg"
+                  >
+                    <option value="">All Clients (Default)</option>
+                    {clients.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Clean Drag & Drop Offer Template PDF Upload */}
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1.5">
+                  Offer Template File (PDF)
+                </label>
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setTplDragActive(true);
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    setTplDragActive(false);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setTplDragActive(false);
+                    const file = e.dataTransfer.files?.[0];
+                    if (!file) return;
+                    if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
+                      setTplError("Please drop a valid .pdf file.");
+                      return;
+                    }
+                    setTplError(null);
+                    setTplPendingLetterheadFile(file);
+                  }}
+                  className={`border-2 border-dashed rounded-xl p-6 text-center transition ${
+                    tplDragActive
+                      ? "border-indigo-500 bg-indigo-50/80"
+                      : "border-slate-300 bg-slate-50/60 hover:border-slate-400"
+                  }`}
+                >
+                  <div className="mx-auto w-10 h-10 rounded-full bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 mb-2.5">
+                    <Upload className="w-5 h-5" />
+                  </div>
+                  {tplPendingLetterheadFile ? (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-slate-900">{tplPendingLetterheadFile.name}</p>
+                      <p className="text-[11px] text-emerald-700">Ready to upload on save</p>
+                    </div>
+                  ) : tplLetterheadPath ? (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-slate-900">Pre-designed PDF template attached</p>
+                      <p className="text-[11px] text-slate-500">Drop a new PDF here to replace it</p>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-slate-800">
+                        Drag &amp; drop your offer template PDF here
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        or click below to browse from your computer (PDF, max 5 MB)
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="mt-3 flex items-center justify-center gap-3">
+                    <label className="px-3.5 py-1.5 bg-slate-900 hover:bg-black text-white rounded-lg font-semibold text-[11px] cursor-pointer transition">
+                      {uploadingLetterhead
+                        ? "Uploading..."
+                        : tplPendingLetterheadFile || tplLetterheadPath
+                          ? "Change PDF"
+                          : "Browse PDF"}
+                      <input
+                        type="file"
+                        accept="application/pdf"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          setTplError(null);
+                          if (editingTemplate) {
+                            handleUploadTemplateLetterhead(e);
+                          } else {
+                            setTplPendingLetterheadFile(file);
+                          }
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                    {(tplPendingLetterheadFile || tplLetterheadPath) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (tplPendingLetterheadFile) {
+                            setTplPendingLetterheadFile(null);
+                          } else {
+                            handleRemoveTemplateLetterhead();
+                          }
+                        }}
+                        className="text-[11px] text-rose-600 hover:underline font-medium cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tplIsActive}
+                  onChange={(e) => setTplIsActive(e.target.checked)}
+                  className="rounded border-slate-300 text-slate-900"
+                />
+                <span>Template is active</span>
+              </label>
+
+              <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTemplateModalOpen(false)}
+                  className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingTemplate}
+                  className="px-4 py-2 font-semibold bg-slate-900 hover:bg-black text-white rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {savingTemplate ? "Saving..." : editingTemplate ? "Update Template" : "Save Template"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
