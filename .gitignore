@@ -12,6 +12,7 @@ token.json
 
 # Python
 venv/
+.venv/
 __pycache__/
 *.pyc
 
@@ -22,3 +23,7 @@ out/
 
 # Mac
 .DS_Store
+
+.cursor/*
+
+notes/*

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
 import TeamManagementModal from "@/src/components/TeamManagementModal";
+import AiScreeningModal from "@/src/components/AiScreeningModal";
 import {
   Search,
   RefreshCw,
@@ -333,6 +334,7 @@ export default function ResumeDeskDashboard() {
   const [statusHistory, setStatusHistory] = useState<StatusHistoryEntry[]>([]);
   const [loadingStatusHistory, setLoadingStatusHistory] = useState(false);
   const [notesModalCandidate, setNotesModalCandidate] = useState<Candidate | null>(null);
+  const [aiScreeningCandidates, setAiScreeningCandidates] = useState<Candidate[] | null>(null);
   const [newNoteText, setNewNoteText] = useState("");
   const [isSubmittingNote, setIsSubmittingNote] = useState(false);
 
@@ -1801,9 +1803,23 @@ export default function ResumeDeskDashboard() {
                   </div>
 
                   {selectedCount > 0 && (
-                    <span className="text-[11px] bg-rose-50 text-rose-700 font-medium px-2 py-0.5 rounded-full border border-rose-100">
-                      {selectedCount} selected
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] bg-rose-50 text-rose-700 font-medium px-2 py-0.5 rounded-full border border-rose-100">
+                        {selectedCount} selected
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAiScreeningCandidates(
+                            candidates.filter((c) => selectedCandidates[c.id])
+                          )
+                        }
+                        className="px-2.5 py-1 text-[11px] font-semibold bg-slate-900 hover:bg-black text-white rounded transition cursor-pointer flex items-center gap-1"
+                      >
+                        <Phone className="w-3 h-3" />
+                        <span>AI Call ({selectedCount})</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -2082,7 +2098,8 @@ export default function ResumeDeskDashboard() {
                                   <span className="font-mono text-slate-800">{c.phone}</span>
                                   <button
                                     type="button"
-                                    className="px-2 py-0.5 text-[10px] font-medium bg-white hover:bg-slate-50 text-slate-700 rounded border border-slate-200 flex items-center gap-1"
+                                    onClick={() => setAiScreeningCandidates([c])}
+                                    className="px-2 py-0.5 text-[10px] font-medium bg-white hover:bg-slate-50 text-slate-700 rounded border border-slate-200 flex items-center gap-1 cursor-pointer"
                                   >
                                     <span>AI Call</span>
                                     {c.ai_call_badge && c.ai_call_badge.includes("/") && (
@@ -2837,6 +2854,17 @@ export default function ResumeDeskDashboard() {
           </div>
         </div>
       )}
+
+      <AiScreeningModal
+        isOpen={!!aiScreeningCandidates}
+        onClose={() => setAiScreeningCandidates(null)}
+        selectedCandidates={aiScreeningCandidates || []}
+        token={session?.access_token}
+        onSuccess={() => {
+          fetchCandidates();
+          setSelectedCandidates({});
+        }}
+      />
     </div>
   );
 }

@@ -1,0 +1,200 @@
+from fastapi import APIRouter, Depends, HTTPException, Request, Header, status, Response
+from typing import List, Optional
+from pydantic import BaseModel, Field
+
+from app.dependencies.auth import AuthUser, get_current_user
+from app.config import settings
+from app.services.screening_service import screening_service
+
+router = APIRouter(prefix="/api/screening", tags=["AI Screening"])
+
+
+class TriggerScreeningRequest(BaseModel):
+    application_ids: List[str] = Field(
+        ...,
+        min_length=1,
+        description="List of application UUIDs to trigger screening for"
+    )
+    force_rescreen: bool = Field(
+        default=False,
+        description="Whether to allow re-screening of previously completed applications"
+    )
+
+
+class ExportCohortCsvRequest(BaseModel):
+    cohort_id: Optional[str] = Field(
+        default=None,
+        description="Existing screening cohort UUID to export CSV for"
+    )
+    application_ids: Optional[List[str]] = Field(
+        default=None,
+        description="List of application UUIDs to queue and generate CSV for"
+    )
+    force_rescreen: bool = Field(
+        default=False,
+        description="Whether to allow re-screening of completed applications if application_ids provided"
+    )
+
+
+@router.post("/trigger", status_code=status.HTTP_200_OK)
+async def trigger_screening(
+    request: TriggerScreeningRequest,
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Triggers outbound AI screening for selected candidate applications.
+    Accepts application_ids only. Validates tenant access, Indian phone numbers,
+    and authoritative job context before streaming to Sarvam.
+    """
+    if not request.application_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="application_ids list cannot be empty"
+        )
+
+    result = await screening_service.trigger_screening_batch(
+        application_ids=request.application_ids,
+        force_rescreen=request.force_rescreen,
+        auth_user=current_user
+    )
+    return result
+
+
+@router.get("/applications/{application_id}/status")
+def get_application_screening_status(
+    application_id: str,
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Returns the real-time AI screening status, latest assessment, and cycle history
+    for a given recruitment application.
+    """
+    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
+    return screening_service.get_application_screening_summary(
+        application_id=application_id,
+        tenant_id=tenant_id
+    )
+
+
+@router.get("/candidates/{candidate_id}/report")
+def get_candidate_screening_report(
+    candidate_id: str,
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Returns the real-time AI screening report, transcript, call interaction,
+    and voice recording for a given candidate.
+    """
+    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
+    return screening_service.get_candidate_screening_summary(
+        candidate_id=candidate_id,
+        tenant_id=tenant_id
+    )
+
+
+@router.get("/applications/{application_id}/interactions")
+def get_application_call_interactions(
+    application_id: str,
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Returns all telephony attempts and interaction events across all screening cycles
+    for a given recruitment application.
+    """
+    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
+    interactions = screening_service.get_application_call_interactions(
+        application_id=application_id,
+        tenant_id=tenant_id
+    )
+    return {"application_id": application_id, "interactions": interactions}
+
+
+@router.get("/cohorts/{cohort_id}/status")
+async def get_cohort_status(
+    cohort_id: str,
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Polls real-time cohort ingestion status from Sarvam Voice Agent Campaign.
+    Syncs terminal status (completed, failed) and rejected record summaries to Supabase.
+    """
+    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
+    return await screening_service.get_cohort_status(cohort_id=cohort_id, tenant_id=tenant_id)
+
+
+@router.get("/cohorts/{cohort_id}/csv")
+def download_cohort_csv(
+    cohort_id: str,
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Downloads the RFC 4180 compliant CSV for an existing screening cohort.
+    """
+    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
+    csv_data = screening_service.get_cohort_csv(cohort_id=cohort_id, tenant_id=tenant_id)
+    return Response(
+        content=csv_data["csv_content"],
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{csv_data["csv_filename"]}"'}
+    )
+
+
+@router.post("/cohorts/export-csv")
+async def export_cohort_csv(
+    request: ExportCohortCsvRequest,
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Exports or generates a downloadable RFC 4180 compliant CSV.
+    If cohort_id is provided, exports the existing cohort CSV.
+    If application_ids are provided, queues the screening cycles and returns the generated CSV.
+    """
+    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
+    if request.cohort_id:
+        return screening_service.get_cohort_csv(cohort_id=request.cohort_id, tenant_id=tenant_id)
+    elif request.application_ids:
+        return await screening_service.trigger_screening_batch(
+            application_ids=request.application_ids,
+            force_rescreen=request.force_rescreen,
+            auth_user=current_user
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either cohort_id or application_ids must be provided"
+        )
+
+
+@router.post("/cohorts/{cohort_id}/cancel")
+def cancel_screening_cohort(
+    cohort_id: str,
+    reason: Optional[str] = "Abandoned before upload",
+    current_user: AuthUser = Depends(get_current_user)
+):
+    """
+    Safely cancels an un-uploaded screening cohort and its queued cycles.
+    Never cancels cycles that are already IN_PROGRESS, COMPLETED, or FAILED.
+    """
+    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
+    return screening_service.cancel_screening_cohort(
+        cohort_id=cohort_id,
+        tenant_id=tenant_id,
+        reason=reason
+    )
+
+
+@router.post("/webhooks/sarvam")
+async def sarvam_webhook(
+    request: Request,
+    x_webhook_secret: Optional[str] = Header(None, alias="X-Webhook-Secret")
+):
+    """
+    Inbound webhook receiver for Sarvam AI Voice Agent call events.
+    Strictly authenticated via X-Webhook-Secret header. Fails closed (401)
+    if missing or invalid.
+    """
+    raw_body = await request.body()
+    return await screening_service.process_sarvam_webhook(
+        raw_body=raw_body,
+        webhook_secret_header=x_webhook_secret
+    )

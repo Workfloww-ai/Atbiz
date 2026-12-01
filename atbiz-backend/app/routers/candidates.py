@@ -370,6 +370,25 @@ def list_candidates(
                 if aid:
                     latest_history_by_app[aid] = enriched_row
 
+        # Fetch active or latest screening cycles for these applications
+        app_ids = [a["id"] for a in apps_map.values() if a.get("id")]
+        cycles_map = {}
+        if app_ids:
+            try:
+                cycles_res = supabase.table("screening_cycles")\
+                    .select("id, application_id, status, cycle_number, created_at")\
+                    .eq("tenant_id", t_id)\
+                    .in_("application_id", app_ids)\
+                    .is_("deleted_at", "null")\
+                    .order("created_at", desc=True)\
+                    .execute()
+                for cy in (cycles_res.data or []):
+                    aid = cy.get("application_id")
+                    if aid and aid not in cycles_map:
+                        cycles_map[aid] = cy
+            except Exception as e:
+                pass
+
         for c in candidate_list:
             app = apps_map.get(c["id"])
             attrs = c.get("extracted_attributes") or {}
@@ -384,6 +403,23 @@ def list_candidates(
             c["notes"] = attrs.get("notes", [])
             c["comments_count"] = len(c["notes"])
             c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
+            
+            # Check screening cycle state to dynamically show AI Call In Progress / Completed
+            cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
+            c["screening_status"] = cycle.get("status") if cycle else None
+            
+            if cycle and cycle.get("status") in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
+                c["display_status"] = "AI Call Initiated"
+                c["ai_call_badge"] = "In Progress"
+            elif cycle and cycle.get("status") == "COMPLETED":
+                c["display_status"] = "AI Call Completed"
+                c["ai_call_badge"] = "Completed"
+            elif cycle and cycle.get("status") == "FAILED":
+                c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
+                c["ai_call_badge"] = "Failed (Retry)"
+            else:
+                c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
+                c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
             file_id = c.get("drive_file_id")
             c["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
             
