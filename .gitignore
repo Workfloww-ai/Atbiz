@@ -22,3 +22,7 @@ out/
 
 # Mac
 .DS_Store
+
+.cursor/*
+
+notes/*
