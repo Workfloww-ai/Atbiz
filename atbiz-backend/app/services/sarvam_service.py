@@ -81,52 +81,74 @@ class SarvamService:
                 logger.debug(f"Failed to decode Sarvam JWT payload for expiry check: {e}")
         return True
 
+    @staticmethod
+    def _is_valid_workspace_api_key(api_key: Optional[str]) -> bool:
+        """
+        Validates that a configured SARVAM_API_KEY is a Voice Agents Workspace API key
+        for apps.sarvam.ai rather than an empty value or an `sk_` Model API key.
+        """
+        if not api_key or not api_key.strip():
+            return False
+        key = api_key.strip()
+        if key.startswith("sk_"):
+            logger.warning(
+                "SARVAM_API_KEY starts with 'sk_' (Sarvam Model API key), which apps.sarvam.ai rejects with 401. "
+                "Generate a Voice Agents Workspace API Key in apps.sarvam.ai -> Settings -> API Key."
+            )
+            return False
+        return True
+
     def _resolve_token(self) -> Optional[str]:
         """
-        Resolves the most authoritative unexpired credential for Sarvam Voice Agent API calls.
-        Prioritizes explicit instance access_token/api_key, then settings,
-        re-checks .env on disk if settings token is expired,
-        and falls back to cached MCP remote session tokens if available locally.
+        Resolves the most authoritative credential for Sarvam Voice Agent API calls.
+        Prioritizes a non-expiring Workspace API key (SARVAM_API_KEY) for production
+        reliability, then falls back to an unexpired OAuth JWT (SARVAM_ACCESS_TOKEN)
+        from instance/settings/.env or local MCP auth cache for local development.
         """
-        if self._is_valid_token(self.access_token):
-            return self.access_token.strip()
-
-        if self.api_key and self.api_key.strip():
+        # 1. Prefer non-expiring Workspace API Key (production-safe)
+        if self._is_valid_workspace_api_key(self.api_key):
             return self.api_key.strip()
 
-        # Check settings
-        settings_token = getattr(settings, "SARVAM_ACCESS_TOKEN", "")
-        if self._is_valid_token(settings_token):
-            return settings_token.strip()
-
         settings_key = getattr(settings, "SARVAM_API_KEY", "")
-        if settings_key and settings_key.strip():
+        if self._is_valid_workspace_api_key(settings_key):
             return settings_key.strip()
 
-        # Check .env directly in case it was updated after server startup
+        # 2. Check .env on disk for an updated Workspace API Key or Access Token
+        env_paths = [
+            os.path.join(os.path.dirname(__file__), "..", "..", ".env"),
+            os.path.abspath(".env"),
+            os.path.abspath("atbiz-backend/.env")
+        ]
+        env_access_token: Optional[str] = None
         try:
-            env_paths = [
-                os.path.join(os.path.dirname(__file__), "..", "..", ".env"),
-                os.path.abspath(".env"),
-                os.path.abspath("atbiz-backend/.env")
-            ]
             for ep in env_paths:
                 if os.path.isfile(ep):
                     with open(ep, "r") as ef:
                         for line in ef:
                             line = line.strip()
-                            if line.startswith("SARVAM_ACCESS_TOKEN="):
+                            if line.startswith("SARVAM_API_KEY="):
+                                file_key = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                if self._is_valid_workspace_api_key(file_key):
+                                    return file_key
+                            elif line.startswith("SARVAM_ACCESS_TOKEN=") and not env_access_token:
                                 file_token = line.split("=", 1)[1].strip().strip('"').strip("'")
                                 if self._is_valid_token(file_token):
-                                    return file_token
-                            elif line.startswith("SARVAM_API_KEY="):
-                                file_key = line.split("=", 1)[1].strip().strip('"').strip("'")
-                                if file_key:
-                                    return file_key
+                                    env_access_token = file_token
         except Exception as e:
             logger.debug(f"Could not inspect .env for fresh token: {e}")
 
-        # Local cached token fallback for seamless local developer runtime
+        # 3. Fall back to unexpired OAuth JWT (instance -> settings -> .env)
+        if self._is_valid_token(self.access_token):
+            return self.access_token.strip()
+
+        settings_token = getattr(settings, "SARVAM_ACCESS_TOKEN", "")
+        if self._is_valid_token(settings_token):
+            return settings_token.strip()
+
+        if env_access_token:
+            return env_access_token
+
+        # 4. Local cached MCP token fallback (local developer runtime only)
         try:
             mcp_auth_dir = os.path.expanduser("~/.mcp-auth/mcp-remote-v1")
             if os.path.isdir(mcp_auth_dir):
