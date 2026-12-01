@@ -140,7 +140,7 @@ export default function WelcomePage() {
         <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
           <div className="flex items-center gap-2">
             <Building2 className="w-4 h-4 text-slate-600" />
-            <span className="font-medium text-slate-700">Powered by Lucid Intelligence • Client: AT BiZ Workforce Solutions Ltd.</span>
+            <span className="font-medium text-slate-700">Powered by Kreww</span>
           </div>
           <div>
             <span>Enterprise Security & Role-Based Access Control</span>

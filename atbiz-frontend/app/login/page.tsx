@@ -336,7 +336,7 @@ export default function LoginPage() {
         <div className="mt-8 pt-5 border-t border-slate-100 flex items-center justify-center gap-1.5 text-center">
           <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
           <p className="text-[11px] text-slate-500 font-medium">
-            Powered by Lucid Intelligence • Client: AT BiZ
+            Powered by Kreww
           </p>
         </div>
       </div>
