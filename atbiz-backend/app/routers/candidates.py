@@ -75,27 +75,85 @@ def get_clients_and_sites_tree(tenant_id: Optional[str] = None):
             site_roles.setdefault(s_id, {})
             site_roles[s_id][role] = site_roles[s_id].get(role, 0) + 1
 
+    # 4. Fetch active drive_tree from tenant settings
+    drive_tree = None
+    try:
+        t_res = supabase.table("tenants").select("settings").eq("id", t_id).execute()
+        if t_res.data:
+            drive_tree = (t_res.data[0].get("settings") or {}).get("drive_tree")
+    except Exception:
+        pass
+
+    def _normalize(s: str) -> str:
+        import re
+        return re.sub(r'[^a-zA-Z0-9]', '', s or '').lower()
+
     tree = []
     for c in clients:
-        c_sites = [s for s in sites if s["client_id"] == c["id"]]
+        c_id = c["id"]
+        c_count = client_counts.get(c_id, 0)
+        c_sites = [s for s in sites if s["client_id"] == c_id]
+
+        matched_drive_client_sites = None
+        if drive_tree:
+            c_name_norm = _normalize(c.get("name"))
+            c_code_norm = _normalize(c.get("code"))
+            for drive_c_name, drive_c_sites in drive_tree.items():
+                dc_norm = _normalize(drive_c_name)
+                if dc_norm in c_name_norm or c_name_norm in dc_norm or dc_norm == c_code_norm:
+                    matched_drive_client_sites = drive_c_sites
+                    break
+
+        # If drive_tree is active and this client folder was deleted/not in Drive, and has 0 candidates, omit it
+        if drive_tree is not None and matched_drive_client_sites is None and c_count == 0:
+            continue
+
+        site_items = []
+        for s in c_sites:
+            s_id = s["id"]
+            s_count = site_counts.get(s_id, 0)
+
+            matched_drive_roles = None
+            if matched_drive_client_sites is not None:
+                s_state_norm = _normalize(s.get("state"))
+                s_name_norm = _normalize(s.get("site_name"))
+                s_code_norm = _normalize(s.get("site_code"))
+                for drive_s_name, drive_roles in matched_drive_client_sites.items():
+                    ds_norm = _normalize(drive_s_name)
+                    if ds_norm == s_state_norm or ds_norm in s_name_norm or s_state_norm in ds_norm or ds_norm == s_code_norm:
+                        matched_drive_roles = drive_roles
+                        break
+
+            # If drive_tree is active and this site folder was deleted/not in Drive, and has 0 candidates, omit it
+            if matched_drive_client_sites is not None and matched_drive_roles is None and s_count == 0:
+                continue
+
+            # Roles under site: active in Drive or having active candidates
+            roles_set = set()
+            if matched_drive_roles is not None:
+                roles_set.update(matched_drive_roles)
+            roles_set.update(site_roles.get(s_id, {}).keys())
+
+            role_items = [
+                {"name": role_name, "count": site_roles.get(s_id, {}).get(role_name, 0)}
+                for role_name in roles_set
+            ]
+            role_items.sort(key=lambda x: (-x["count"], x["name"]))
+
+            site_items.append({
+                "id": s["id"],
+                "state": s["state"],
+                "name": s["site_name"] or s["state"],
+                "count": s_count,
+                "roles": role_items
+            })
+
         tree.append({
             "id": c["id"],
             "code": c["code"],
             "name": c["name"],
-            "count": client_counts.get(c["id"], 0),
-            "sites": [
-                {
-                    "id": s["id"],
-                    "state": s["state"],
-                    "name": s["site_name"] or s["state"],
-                    "count": site_counts.get(s["id"], 0),
-                    "roles": [
-                        {"name": role_name, "count": r_count}
-                        for role_name, r_count in sorted(site_roles.get(s["id"], {}).items(), key=lambda x: -x[1])
-                    ]
-                }
-                for s in c_sites
-            ]
+            "count": c_count,
+            "sites": site_items
         })
 
     return {
@@ -140,24 +198,21 @@ def list_candidates(
     if role:
         if site_id:
             # Candidate must have this role specifically at this site
+            # 1. Via multi-location entry
             m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
                 "extracted_attributes", {"locations_present": [{"site_id": site_id, "role_name": role}]}
             ).execute().data or []
-            role_cand_ids = set(c["id"] for c in m1)
-            # Fallback if locations_present not set
-            if not role_cand_ids:
-                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
-                role_cand_ids = set(c["id"] for c in m2)
+            # 2. Or via drive folder path
+            m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
+            role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
             filtered_candidate_ids = role_cand_ids
         elif client_id:
             # Candidate must have this role at this client
             m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
                 "extracted_attributes", {"locations_present": [{"client_id": client_id, "role_name": role}]}
             ).execute().data or []
-            role_cand_ids = set(c["id"] for c in m1)
-            if not role_cand_ids:
-                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
-                role_cand_ids = set(c["id"] for c in m2)
+            m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
+            role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
             filtered_candidate_ids = role_cand_ids
         else:
             # Global role filter
@@ -184,6 +239,32 @@ def list_candidates(
             filtered_candidate_ids = filtered_candidate_ids.intersection(app_cand_ids)
         else:
             filtered_candidate_ids = app_cand_ids
+
+    # When both role and site_id/client_id are filtered, ensure exact alignment with meta/tree role resolution
+    if role and (site_id or client_id) and filtered_candidate_ids:
+        c_rows = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").in_("id", list(filtered_candidate_ids)).execute().data or []
+        verified_ids = set()
+        for cand in c_rows:
+            attrs = cand.get("extracted_attributes") or {}
+            locs = attrs.get("locations_present") or []
+            cand_role = None
+            if site_id:
+                matched_loc = next((l for l in locs if l.get("site_id") == site_id), None)
+                if matched_loc and matched_loc.get("role_name"):
+                    cand_role = matched_loc["role_name"]
+            elif client_id:
+                matched_loc = next((l for l in locs if l.get("client_id") == client_id), None)
+                if matched_loc and matched_loc.get("role_name"):
+                    cand_role = matched_loc["role_name"]
+
+            if not cand_role:
+                parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
+                cand_role = parts[2] if len(parts) >= 3 else "General"
+
+            if cand_role and cand_role.strip().lower() == role.strip().lower():
+                verified_ids.add(cand["id"])
+
+        filtered_candidate_ids = verified_ids
 
     if filtered_candidate_ids is not None:
         if not filtered_candidate_ids:
@@ -249,6 +330,11 @@ def list_candidates(
                     c["other_locations"] = locs
             else:
                 c["other_locations"] = locs
+
+            if not c.get("contextual_role"):
+                parts = [p.strip() for p in (c.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
+                if len(parts) >= 3:
+                    c["contextual_role"] = parts[2]
 
         if (sort_by or "").lower() == "status":
             candidate_list.sort(key=lambda x: (x.get("display_status") or "").lower(), reverse=desc)
