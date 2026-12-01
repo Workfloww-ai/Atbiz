@@ -350,7 +350,7 @@ export default function TeamManagementModal({
               Team & Permissions
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : tenantName || "AT BiZ Workforce Solutions"} • Manage roles, client scope & modules
+              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : `Client: ${tenantName || "AT BiZ Workforce Solutions"}`} • Lucid Intelligence Workspace
             </p>
           </div>
           <button

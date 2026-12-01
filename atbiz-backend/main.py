@@ -14,8 +14,8 @@ async def lifespan(app: FastAPI):
     scheduler.stop()
 
 app = FastAPI(
-    title="AT BiZ API",
-    description="Multi-Tenant Recruitment and Workforce Management Platform Backend",
+    title="Lucid Intelligence API",
+    description="Lucid Intelligence Recruitment and Workforce Platform Backend (Client: AT BiZ)",
     version="1.0.0",
     lifespan=lifespan
 )
@@ -39,7 +39,7 @@ app.include_router(users.router)
 def home():
     return {
         "status": "success",
-        "message": "AT BiZ Backend is running",
+        "message": "Lucid Intelligence Backend is running (Client: AT BiZ)",
         "version": "1.0.0",
         "docs_url": "/docs"
     }

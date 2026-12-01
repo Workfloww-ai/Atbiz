@@ -35,7 +35,7 @@ class Settings:
 
     # Email / Resend Configuration
     RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
-    RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "AT BiZ <notifications@atbiz.in>")
+    RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "Lucid Intelligence <notifications@atbiz.in>")
     FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 
 settings = Settings()

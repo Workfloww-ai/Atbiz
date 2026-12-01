@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
 import TeamManagementModal from "@/src/components/TeamManagementModal";
@@ -865,8 +866,8 @@ export default function ResumeDeskDashboard() {
     }
   }, [authLoading, user, hasResumeDeskAccess, hasPipelineAccess, activeTab]);
 
-  // 1. Loading screen while authenticating (only shown if there is no cached profile)
-  if (authLoading && !profile) {
+  // 1. Loading screen while authenticating
+  if (authLoading) {
     return (
       <div className="flex h-screen w-full items-center justify-center bg-[#f8fafc]">
         <div className="flex flex-col items-center gap-3 text-center">
@@ -1196,14 +1197,13 @@ export default function ResumeDeskDashboard() {
             <div className="flex items-center gap-2">
               {/* Manage Team Button (For Admins / Super Admins / Developers) */}
               {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setTeamModalOpen(true)}
+                <Link
+                  href="/team"
                   className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white text-slate-700 hover:text-slate-900 hover:bg-slate-50 rounded-md border border-slate-200 shadow-2xs transition cursor-pointer"
                 >
                   <Users className="w-3.5 h-3.5 text-slate-500" />
                   <span>Team</span>
-                </button>
+                </Link>
               )}
 
               {/* Module Switcher Dropdown */}

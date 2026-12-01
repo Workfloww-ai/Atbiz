@@ -41,10 +41,10 @@ export default function WelcomePage() {
             </div>
             <div>
               <span className="font-bold text-base text-slate-900 tracking-tight">
-                AT BiZ
+                Lucid Intelligence
               </span>
               <span className="text-[10px] uppercase font-semibold ml-2 px-1.5 py-0.2 bg-slate-100 text-slate-700 border border-slate-200 rounded">
-                Enterprise
+                Client: AT BiZ
               </span>
             </div>
           </div>
@@ -98,12 +98,12 @@ export default function WelcomePage() {
 
           {/* Heading */}
           <h1 className="text-3xl sm:text-4xl font-extrabold text-slate-900 tracking-tight leading-tight">
-            Welcome to AT BiZ
+            Lucid Intelligence
           </h1>
 
           {/* Subtitle */}
           <p className="mt-3 text-sm sm:text-base text-slate-600 max-w-md mx-auto leading-relaxed">
-            Enterprise Workforce Solutions & Operational Management Portal.
+            Enterprise Workforce & Operational Intelligence Platform.
           </p>
           <p className="mt-1 text-xs text-slate-400 max-w-sm mx-auto">
             Please sign in to access your organization workspace and services.
@@ -140,7 +140,7 @@ export default function WelcomePage() {
         <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
           <div className="flex items-center gap-2">
             <Building2 className="w-4 h-4 text-slate-600" />
-            <span className="font-medium text-slate-700">AT BiZ Workforce Solutions Ltd.</span>
+            <span className="font-medium text-slate-700">Powered by Lucid Intelligence • Client: AT BiZ Workforce Solutions Ltd.</span>
           </div>
           <div>
             <span>Enterprise Security & Role-Based Access Control</span>

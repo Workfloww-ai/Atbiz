@@ -155,9 +155,9 @@ export default function LoginPage() {
           <div className="w-12 h-12 rounded-xl bg-slate-900 flex items-center justify-center text-white shadow-xs mb-3.5">
             <Building2 className="w-6 h-6 text-white" />
           </div>
-          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">AT BiZ Platform</h1>
+          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Lucid Intelligence</h1>
           <p className="text-xs text-slate-500 mt-1 font-medium">
-            Enterprise Workforce & Operational Management
+            Enterprise Workforce Platform • Client: AT BiZ
           </p>
         </div>
 
@@ -327,7 +327,7 @@ export default function LoginPage() {
               disabled={isSubmitting}
               className="w-full mt-3 bg-slate-900 hover:bg-black text-white font-semibold py-2.5 px-4 rounded-lg text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs disabled:opacity-50"
             >
-              {isSubmitting ? "Signing in..." : "Sign in to AT BiZ"}
+              {isSubmitting ? "Signing in..." : "Sign in to Lucid Intelligence"}
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
@@ -336,7 +336,7 @@ export default function LoginPage() {
         <div className="mt-8 pt-5 border-t border-slate-100 flex items-center justify-center gap-1.5 text-center">
           <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
           <p className="text-[11px] text-slate-500 font-medium">
-            Secure multi-tenant workforce workspace
+            Powered by Lucid Intelligence • Client: AT BiZ
           </p>
         </div>
       </div>
