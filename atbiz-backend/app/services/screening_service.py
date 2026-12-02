@@ -1172,7 +1172,7 @@ class ScreeningService:
     ) -> None:
         """
         Background task: downloads dual-channel WAV from Sarvam Analytics API,
-        uploads it to Supabase Storage ('screening-recordings'), and updates voice_recordings.storage_url.
+        uploads it to Supabase Storage ('voice-recordings'), and updates voice_recordings.storage_url.
         """
         try:
             audio_bytes = await self.sarvam.download_recording(interaction_id)
@@ -1183,13 +1183,13 @@ class ScreeningService:
             safe_name = f"{interaction_id.replace('/', '_')}.wav"
 
             def _upload_and_update() -> None:
-                self.supabase.storage.from_("screening-recordings").upload(
+                self.supabase.storage.from_("voice-recordings").upload(
                     safe_name,
                     audio_bytes,
                     {"content-type": "audio/wav", "upsert": "true"},
                 )
                 # Store canonical bucket/object path; sign on read so links never expire
-                stored_ref = f"screening-recordings/{safe_name}"
+                stored_ref = f"voice-recordings/{safe_name}"
                 self.supabase.table("voice_recordings").update({
                     "storage_url": stored_ref
                 }).eq("cycle_id", cycle_id).eq("tenant_id", tenant_id).execute()
@@ -1200,13 +1200,13 @@ class ScreeningService:
             logger.exception(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
 
     def _sign_recording_urls(self, recordings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Resolves canonical 'screening-recordings/<object>' paths into short-lived signed URLs on read."""
+        """Resolves canonical 'voice-recordings/<object>' paths into short-lived signed URLs on read."""
         for rec in recordings:
             url = rec.get("storage_url")
-            if isinstance(url, str) and url.startswith("screening-recordings/"):
-                object_path = url[len("screening-recordings/"):]
+            if isinstance(url, str) and url.startswith(("voice-recordings/", "screening-recordings/")):
+                bucket, object_path = url.split("/", 1)
                 try:
-                    signed = self.supabase.storage.from_("screening-recordings").create_signed_url(object_path, 3600)
+                    signed = self.supabase.storage.from_(bucket).create_signed_url(object_path, 3600)
                     signed_url = signed.get("signedURL") or signed.get("signedUrl") if isinstance(signed, dict) else None
                     if signed_url:
                         rec["storage_url"] = signed_url
