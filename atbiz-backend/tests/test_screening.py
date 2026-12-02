@@ -1084,6 +1084,7 @@ def test_cancel_screening_cohort_blocks_submitted_or_completed():
 test_app = FastAPI()
 test_app.include_router(screening.router)
 test_app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook, methods=["POST"])
+test_app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook_health, methods=["GET"])
 
 
 def test_api_screening_endpoints_unauthorized():
@@ -1108,6 +1109,26 @@ def test_api_screening_endpoints_unauthorized():
         headers={"Authorization": "Bearer invalid_expired_jwt_token"}
     )
     assert res.status_code == 401
+
+
+@pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
+def test_api_screening_webhook_get_health_check(route):
+    """Verify both webhook GET routes return 200 without invoking webhook processing or DB writes."""
+    client = TestClient(test_app)
+    with patch.object(
+        screening.screening_service,
+        "process_sarvam_webhook",
+        new_callable=AsyncMock
+    ) as mock_process, patch.object(
+        screening.screening_service,
+        "supabase",
+        new_callable=MagicMock
+    ) as mock_supabase:
+        res = client.get(route)
+        assert res.status_code == 200
+        assert res.json() == {"status": "ok", "service": "sarvam-webhook"}
+        mock_process.assert_not_called()
+        mock_supabase.table.assert_not_called()
 
 
 @pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])

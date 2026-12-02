@@ -40,6 +40,7 @@ app.include_router(users.router)
 app.include_router(screening.router)
 # Webhook alias for /api/webhooks/sarvam
 app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook, methods=["POST"], tags=["AI Screening"])
+app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook_health, methods=["GET"], tags=["AI Screening"])
 
 @app.get("/")
 def home():

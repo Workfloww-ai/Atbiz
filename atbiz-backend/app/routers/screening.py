@@ -183,6 +183,15 @@ def cancel_screening_cohort(
     )
 
 
+@router.get("/webhooks/sarvam", status_code=status.HTTP_200_OK)
+def sarvam_webhook_health():
+    """
+    Health-check endpoint for the Sarvam webhook receiver.
+    Returns HTTP 200 without invoking webhook processing or database writes.
+    """
+    return {"status": "ok", "service": "sarvam-webhook"}
+
+
 @router.post("/webhooks/sarvam")
 async def sarvam_webhook(
     request: Request,
