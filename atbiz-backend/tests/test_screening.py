@@ -1,5 +1,7 @@
 import io
 import csv
+import hmac
+import hashlib
 import json
 import time
 import pytest
@@ -77,10 +79,12 @@ def test_sarvam_webhook_secret_invalid_or_mismatch():
 
 
 def test_sarvam_webhook_secret_unconfigured_fails_closed():
-    service = SarvamService(webhook_secret="")
-    # Fails closed even if caller sends empty string
-    assert service.verify_webhook_secret("") is False
-    assert service.verify_webhook_secret("some_secret") is False
+    for empty_val in ("", "   "):
+        service = SarvamService(webhook_secret=empty_val)
+        # Fails closed even if caller sends empty string, None, or arbitrary secret
+        assert service.verify_webhook_secret("") is False
+        assert service.verify_webhook_secret(None) is False
+        assert service.verify_webhook_secret("some_secret") is False
 
 
 def test_sarvam_webhook_secret_whitespace_handling():
@@ -588,12 +592,26 @@ async def test_webhook_unauthorized_invalid_secret():
     assert excinfo.value.status_code == 401
 
 
+TEST_SIGNING_SECRET = "whsec_test_signing_secret_001"
+
+
+def _make_sarvam_signature(raw_body: bytes, signing_secret: str = TEST_SIGNING_SECRET, ts: int | None = None) -> tuple[str, str]:
+    """Deterministic helper to compute Sarvam-Signature and Sarvam-Timestamp headers for tests."""
+    ts_str = str(int(time.time()) if ts is None else ts)
+    digest = hmac.new(
+        signing_secret.encode("utf-8"),
+        f"{ts_str}.".encode("utf-8") + raw_body,
+        hashlib.sha256
+    ).hexdigest()
+    return f"sha256={digest}", ts_str
+
+
 @pytest.mark.asyncio
 async def test_webhook_successful_processing_complete_payload():
     """Verify complete representative Sarvam payload is parsed and persisted correctly."""
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
         db_client=mock_supabase
     )
 
@@ -652,8 +670,11 @@ async def test_webhook_successful_processing_complete_payload():
     mock_supabase.table.side_effect = table_router
 
     raw_body = json.dumps(REPRESENTATIVE_WEBHOOK_PAYLOAD).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     result = await service.process_sarvam_webhook(
         raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         webhook_secret_header="secret_abc"
     )
 
@@ -671,7 +692,7 @@ async def test_webhook_idempotency_duplicate_attempt_delivery():
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
         db_client=mock_supabase
     )
 
@@ -726,8 +747,11 @@ async def test_webhook_idempotency_duplicate_attempt_delivery():
     mock_supabase.table.side_effect = table_router
 
     raw_body = json.dumps(REPRESENTATIVE_WEBHOOK_PAYLOAD).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     result = await service.process_sarvam_webhook(
         raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         webhook_secret_header="secret_abc"
     )
 
@@ -743,7 +767,7 @@ async def test_webhook_terminal_state_preservation():
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
         db_client=mock_supabase
     )
 
@@ -777,8 +801,11 @@ async def test_webhook_terminal_state_preservation():
 
     mock_supabase.table.side_effect = lambda t: cycle_query if t == "screening_cycles" else interaction_query
 
+    sig, ts = _make_sarvam_signature(raw_body)
     result = await service.process_sarvam_webhook(
         raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         webhook_secret_header="secret_abc"
     )
     assert result["status"] == "success"
@@ -794,7 +821,7 @@ async def test_webhook_concurrent_delivery_unique_constraint_conflict_handled_sa
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
         db_client=mock_supabase
     )
 
@@ -908,7 +935,13 @@ async def test_webhook_concurrent_delivery_unique_constraint_conflict_handled_sa
     raw_body = json.dumps(payload).encode("utf-8")
 
     # Simulate Request 1 (inserts into DB)
-    res1 = await service.process_sarvam_webhook(raw_body=raw_body, webhook_secret_header="secret_abc")
+    sig, ts = _make_sarvam_signature(raw_body)
+    res1 = await service.process_sarvam_webhook(
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
+        webhook_secret_header="secret_abc"
+    )
     assert res1["status"] == "success"
     assert len(db_store) == 1
 
@@ -939,7 +972,12 @@ async def test_webhook_concurrent_delivery_unique_constraint_conflict_handled_sa
     mock_supabase.table.side_effect = table_router_race
 
     # Request 2 must NOT throw 500 error! It should handle the unique constraint violation gracefully.
-    res2 = await service.process_sarvam_webhook(raw_body=raw_body, webhook_secret_header="secret_abc")
+    res2 = await service.process_sarvam_webhook(
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
+        webhook_secret_header="secret_abc"
+    )
     assert res2["status"] == "success"
     assert res2["attempt_id"] == attempt_id
 
@@ -1072,14 +1110,147 @@ def test_api_screening_endpoints_unauthorized():
     assert res.status_code == 401
 
 
-def test_api_screening_webhook_unauthorized():
-    """Verify that the webhook endpoint rejects requests without X-Webhook-Secret."""
+@pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
+def test_api_screening_webhook_auth_matrix(route):
+    """Verify both webhook routes enforce Sarvam HMAC-SHA256 signed webhook auth and optional X-Webhook-Secret."""
     client = TestClient(test_app)
-    res = client.post(
-        "/api/screening/webhooks/sarvam",
-        json=REPRESENTATIVE_WEBHOOK_PAYLOAD
-    )
-    assert res.status_code == 401
+    raw_body = b"{}"
+    fixed_now = 1796120000
+
+    with patch("app.services.sarvam_service.time.time", return_value=fixed_now):
+        valid_sig, valid_ts = _make_sarvam_signature(raw_body, TEST_SIGNING_SECRET, ts=fixed_now)
+
+        # 1. Missing signing secret -> 401
+        with patch.object(screening.screening_service.sarvam, "signing_secret", ""), \
+             patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+            res = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res.status_code == 401
+
+        # 2-9 & 12: Configured signing secret, no X-Webhook-Secret configured (optional)
+        with patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
+             patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+            # Valid HMAC signature accepted
+            res_ok = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_ok.status_code == 200
+            assert res_ok.json() == {"status": "ignored", "reason": "missing_user_identifier"}
+
+            # Invalid HMAC signature rejected with 401
+            bad_sig = "sha256=" + ("0" * 64)
+            res_bad_sig = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": bad_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_bad_sig.status_code == 401
+
+            # Missing signature rejected
+            res_no_sig = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Timestamp": valid_ts}
+            )
+            assert res_no_sig.status_code == 401
+
+            # Missing timestamp rejected
+            res_no_ts = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig}
+            )
+            assert res_no_ts.status_code == 401
+
+            # Expired timestamp (>300s old) rejected
+            expired_sig, expired_ts = _make_sarvam_signature(raw_body, TEST_SIGNING_SECRET, ts=fixed_now - 301)
+            res_expired = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": expired_sig, "Sarvam-Timestamp": expired_ts}
+            )
+            assert res_expired.status_code == 401
+
+            # Future timestamp beyond tolerance (>300s ahead) rejected
+            future_sig, future_ts = _make_sarvam_signature(raw_body, TEST_SIGNING_SECRET, ts=fixed_now + 301)
+            res_future = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": future_sig, "Sarvam-Timestamp": future_ts}
+            )
+            assert res_future.status_code == 401
+
+            # Modified request body rejected
+            res_tampered = client.post(
+                route,
+                content=b'{"tampered":true}',
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_tampered.status_code == 401
+
+            # Signature with incorrect format rejected
+            res_malformed_sig = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": "md5=notvalid", "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_malformed_sig.status_code == 401
+
+            # Valid signature with malformed JSON passes auth and fails JSON parsing (400),
+            # while invalid signature with malformed JSON fails auth (401)
+            bad_json = b"{not-valid-json"
+            bad_json_sig, bad_json_ts = _make_sarvam_signature(bad_json, TEST_SIGNING_SECRET, ts=fixed_now)
+            res_bad_json_ok_auth = client.post(
+                route,
+                content=bad_json,
+                headers={"Sarvam-Signature": bad_json_sig, "Sarvam-Timestamp": bad_json_ts}
+            )
+            assert res_bad_json_ok_auth.status_code == 400
+
+            res_bad_json_bad_auth = client.post(
+                route,
+                content=bad_json,
+                headers={"Sarvam-Signature": bad_sig, "Sarvam-Timestamp": bad_json_ts}
+            )
+            assert res_bad_json_bad_auth.status_code == 401
+
+        # 10. Optional shared-secret validation when SARVAM_WEBHOOK_SECRET is configured
+        with patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
+             patch.object(screening.screening_service.sarvam, "webhook_secret", "configured_test_secret_abc"):
+            res_missing_opt = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_missing_opt.status_code == 401
+
+            res_wrong_opt = client.post(
+                route,
+                content=raw_body,
+                headers={
+                    "Sarvam-Signature": valid_sig,
+                    "Sarvam-Timestamp": valid_ts,
+                    "X-Webhook-Secret": "deliberately-invalid-test-secret"
+                }
+            )
+            assert res_wrong_opt.status_code == 401
+
+            res_valid_both = client.post(
+                route,
+                content=raw_body,
+                headers={
+                    "Sarvam-Signature": valid_sig,
+                    "Sarvam-Timestamp": valid_ts,
+                    "X-Webhook-Secret": "configured_test_secret_abc"
+                }
+            )
+            assert res_valid_both.status_code == 200
+            assert res_valid_both.json() == {"status": "ignored", "reason": "missing_user_identifier"}
 
 
 # ==============================================================================

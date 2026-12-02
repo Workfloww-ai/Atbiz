@@ -786,13 +786,16 @@ class ScreeningService:
     async def process_sarvam_webhook(
         self,
         raw_body: bytes,
-        webhook_secret_header: Optional[str]
+        sarvam_signature: Optional[str] = None,
+        sarvam_timestamp: Optional[str] = None,
+        webhook_secret_header: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Inbound webhook receiver for Sarvam AI Voice Agent call events.
         
         Strict Requirements:
-        - Authenticates via X-Webhook-Secret header exclusively. Fails closed (401).
+        - Authenticates via Sarvam-Signature and Sarvam-Timestamp HMAC-SHA256 headers
+          (and optional X-Webhook-Secret if configured). Fails closed (401).
         - Maps actual Sarvam fields: attempt_id, user_identifier, user_phone_number,
           campaign_id, agent_id, status, connectivity_status, call_duration_seconds,
           started_at, completed_at, recording_url, metadata, initial_variables,
@@ -804,11 +807,16 @@ class ScreeningService:
         - Preserves terminal cycle states (COMPLETED, FAILED) from out-of-order regression.
         - Never modifies applications.stage.
         """
-        # 1. Strict Authentication via X-Webhook-Secret Header
-        if not self.sarvam.verify_webhook_secret(webhook_secret_header):
+        # 1. Strict Authentication via Sarvam-Signature & Sarvam-Timestamp (plus optional X-Webhook-Secret)
+        if not self.sarvam.verify_signed_webhook(
+            raw_body=raw_body,
+            signature=sarvam_signature,
+            timestamp=sarvam_timestamp,
+            webhook_secret_header=webhook_secret_header
+        ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Unauthorized: Invalid or missing X-Webhook-Secret header"
+                detail="Unauthorized: Invalid or missing Sarvam webhook signature"
             )
 
         # 2. Parse JSON Payload
@@ -971,13 +979,14 @@ class ScreeningService:
 
         # 6. Log Webhook Audit Record in screening_webhook_events
         try:
+            verified_ts = int(sarvam_timestamp.strip()) if (sarvam_timestamp and sarvam_timestamp.strip().isdigit()) else int(datetime.now(timezone.utc).timestamp())
             webhook_event_record = {
                 "tenant_id": tenant_id,
                 "event_id": str(uuid.uuid4()),
                 "sarvam_interaction_id": attempt_id,
                 "event_type": "call_completed" if call_status == "COMPLETED" else "call_attempt",
-                "sarvam_timestamp": int(datetime.now(timezone.utc).timestamp()),
-                "signature_header": "X-Webhook-Secret Verified",
+                "sarvam_timestamp": verified_ts,
+                "signature_header": "Sarvam-Signature Verified",
                 "payload": payload,
                 "processed": True
             }

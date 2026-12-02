@@ -186,15 +186,19 @@ def cancel_screening_cohort(
 @router.post("/webhooks/sarvam")
 async def sarvam_webhook(
     request: Request,
+    sarvam_signature: Optional[str] = Header(None, alias="Sarvam-Signature"),
+    sarvam_timestamp: Optional[str] = Header(None, alias="Sarvam-Timestamp"),
     x_webhook_secret: Optional[str] = Header(None, alias="X-Webhook-Secret")
 ):
     """
     Inbound webhook receiver for Sarvam AI Voice Agent call events.
-    Strictly authenticated via X-Webhook-Secret header. Fails closed (401)
-    if missing or invalid.
+    Strictly authenticated via Sarvam-Signature and Sarvam-Timestamp HMAC-SHA256
+    headers (plus optional X-Webhook-Secret if configured). Fails closed (401).
     """
     raw_body = await request.body()
     return await screening_service.process_sarvam_webhook(
         raw_body=raw_body,
+        sarvam_signature=sarvam_signature,
+        sarvam_timestamp=sarvam_timestamp,
         webhook_secret_header=x_webhook_secret
     )
