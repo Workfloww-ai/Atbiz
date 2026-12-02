@@ -50,6 +50,10 @@ def home():
         "docs_url": "/docs"
     }
 
+
+
+
+
 @app.post("/")
 async def root_post_fallback(request: Request, background_tasks: BackgroundTasks):
     """Fallback handler in case external webhook callback is configured without path suffix"""
