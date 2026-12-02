@@ -93,15 +93,16 @@ class SarvamService:
     def _is_valid_workspace_api_key(api_key: Optional[str]) -> bool:
         """
         Validates that a configured SARVAM_API_KEY is a Voice Agents Workspace API key
-        for apps.sarvam.ai rather than an empty value or an `sk_` Model API key.
+        (e.g. 'sk_samvaad_...') for apps.sarvam.ai rather than an empty value or a
+        Sarvam Model API key ('sk_...' without 'sk_samvaad_').
         """
         if not api_key or not api_key.strip():
             return False
         key = api_key.strip()
-        if key.startswith("sk_"):
+        if key.startswith("sk_") and not key.startswith("sk_samvaad_"):
             logger.warning(
                 "SARVAM_API_KEY starts with 'sk_' (Sarvam Model API key), which apps.sarvam.ai rejects with 401. "
-                "Generate a Voice Agents Workspace API Key in apps.sarvam.ai -> Settings -> API Key."
+                "Generate a Voice Agents Workspace API Key ('sk_samvaad_...') in apps.sarvam.ai -> Settings -> API Key."
             )
             return False
         return True

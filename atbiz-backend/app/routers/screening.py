@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Header, Query, status, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Header, Query, status, Response
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
@@ -195,6 +195,7 @@ def sarvam_webhook_health():
 @router.post("/webhooks/sarvam")
 async def sarvam_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     token: Optional[str] = Query(None, alias="token"),
     sarvam_signature: Optional[str] = Header(None, alias="Sarvam-Signature"),
     sarvam_timestamp: Optional[str] = Header(None, alias="Sarvam-Timestamp"),
@@ -211,5 +212,6 @@ async def sarvam_webhook(
         sarvam_signature=sarvam_signature,
         sarvam_timestamp=sarvam_timestamp,
         webhook_secret_header=x_webhook_secret,
-        inline_token=token
+        inline_token=token,
+        background_tasks=background_tasks,
     )
