@@ -193,6 +193,7 @@ def sarvam_webhook_health():
 
 
 @router.post("/webhooks/sarvam")
+@router.post("/webhooks/sarvam/", include_in_schema=False)
 async def sarvam_webhook(
     request: Request,
     background_tasks: BackgroundTasks,

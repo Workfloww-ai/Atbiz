@@ -1,3 +1,4 @@
+import asyncio
 import re
 import json
 import uuid
@@ -1176,24 +1177,42 @@ class ScreeningService:
         try:
             audio_bytes = await self.sarvam.download_recording(interaction_id)
             if not audio_bytes:
+                logger.warning(f"No audio bytes returned for interaction '{interaction_id}'")
                 return
 
             safe_name = f"{interaction_id.replace('/', '_')}.wav"
-            self.supabase.storage.from_("screening-recordings").upload(
-                safe_name,
-                audio_bytes,
-                {"content-type": "audio/wav", "upsert": "true"},
-            )
-            signed = self.supabase.storage.from_("screening-recordings").create_signed_url(safe_name, 604800)
-            signed_url = signed.get("signedURL") or signed.get("signedUrl") if isinstance(signed, dict) else None
-            stored_ref = signed_url or f"screening-recordings/{safe_name}"
 
-            self.supabase.table("voice_recordings").update({
-                "storage_url": stored_ref
-            }).eq("cycle_id", cycle_id).eq("tenant_id", tenant_id).execute()
+            def _upload_and_update() -> None:
+                self.supabase.storage.from_("screening-recordings").upload(
+                    safe_name,
+                    audio_bytes,
+                    {"content-type": "audio/wav", "upsert": "true"},
+                )
+                # Store canonical bucket/object path; sign on read so links never expire
+                stored_ref = f"screening-recordings/{safe_name}"
+                self.supabase.table("voice_recordings").update({
+                    "storage_url": stored_ref
+                }).eq("cycle_id", cycle_id).eq("tenant_id", tenant_id).execute()
+
+            await asyncio.to_thread(_upload_and_update)
             logger.info(f"Stored Sarvam audio recording in background for cycle {cycle_id}: {safe_name}")
         except Exception as exc:
-            logger.warning(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
+            logger.exception(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
+
+    def _sign_recording_urls(self, recordings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Resolves canonical 'screening-recordings/<object>' paths into short-lived signed URLs on read."""
+        for rec in recordings:
+            url = rec.get("storage_url")
+            if isinstance(url, str) and url.startswith("screening-recordings/"):
+                object_path = url[len("screening-recordings/"):]
+                try:
+                    signed = self.supabase.storage.from_("screening-recordings").create_signed_url(object_path, 3600)
+                    signed_url = signed.get("signedURL") or signed.get("signedUrl") if isinstance(signed, dict) else None
+                    if signed_url:
+                        rec["storage_url"] = signed_url
+                except Exception as exc:
+                    logger.debug(f"Could not sign recording path '{url}': {exc}")
+        return recordings
 
     def get_application_screening_summary(self, application_id: str, tenant_id: str) -> Dict[str, Any]:
         """Returns the full screening lifecycle and history for an application."""
@@ -1256,6 +1275,7 @@ class ScreeningService:
             )
             recordings = recs_c.data or []
 
+        recordings = self._sign_recording_urls(recordings)
         latest_recording = recordings[0] if recordings else None
 
         # Fetch interactions for all cycles in this application
@@ -1304,6 +1324,7 @@ class ScreeningService:
                 .order("created_at", desc=True)
                 .execute()
             ).data or []
+            recs = self._sign_recording_urls(recs)
             return {
                 "candidate_id": candidate_id,
                 "application_id": None,
