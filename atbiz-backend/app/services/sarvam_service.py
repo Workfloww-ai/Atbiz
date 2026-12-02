@@ -10,6 +10,7 @@ import time
 import base64
 import logging
 import httpx
+from urllib.parse import quote
 from typing import Dict, Any, List, Optional
 from app.config import settings
 
@@ -359,8 +360,9 @@ class SarvamService:
             return None
 
         clean_interaction_id = interaction_id.strip()
-        target_app = app_id or getattr(settings, "SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
-        url = f"{self.base_url}/api/analytics/v1/{self.org_id}/{self.workspace_id}/{target_app}/recordings/{clean_interaction_id}"
+        encoded_interaction_id = quote(clean_interaction_id, safe="")
+        target_app = (app_id or "").strip() or getattr(settings, "SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
+        url = f"{self.base_url}/api/analytics/v1/{self.org_id}/{self.workspace_id}/{target_app}/recordings/{encoded_interaction_id}"
 
         # Resolve authentication header (X-API-Key)
         token = self._resolve_token()

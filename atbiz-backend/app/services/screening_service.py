@@ -844,6 +844,7 @@ class ScreeningService:
 
         # 3. Extract Field Values from Sarvam Payload
         interaction_id = str(payload.get("interaction_id") or "").strip() or None
+        webhook_app_id = str(payload.get("app_id") or "").strip() or None
         attempt_id = str(payload.get("attempt_id") or payload.get("call_id") or interaction_id or "").strip()
         initial_vars = payload.get("initial_variables") or payload.get("initial_agent_variables") or {}
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
@@ -1144,6 +1145,7 @@ class ScreeningService:
                             interaction_id,
                             user_identifier,
                             tenant_id,
+                            webhook_app_id,
                         )
 
         elif is_failed and cycle.get("status") not in ("COMPLETED", "FAILED"):
@@ -1169,13 +1171,22 @@ class ScreeningService:
         interaction_id: str,
         cycle_id: str,
         tenant_id: str,
+        app_id: Optional[str] = None,
+        retry_delays: tuple = (0, 5, 10),
     ) -> None:
         """
         Background task: downloads dual-channel WAV from Sarvam Analytics API,
         uploads it to Supabase Storage ('voice-recordings'), and updates voice_recordings.storage_url.
         """
         try:
-            audio_bytes = await self.sarvam.download_recording(interaction_id)
+            audio_bytes: Optional[bytes] = None
+            for delay in retry_delays:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                audio_bytes = await self.sarvam.download_recording(interaction_id, app_id=app_id)
+                if audio_bytes:
+                    break
+
             if not audio_bytes:
                 logger.warning(f"No audio bytes returned for interaction '{interaction_id}'")
                 return
