@@ -611,7 +611,7 @@ async def test_webhook_successful_processing_complete_payload():
     """Verify complete representative Sarvam payload is parsed and persisted correctly."""
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -692,7 +692,7 @@ async def test_webhook_idempotency_duplicate_attempt_delivery():
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -767,7 +767,7 @@ async def test_webhook_terminal_state_preservation():
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -821,7 +821,7 @@ async def test_webhook_concurrent_delivery_unique_constraint_conflict_handled_sa
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -1142,7 +1142,8 @@ def test_api_screening_webhook_auth_matrix(route):
         valid_sig, valid_ts = _make_sarvam_signature(raw_body, TEST_SIGNING_SECRET, ts=fixed_now)
 
         # 1. Missing signing secret -> 401
-        with patch.object(screening.screening_service.sarvam, "signing_secret", ""), \
+        with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+             patch.object(screening.screening_service.sarvam, "signing_secret", ""), \
              patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
             res = client.post(
                 route,
@@ -1152,7 +1153,8 @@ def test_api_screening_webhook_auth_matrix(route):
             assert res.status_code == 401
 
         # 2-9 & 12: Configured signing secret, no X-Webhook-Secret configured (optional)
-        with patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
+        with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+             patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
              patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
             # Valid HMAC signature accepted
             res_ok = client.post(
@@ -1241,7 +1243,8 @@ def test_api_screening_webhook_auth_matrix(route):
             assert res_bad_json_bad_auth.status_code == 401
 
         # 10. Optional shared-secret validation when SARVAM_WEBHOOK_SECRET is configured
-        with patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
+        with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+             patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
              patch.object(screening.screening_service.sarvam, "webhook_secret", "configured_test_secret_abc"):
             res_missing_opt = client.post(
                 route,
@@ -1272,6 +1275,46 @@ def test_api_screening_webhook_auth_matrix(route):
             )
             assert res_valid_both.status_code == 200
             assert res_valid_both.json() == {"status": "ignored", "reason": "missing_user_identifier"}
+
+
+@pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
+def test_api_screening_webhook_inline_token_mode(route):
+    """Verify inline_token auth mode across both webhook routes and strict mode isolation."""
+    client = TestClient(test_app)
+    test_token = "inline_test_token_0123456789abcdef0123456789abcdef"
+
+    # 1. Missing configured SARVAM_WEBHOOK_TOKEN -> 401 (fails closed)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", ""), \
+         patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+        res = client.post(f"{route}?token={test_token}", json={})
+        assert res.status_code == 401
+
+    # 2. Configured inline_token mode: missing/invalid token -> 401, valid token -> 200 (no signature needed)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
+         patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+        assert client.post(route, json={}).status_code == 401
+        assert client.post(f"{route}?token=wrong_token", json={}).status_code == 401
+
+        res_ok = client.post(f"{route}?token={test_token}", json={})
+        assert res_ok.status_code == 200
+        assert res_ok.json() == {"status": "ignored", "reason": "missing_user_identifier"}
+
+        # Malformed JSON with valid token -> 400 (passed auth); invalid token -> 401
+        assert client.post(f"{route}?token={test_token}", content=b"{bad-json").status_code == 400
+        assert client.post(f"{route}?token=wrong_token", content=b"{bad-json").status_code == 401
+
+    # 3. Cross-mode isolation: in 'signed' mode, inline ?token= alone is rejected (401)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
+         patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET):
+        assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
+
+    # 4. Unsupported auth mode -> 401 (fails closed)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "unsigned"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", test_token):
+        assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
 
 
 # ==============================================================================

@@ -48,6 +48,7 @@ class SarvamService:
         campaign_id: Optional[str] = None,
         webhook_secret: Optional[str] = None,
         signing_secret: Optional[str] = None,
+        webhook_token: Optional[str] = None,
         webhook_auth_mode: Optional[str] = None,
         base_url: Optional[str] = None
     ):
@@ -58,6 +59,7 @@ class SarvamService:
         self.campaign_id = campaign_id if campaign_id is not None else getattr(settings, "SARVAM_CAMPAIGN_ID", "test-atbiz-7fa8c7a0-49b9")
         self.webhook_secret = webhook_secret if webhook_secret is not None else getattr(settings, "SARVAM_WEBHOOK_SECRET", "")
         self.signing_secret = signing_secret if signing_secret is not None else getattr(settings, "SARVAM_SIGNING_SECRET", "")
+        self.webhook_token = webhook_token if webhook_token is not None else getattr(settings, "SARVAM_WEBHOOK_TOKEN", "")
         raw_mode = webhook_auth_mode if webhook_auth_mode is not None else getattr(settings, "SARVAM_WEBHOOK_AUTH_MODE", "signed")
         self.webhook_auth_mode = (raw_mode or "signed").strip().lower()
         self.base_url = (base_url or getattr(settings, "SARVAM_BASE_URL", "https://apps.sarvam.ai")).rstrip("/")
@@ -501,6 +503,61 @@ class SarvamService:
                 return False
 
         return True
+
+    def verify_inline_webhook_token(self, provided_token: Optional[str]) -> bool:
+        """
+        Verifies an inline webhook URL token (?token=...) against SARVAM_WEBHOOK_TOKEN
+        using constant-time comparison. Fails closed when unconfigured or mismatched.
+        """
+        configured_token = (self.webhook_token or "").strip()
+        if not configured_token:
+            logger.warning("Webhook authentication failed: SARVAM_WEBHOOK_TOKEN is not configured.")
+            return False
+
+        if not provided_token or not isinstance(provided_token, str) or not provided_token.strip():
+            logger.warning("Webhook authentication failed: Missing or invalid inline webhook token.")
+            return False
+
+        is_valid = hmac.compare_digest(provided_token.strip(), configured_token)
+        if not is_valid:
+            logger.warning("Webhook authentication failed: Inline webhook token mismatch.")
+        return is_valid
+
+    def verify_webhook_request(
+        self,
+        raw_body: bytes,
+        signature: Optional[str] = None,
+        timestamp: Optional[str] = None,
+        webhook_secret_header: Optional[str] = None,
+        inline_token: Optional[str] = None,
+        tolerance_seconds: int = 300,
+        now: Optional[float] = None
+    ) -> bool:
+        """
+        Dispatches webhook authentication strictly according to SARVAM_WEBHOOK_AUTH_MODE:
+        - 'signed': enforces Sarvam-Signature + Sarvam-Timestamp HMAC-SHA256 verification.
+        - 'inline_token': enforces ?token= against SARVAM_WEBHOOK_TOKEN (plus optional X-Webhook-Secret).
+        Always fails closed for unknown modes or missing credentials.
+        """
+        if self.webhook_auth_mode == "signed":
+            return self.verify_signed_webhook(
+                raw_body=raw_body,
+                signature=signature,
+                timestamp=timestamp,
+                webhook_secret_header=webhook_secret_header,
+                tolerance_seconds=tolerance_seconds,
+                now=now
+            )
+
+        if self.webhook_auth_mode == "inline_token":
+            if not self.verify_inline_webhook_token(inline_token):
+                return False
+            if (self.webhook_secret or "").strip():
+                return self.verify_webhook_secret(webhook_secret_header)
+            return True
+
+        logger.warning(f"Webhook authentication failed: Unsupported SARVAM_WEBHOOK_AUTH_MODE '{self.webhook_auth_mode}'.")
+        return False
 
     def verify_webhook_authenticity(
         self,

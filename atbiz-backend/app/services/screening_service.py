@@ -788,14 +788,15 @@ class ScreeningService:
         raw_body: bytes,
         sarvam_signature: Optional[str] = None,
         sarvam_timestamp: Optional[str] = None,
-        webhook_secret_header: Optional[str] = None
+        webhook_secret_header: Optional[str] = None,
+        inline_token: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Inbound webhook receiver for Sarvam AI Voice Agent call events.
         
         Strict Requirements:
-        - Authenticates via Sarvam-Signature and Sarvam-Timestamp HMAC-SHA256 headers
-          (and optional X-Webhook-Secret if configured). Fails closed (401).
+        - Authenticates according to SARVAM_WEBHOOK_AUTH_MODE ('signed' or 'inline_token').
+          Fails closed (401).
         - Maps actual Sarvam fields: attempt_id, user_identifier, user_phone_number,
           campaign_id, agent_id, status, connectivity_status, call_duration_seconds,
           started_at, completed_at, recording_url, metadata, initial_variables,
@@ -807,16 +808,17 @@ class ScreeningService:
         - Preserves terminal cycle states (COMPLETED, FAILED) from out-of-order regression.
         - Never modifies applications.stage.
         """
-        # 1. Strict Authentication via Sarvam-Signature & Sarvam-Timestamp (plus optional X-Webhook-Secret)
-        if not self.sarvam.verify_signed_webhook(
+        # 1. Strict Authentication (mode-dispatched before JSON parsing or DB writes)
+        if not self.sarvam.verify_webhook_request(
             raw_body=raw_body,
             signature=sarvam_signature,
             timestamp=sarvam_timestamp,
-            webhook_secret_header=webhook_secret_header
+            webhook_secret_header=webhook_secret_header,
+            inline_token=inline_token
         ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Unauthorized: Invalid or missing Sarvam webhook signature"
+                detail="Unauthorized: Invalid or missing Sarvam webhook authentication"
             )
 
         # 2. Parse JSON Payload
@@ -980,13 +982,14 @@ class ScreeningService:
         # 6. Log Webhook Audit Record in screening_webhook_events
         try:
             verified_ts = int(sarvam_timestamp.strip()) if (sarvam_timestamp and sarvam_timestamp.strip().isdigit()) else int(datetime.now(timezone.utc).timestamp())
+            auth_label = "Inline-Token Verified" if self.sarvam.webhook_auth_mode == "inline_token" else "Sarvam-Signature Verified"
             webhook_event_record = {
                 "tenant_id": tenant_id,
                 "event_id": str(uuid.uuid4()),
                 "sarvam_interaction_id": attempt_id,
                 "event_type": "call_completed" if call_status == "COMPLETED" else "call_attempt",
                 "sarvam_timestamp": verified_ts,
-                "signature_header": "Sarvam-Signature Verified",
+                "signature_header": auth_label,
                 "payload": payload,
                 "processed": True
             }

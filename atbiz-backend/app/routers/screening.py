@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Header, status, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Header, Query, status, Response
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
@@ -195,19 +195,21 @@ def sarvam_webhook_health():
 @router.post("/webhooks/sarvam")
 async def sarvam_webhook(
     request: Request,
+    token: Optional[str] = Query(None, alias="token"),
     sarvam_signature: Optional[str] = Header(None, alias="Sarvam-Signature"),
     sarvam_timestamp: Optional[str] = Header(None, alias="Sarvam-Timestamp"),
     x_webhook_secret: Optional[str] = Header(None, alias="X-Webhook-Secret")
 ):
     """
     Inbound webhook receiver for Sarvam AI Voice Agent call events.
-    Strictly authenticated via Sarvam-Signature and Sarvam-Timestamp HMAC-SHA256
-    headers (plus optional X-Webhook-Secret if configured). Fails closed (401).
+    Enforces authentication according to SARVAM_WEBHOOK_AUTH_MODE ('signed' or 'inline_token').
+    Fails closed (401).
     """
     raw_body = await request.body()
     return await screening_service.process_sarvam_webhook(
         raw_body=raw_body,
         sarvam_signature=sarvam_signature,
         sarvam_timestamp=sarvam_timestamp,
-        webhook_secret_header=x_webhook_secret
+        webhook_secret_header=x_webhook_secret,
+        inline_token=token
     )
