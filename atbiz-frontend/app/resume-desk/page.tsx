@@ -339,6 +339,9 @@ export default function ResumeDeskDashboard() {
   const [loadingStatusHistory, setLoadingStatusHistory] = useState(false);
   const [notesModalCandidate, setNotesModalCandidate] = useState<Candidate | null>(null);
   const [aiScreeningCandidates, setAiScreeningCandidates] = useState<Candidate[] | null>(null);
+  const [screeningReport, setScreeningReport] = useState<any | null>(null);
+  const [screeningReportLoading, setScreeningReportLoading] = useState(false);
+  const [screeningReportError, setScreeningReportError] = useState<string | null>(null);
   const [newNoteText, setNewNoteText] = useState("");
   const [isSubmittingNote, setIsSubmittingNote] = useState(false);
 
@@ -346,6 +349,37 @@ export default function ResumeDeskDashboard() {
   const [isRecordingNote, setIsRecordingNote] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
   const recognitionRef = React.useRef<any>(null);
+
+  const fetchScreeningReport = async (candidateId: string) => {
+    setScreeningReportLoading(true);
+    setScreeningReportError(null);
+    try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch(`/api/screening/candidates/${candidateId}/report`, { headers });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Failed to load AI report (${res.status})`);
+      }
+      const data = await res.json();
+      setScreeningReport(data);
+    } catch (err: any) {
+      setScreeningReportError(err.message || "Failed to load AI screening report");
+    } finally {
+      setScreeningReportLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeCandidate?.id) {
+      fetchScreeningReport(activeCandidate.id);
+    } else {
+      setScreeningReport(null);
+      setScreeningReportError(null);
+    }
+  }, [activeCandidate?.id]);
 
   // Pipeline Drag & Drop State
   const [draggedCandidateId, setDraggedCandidateId] = useState<string | null>(null);
@@ -2586,6 +2620,191 @@ export default function ResumeDeskDashboard() {
                 </div>
               )}
 
+              {/* AI Screening Report Section */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-semibold text-slate-700 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                    <Mic className="w-3.5 h-3.5 text-rose-500" />
+                    AI Screening Report
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fetchScreeningReport(activeCandidate.id)}
+                      disabled={screeningReportLoading}
+                      className="text-slate-500 hover:text-slate-800 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${screeningReportLoading ? "animate-spin" : ""}`} />
+                      <span>Refresh</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAiScreeningCandidates([activeCandidate])}
+                      className="text-rose-600 hover:underline text-[11px] font-medium cursor-pointer"
+                    >
+                      + AI Call
+                    </button>
+                  </div>
+                </div>
+
+                {screeningReportLoading && !screeningReport ? (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded text-slate-500 text-xs flex items-center gap-2">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Loading AI screening report...</span>
+                  </div>
+                ) : screeningReportError ? (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded text-rose-700 text-xs flex items-center gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{screeningReportError}</span>
+                  </div>
+                ) : !screeningReport ||
+                  (!screeningReport.latest_cycle &&
+                    !screeningReport.screening_result &&
+                    !screeningReport.latest_recording &&
+                    (!screeningReport.interactions || screeningReport.interactions.length === 0)) ? (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded text-slate-500 text-xs flex items-center justify-between">
+                    <span className="italic">No AI screening report or call recorded yet.</span>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {/* Latest Cycle & Assessment Summary */}
+                    {(screeningReport.latest_cycle || screeningReport.screening_result) && (
+                      <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          {screeningReport.latest_cycle && (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] font-semibold text-slate-700">
+                                Cycle #{screeningReport.latest_cycle.cycle_number}
+                              </span>
+                              <span
+                                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                  screeningReport.latest_cycle.status === "COMPLETED"
+                                    ? "bg-emerald-100 text-emerald-700"
+                                    : screeningReport.latest_cycle.status === "FAILED"
+                                    ? "bg-rose-100 text-rose-700"
+                                    : "bg-amber-100 text-amber-700"
+                                }`}
+                              >
+                                {screeningReport.latest_cycle.status}
+                              </span>
+                            </div>
+                          )}
+
+                          {screeningReport.screening_result && (
+                            <div className="flex items-center gap-2">
+                              {screeningReport.screening_result.match_score !== null &&
+                                screeningReport.screening_result.match_score !== undefined && (
+                                  <span className="text-[11px] font-semibold bg-slate-900 text-white px-2 py-0.5 rounded">
+                                    Score: {screeningReport.screening_result.match_score}
+                                  </span>
+                                )}
+                              {screeningReport.screening_result.recommendation && (
+                                <span
+                                  className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded border ${
+                                    screeningReport.screening_result.recommendation === "shortlist"
+                                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                      : screeningReport.screening_result.recommendation === "reject"
+                                      ? "bg-rose-50 text-rose-700 border-rose-200"
+                                      : "bg-amber-50 text-amber-700 border-amber-200"
+                                  }`}
+                                >
+                                  {screeningReport.screening_result.recommendation}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {screeningReport.latest_cycle?.failure_reason && (
+                          <p className="text-[11px] text-rose-600 bg-rose-50 border border-rose-100 rounded px-2 py-1">
+                            {screeningReport.latest_cycle.failure_reason}
+                          </p>
+                        )}
+
+                        {screeningReport.screening_result?.notes && (
+                          <p className="text-xs text-slate-700 leading-relaxed">
+                            {screeningReport.screening_result.notes}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Audio Recording & Transcript */}
+                    {screeningReport.latest_recording && (
+                      <div className="p-3 bg-white border border-slate-200 rounded space-y-2.5">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span className="font-semibold text-slate-700">Call Recording & Transcript</span>
+                          <div className="flex items-center gap-2">
+                            {screeningReport.latest_recording.duration_seconds != null && (
+                              <span>{screeningReport.latest_recording.duration_seconds}s</span>
+                            )}
+                            {screeningReport.latest_recording.sentiment && (
+                              <span className="px-1.5 py-0.5 bg-slate-100 rounded text-slate-600 capitalize">
+                                {screeningReport.latest_recording.sentiment}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {screeningReport.latest_recording.storage_url &&
+                          screeningReport.latest_recording.storage_url.startsWith("http") && (
+                            <audio
+                              controls
+                              src={screeningReport.latest_recording.storage_url}
+                              className="w-full h-8"
+                            />
+                          )}
+
+                        {screeningReport.latest_recording.transcription ? (
+                          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded max-h-48 overflow-y-auto text-[11px] text-slate-700 whitespace-pre-wrap leading-relaxed">
+                            {screeningReport.latest_recording.transcription}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-400 italic">
+                            Transcript not available yet.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Call Attempts / Interactions */}
+                    {screeningReport.interactions && screeningReport.interactions.length > 0 && (
+                      <div className="space-y-1.5">
+                        <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">
+                          Call Attempts ({screeningReport.interactions.length})
+                        </span>
+                        {screeningReport.interactions.map((attempt: any) => (
+                          <div
+                            key={attempt.id}
+                            className="p-2 bg-slate-50 border border-slate-200 rounded flex items-center justify-between text-[11px]"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-slate-700">
+                                Attempt #{attempt.interaction_number}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 text-[10px] font-medium">
+                                {attempt.status}
+                              </span>
+                              {attempt.connectivity_status && (
+                                <span className="text-slate-500 text-[10px]">
+                                  ({attempt.connectivity_status})
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-400 flex items-center gap-2">
+                              {attempt.call_duration_seconds != null && (
+                                <span>{attempt.call_duration_seconds}s</span>
+                              )}
+                              <span>{formatTime(attempt.completed_at || attempt.created_at)}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Notes / Comments summary */}
               <div>
                 <div className="flex items-center justify-between mb-2">
@@ -2954,6 +3173,9 @@ export default function ResumeDeskDashboard() {
         onSuccess={() => {
           fetchCandidates();
           setSelectedCandidates({});
+          if (activeCandidate?.id) {
+            fetchScreeningReport(activeCandidate.id);
+          }
         }}
       />
     </div>

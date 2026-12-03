@@ -29,6 +29,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+
+
 # Mount Routers
 app.include_router(ingest.router)
 app.include_router(candidates.router)
@@ -36,8 +39,10 @@ app.include_router(whatsapp.router)
 app.include_router(users.router)
 app.include_router(offers.router)
 app.include_router(screening.router)
-# Webhook alias for /api/webhooks/sarvam
+# Webhook alias for /api/webhooks/sarvam (with and without trailing slash to avoid 307 redirects)
 app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook, methods=["POST"], tags=["AI Screening"])
+app.add_api_route("/api/webhooks/sarvam/", screening.sarvam_webhook, methods=["POST"], include_in_schema=False)
+app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook_health, methods=["GET"], tags=["AI Screening"])
 
 @app.get("/")
 def home():
@@ -47,6 +52,10 @@ def home():
         "version": "1.0.0",
         "docs_url": "/docs"
     }
+
+
+
+
 
 @app.post("/")
 async def root_post_fallback(request: Request, background_tasks: BackgroundTasks):

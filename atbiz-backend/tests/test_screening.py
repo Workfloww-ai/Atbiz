@@ -1,5 +1,7 @@
 import io
 import csv
+import hmac
+import hashlib
 import json
 import time
 import pytest
@@ -77,10 +79,12 @@ def test_sarvam_webhook_secret_invalid_or_mismatch():
 
 
 def test_sarvam_webhook_secret_unconfigured_fails_closed():
-    service = SarvamService(webhook_secret="")
-    # Fails closed even if caller sends empty string
-    assert service.verify_webhook_secret("") is False
-    assert service.verify_webhook_secret("some_secret") is False
+    for empty_val in ("", "   "):
+        service = SarvamService(webhook_secret=empty_val)
+        # Fails closed even if caller sends empty string, None, or arbitrary secret
+        assert service.verify_webhook_secret("") is False
+        assert service.verify_webhook_secret(None) is False
+        assert service.verify_webhook_secret("some_secret") is False
 
 
 def test_sarvam_webhook_secret_whitespace_handling():
@@ -588,12 +592,26 @@ async def test_webhook_unauthorized_invalid_secret():
     assert excinfo.value.status_code == 401
 
 
+TEST_SIGNING_SECRET = "whsec_test_signing_secret_001"
+
+
+def _make_sarvam_signature(raw_body: bytes, signing_secret: str = TEST_SIGNING_SECRET, ts: int | None = None) -> tuple[str, str]:
+    """Deterministic helper to compute Sarvam-Signature and Sarvam-Timestamp headers for tests."""
+    ts_str = str(int(time.time()) if ts is None else ts)
+    digest = hmac.new(
+        signing_secret.encode("utf-8"),
+        f"{ts_str}.".encode("utf-8") + raw_body,
+        hashlib.sha256
+    ).hexdigest()
+    return f"sha256={digest}", ts_str
+
+
 @pytest.mark.asyncio
 async def test_webhook_successful_processing_complete_payload():
     """Verify complete representative Sarvam payload is parsed and persisted correctly."""
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -652,8 +670,11 @@ async def test_webhook_successful_processing_complete_payload():
     mock_supabase.table.side_effect = table_router
 
     raw_body = json.dumps(REPRESENTATIVE_WEBHOOK_PAYLOAD).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     result = await service.process_sarvam_webhook(
         raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         webhook_secret_header="secret_abc"
     )
 
@@ -671,7 +692,7 @@ async def test_webhook_idempotency_duplicate_attempt_delivery():
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -726,8 +747,11 @@ async def test_webhook_idempotency_duplicate_attempt_delivery():
     mock_supabase.table.side_effect = table_router
 
     raw_body = json.dumps(REPRESENTATIVE_WEBHOOK_PAYLOAD).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     result = await service.process_sarvam_webhook(
         raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         webhook_secret_header="secret_abc"
     )
 
@@ -743,7 +767,7 @@ async def test_webhook_terminal_state_preservation():
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -777,8 +801,11 @@ async def test_webhook_terminal_state_preservation():
 
     mock_supabase.table.side_effect = lambda t: cycle_query if t == "screening_cycles" else interaction_query
 
+    sig, ts = _make_sarvam_signature(raw_body)
     result = await service.process_sarvam_webhook(
         raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         webhook_secret_header="secret_abc"
     )
     assert result["status"] == "success"
@@ -794,7 +821,7 @@ async def test_webhook_concurrent_delivery_unique_constraint_conflict_handled_sa
     """
     mock_supabase = MagicMock()
     service = ScreeningService(
-        sarvam=SarvamService(webhook_secret="secret_abc"),
+        sarvam=SarvamService(webhook_secret="secret_abc", signing_secret=TEST_SIGNING_SECRET, webhook_auth_mode="signed"),
         db_client=mock_supabase
     )
 
@@ -908,7 +935,13 @@ async def test_webhook_concurrent_delivery_unique_constraint_conflict_handled_sa
     raw_body = json.dumps(payload).encode("utf-8")
 
     # Simulate Request 1 (inserts into DB)
-    res1 = await service.process_sarvam_webhook(raw_body=raw_body, webhook_secret_header="secret_abc")
+    sig, ts = _make_sarvam_signature(raw_body)
+    res1 = await service.process_sarvam_webhook(
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
+        webhook_secret_header="secret_abc"
+    )
     assert res1["status"] == "success"
     assert len(db_store) == 1
 
@@ -939,7 +972,12 @@ async def test_webhook_concurrent_delivery_unique_constraint_conflict_handled_sa
     mock_supabase.table.side_effect = table_router_race
 
     # Request 2 must NOT throw 500 error! It should handle the unique constraint violation gracefully.
-    res2 = await service.process_sarvam_webhook(raw_body=raw_body, webhook_secret_header="secret_abc")
+    res2 = await service.process_sarvam_webhook(
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
+        webhook_secret_header="secret_abc"
+    )
     assert res2["status"] == "success"
     assert res2["attempt_id"] == attempt_id
 
@@ -1046,6 +1084,7 @@ def test_cancel_screening_cohort_blocks_submitted_or_completed():
 test_app = FastAPI()
 test_app.include_router(screening.router)
 test_app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook, methods=["POST"])
+test_app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook_health, methods=["GET"])
 
 
 def test_api_screening_endpoints_unauthorized():
@@ -1072,14 +1111,210 @@ def test_api_screening_endpoints_unauthorized():
     assert res.status_code == 401
 
 
-def test_api_screening_webhook_unauthorized():
-    """Verify that the webhook endpoint rejects requests without X-Webhook-Secret."""
+@pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
+def test_api_screening_webhook_get_health_check(route):
+    """Verify both webhook GET routes return 200 without invoking webhook processing or DB writes."""
     client = TestClient(test_app)
-    res = client.post(
-        "/api/screening/webhooks/sarvam",
-        json=REPRESENTATIVE_WEBHOOK_PAYLOAD
-    )
-    assert res.status_code == 401
+    with patch.object(
+        screening.screening_service,
+        "process_sarvam_webhook",
+        new_callable=AsyncMock
+    ) as mock_process, patch.object(
+        screening.screening_service,
+        "supabase",
+        new_callable=MagicMock
+    ) as mock_supabase:
+        res = client.get(route)
+        assert res.status_code == 200
+        assert res.json() == {"status": "ok", "service": "sarvam-webhook"}
+        mock_process.assert_not_called()
+        mock_supabase.table.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
+def test_api_screening_webhook_auth_matrix(route):
+    """Verify both webhook routes enforce Sarvam HMAC-SHA256 signed webhook auth and optional X-Webhook-Secret."""
+    client = TestClient(test_app)
+    raw_body = b"{}"
+    fixed_now = 1796120000
+
+    with patch("app.services.sarvam_service.time.time", return_value=fixed_now):
+        valid_sig, valid_ts = _make_sarvam_signature(raw_body, TEST_SIGNING_SECRET, ts=fixed_now)
+
+        # 1. Missing signing secret -> 401
+        with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+             patch.object(screening.screening_service.sarvam, "signing_secret", ""), \
+             patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+            res = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res.status_code == 401
+
+        # 2-9 & 12: Configured signing secret, no X-Webhook-Secret configured (optional)
+        with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+             patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
+             patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+            # Valid HMAC signature accepted
+            res_ok = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_ok.status_code == 200
+            assert res_ok.json() == {"status": "ignored", "reason": "missing_user_identifier"}
+
+            # Invalid HMAC signature rejected with 401
+            bad_sig = "sha256=" + ("0" * 64)
+            res_bad_sig = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": bad_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_bad_sig.status_code == 401
+
+            # Missing signature rejected
+            res_no_sig = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Timestamp": valid_ts}
+            )
+            assert res_no_sig.status_code == 401
+
+            # Missing timestamp rejected
+            res_no_ts = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig}
+            )
+            assert res_no_ts.status_code == 401
+
+            # Expired timestamp (>300s old) rejected
+            expired_sig, expired_ts = _make_sarvam_signature(raw_body, TEST_SIGNING_SECRET, ts=fixed_now - 301)
+            res_expired = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": expired_sig, "Sarvam-Timestamp": expired_ts}
+            )
+            assert res_expired.status_code == 401
+
+            # Future timestamp beyond tolerance (>300s ahead) rejected
+            future_sig, future_ts = _make_sarvam_signature(raw_body, TEST_SIGNING_SECRET, ts=fixed_now + 301)
+            res_future = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": future_sig, "Sarvam-Timestamp": future_ts}
+            )
+            assert res_future.status_code == 401
+
+            # Modified request body rejected
+            res_tampered = client.post(
+                route,
+                content=b'{"tampered":true}',
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_tampered.status_code == 401
+
+            # Signature with incorrect format rejected
+            res_malformed_sig = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": "md5=notvalid", "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_malformed_sig.status_code == 401
+
+            # Valid signature with malformed JSON passes auth and fails JSON parsing (400),
+            # while invalid signature with malformed JSON fails auth (401)
+            bad_json = b"{not-valid-json"
+            bad_json_sig, bad_json_ts = _make_sarvam_signature(bad_json, TEST_SIGNING_SECRET, ts=fixed_now)
+            res_bad_json_ok_auth = client.post(
+                route,
+                content=bad_json,
+                headers={"Sarvam-Signature": bad_json_sig, "Sarvam-Timestamp": bad_json_ts}
+            )
+            assert res_bad_json_ok_auth.status_code == 400
+
+            res_bad_json_bad_auth = client.post(
+                route,
+                content=bad_json,
+                headers={"Sarvam-Signature": bad_sig, "Sarvam-Timestamp": bad_json_ts}
+            )
+            assert res_bad_json_bad_auth.status_code == 401
+
+        # 10. Optional shared-secret validation when SARVAM_WEBHOOK_SECRET is configured
+        with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+             patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET), \
+             patch.object(screening.screening_service.sarvam, "webhook_secret", "configured_test_secret_abc"):
+            res_missing_opt = client.post(
+                route,
+                content=raw_body,
+                headers={"Sarvam-Signature": valid_sig, "Sarvam-Timestamp": valid_ts}
+            )
+            assert res_missing_opt.status_code == 401
+
+            res_wrong_opt = client.post(
+                route,
+                content=raw_body,
+                headers={
+                    "Sarvam-Signature": valid_sig,
+                    "Sarvam-Timestamp": valid_ts,
+                    "X-Webhook-Secret": "deliberately-invalid-test-secret"
+                }
+            )
+            assert res_wrong_opt.status_code == 401
+
+            res_valid_both = client.post(
+                route,
+                content=raw_body,
+                headers={
+                    "Sarvam-Signature": valid_sig,
+                    "Sarvam-Timestamp": valid_ts,
+                    "X-Webhook-Secret": "configured_test_secret_abc"
+                }
+            )
+            assert res_valid_both.status_code == 200
+            assert res_valid_both.json() == {"status": "ignored", "reason": "missing_user_identifier"}
+
+
+@pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
+def test_api_screening_webhook_inline_token_mode(route):
+    """Verify inline_token auth mode across both webhook routes and strict mode isolation."""
+    client = TestClient(test_app)
+    test_token = "inline_test_token_0123456789abcdef0123456789abcdef"
+
+    # 1. Missing configured SARVAM_WEBHOOK_TOKEN -> 401 (fails closed)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", ""), \
+         patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+        res = client.post(f"{route}?token={test_token}", json={})
+        assert res.status_code == 401
+
+    # 2. Configured inline_token mode: missing/invalid token -> 401, valid token -> 200 (no signature needed)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
+         patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+        assert client.post(route, json={}).status_code == 401
+        assert client.post(f"{route}?token=wrong_token", json={}).status_code == 401
+
+        res_ok = client.post(f"{route}?token={test_token}", json={})
+        assert res_ok.status_code == 200
+        assert res_ok.json() == {"status": "ignored", "reason": "missing_user_identifier"}
+
+        # Malformed JSON with valid token -> 400 (passed auth); invalid token -> 401
+        assert client.post(f"{route}?token={test_token}", content=b"{bad-json").status_code == 400
+        assert client.post(f"{route}?token=wrong_token", content=b"{bad-json").status_code == 401
+
+    # 3. Cross-mode isolation: in 'signed' mode, inline ?token= alone is rejected (401)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
+         patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET):
+        assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
+
+    # 4. Unsupported auth mode -> 401 (fails closed)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "unsigned"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", test_token):
+        assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
 
 
 # ==============================================================================
@@ -1689,8 +1924,10 @@ async def test_phase5g_database_unique_constraint_collision_409():
 def test_sarvam_service_header_resolution_jwt_bearer():
     """Verify that JWT tokens (eyJ...) are formatted as Authorization: Bearer headers."""
     jwt_token = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.dummy_payload.dummy_sig"
-    service = SarvamService(access_token=jwt_token)
-    headers = service._get_headers()
+    with patch("app.services.sarvam_service.settings.SARVAM_API_KEY", ""), \
+         patch("app.services.sarvam_service.os.path.isfile", return_value=False):
+        service = SarvamService(api_key="", access_token=jwt_token)
+        headers = service._get_headers()
     assert headers["Authorization"] == f"Bearer {jwt_token}"
     assert headers["Content-Type"] == "application/json"
 
@@ -2230,6 +2467,334 @@ async def test_trigger_screening_batch_timeout_unresolved_locks_csv_fallback():
         assert result["csv_content"] is None
         assert "pending network reconciliation" in result["notice"]
         cycles_mutations.update.assert_called_with({"status": "RECONCILIATION_PENDING"})
+
+
+@pytest.mark.asyncio
+async def test_webhook_coerces_float_duration_and_handles_missing_recording_url():
+    """Regression: fractional call_duration_seconds (e.g. 22.3119) and missing recording_url must not crash webhook."""
+    from app.services.sarvam_service import SarvamService
+
+    mock_supabase = MagicMock()
+    sarvam = SarvamService(
+        webhook_auth_mode="inline_token",
+        webhook_token="test-inline-token",
+    )
+    service = ScreeningService(db_client=mock_supabase)
+    service.sarvam = sarvam
+
+    inserted_interaction = {}
+    inserted_recording = {}
+    cycle_updates = []
+
+    def table_router(table_name):
+        q = MagicMock()
+        q.select.return_value = q
+        q.eq.return_value = q
+        q.single.return_value = q
+        q.order.return_value = q
+        q.limit.return_value = q
+
+        if table_name == "screening_cycles":
+            def update_side_effect(data):
+                cycle_updates.append(data)
+                return q
+            q.update.side_effect = update_side_effect
+            q.execute.return_value = MagicMock(data={
+                "id": "cycle-float-001",
+                "tenant_id": "tenant-001",
+                "application_id": "app-001",
+                "cycle_number": 1,
+                "status": "IN_PROGRESS",
+            })
+        elif table_name == "screening_call_interactions":
+            def insert_side_effect(data):
+                inserted_interaction.update(data)
+                return q
+            q.insert.side_effect = insert_side_effect
+            q.execute.return_value = MagicMock(data=[])
+        elif table_name == "applications":
+            q.execute.return_value = MagicMock(data={"candidate_id": "cand-001"})
+        elif table_name == "voice_recordings":
+            def insert_rec(data):
+                inserted_recording.update(data)
+                return q
+            q.insert.side_effect = insert_rec
+            q.execute.return_value = MagicMock(data=[])
+        else:
+            q.insert.return_value = q
+            q.update.return_value = q
+            q.execute.return_value = MagicMock(data=[])
+        return q
+
+    mock_supabase.table.side_effect = table_router
+
+    payload = {
+        "attempt_id": "att-float-001",
+        "user_identifier": "cycle-float-001",
+        "status": "COMPLETED",
+        "call_duration_seconds": 22.311927437641724,
+        "final_variables": {"recommendation": "shortlist", "match_score": 82},
+    }
+
+    res = await service.process_sarvam_webhook(
+        raw_body=json.dumps(payload).encode("utf-8"),
+        inline_token="test-inline-token",
+    )
+
+    assert res["status"] == "success"
+    assert inserted_interaction["call_duration_seconds"] == 22
+    assert isinstance(inserted_interaction["call_duration_seconds"], int)
+    assert inserted_recording["duration_seconds"] == 22
+    assert any(u.get("status") == "COMPLETED" for u in cycle_updates)
+
+
+@pytest.mark.asyncio
+async def test_trigger_screening_batch_ignores_cancelled_cycles_in_max_attempts():
+    """Cancelled cycles must not burn MAX_SCREENING_ATTEMPTS, while cycle_number stays monotonic."""
+    from app.services.sarvam_service import SarvamService
+
+    mock_supabase = MagicMock()
+    sarvam = SarvamService(api_key="workspace-api-key")
+    sarvam.stream_cohort_users = AsyncMock(return_value={"cohort_id": "sarvam-ch-999"})
+    service = ScreeningService(db_client=mock_supabase)
+    service.sarvam = sarvam
+
+    auth_user = AuthUser(
+        id="usr-001",
+        email="recruiter@atbiz.com",
+        full_name="Recruiter",
+        tenant_id="tenant-001",
+        account_tier="tenant_admin",
+    )
+
+    inserted_cycles = []
+
+    with patch("app.services.screening_service.resolve_job_context") as mock_resolve:
+        mock_resolve.return_value = {
+            "application_id": "app-001",
+            "candidate_id": "cand-001",
+            "job_title": "Field Agent",
+            "job_description": "On-ground work",
+        }
+
+        cand_query = MagicMock()
+        cand_query.select.return_value = cand_query
+        cand_query.eq.return_value = cand_query
+        cand_query.single.return_value = cand_query
+        cand_query.execute.return_value = MagicMock(data={
+            "id": "cand-001",
+            "first_name": "Ramesh",
+            "last_name": "Kumar",
+            "phone": "9876543210",
+        })
+
+        history_query = MagicMock()
+        history_query.select.return_value = history_query
+        history_query.eq.return_value = history_query
+        history_query.is_.return_value = history_query
+        history_query.order.return_value = history_query
+        history_query.execute.return_value = MagicMock(data=[
+            {"id": "c3", "cycle_number": 3, "status": "CANCELLED"},
+            {"id": "c2", "cycle_number": 2, "status": "CANCELLED"},
+            {"id": "c1", "cycle_number": 1, "status": "CANCELLED"},
+        ])
+
+        cycle_call_count = 0
+
+        def cycle_router():
+            nonlocal cycle_call_count
+            cycle_call_count += 1
+            if cycle_call_count == 3:
+                return history_query
+            q = MagicMock()
+            q.select.return_value = q
+            q.eq.return_value = q
+            q.in_.return_value = q
+            q.is_.return_value = q
+            q.neq.return_value = q
+            q.update.return_value = q
+            def capture_insert(records):
+                inserted_cycles.extend(records)
+                return q
+            q.insert.side_effect = capture_insert
+            q.execute.return_value = MagicMock(data=[])
+            return q
+
+        def table_router(table_name):
+            if table_name == "candidates":
+                return cand_query
+            if table_name == "screening_cycles":
+                return cycle_router()
+            q = MagicMock()
+            q.select.return_value = q
+            q.eq.return_value = q
+            q.in_.return_value = q
+            q.insert.return_value = q
+            q.update.return_value = q
+            q.execute.return_value = MagicMock(data=[{"id": "app-001"}])
+            return q
+
+        mock_supabase.table.side_effect = table_router
+
+        result = await service.trigger_screening_batch(
+            application_ids=["app-001"],
+            force_rescreen=False,
+            auth_user=auth_user,
+        )
+
+        assert result["accepted_count"] == 1
+        assert result["rejected_count"] == 0
+        assert inserted_cycles[0]["cycle_number"] == 4
+
+
+def test_sarvam_service_accepts_sk_samvaad_key_and_rejects_model_sk_key():
+    """Voice Agents workspace keys (sk_samvaad_*) must be accepted and sent via X-API-Key; model keys (sk_*) rejected."""
+    from app.services.sarvam_service import SarvamService
+
+    svc_samvaad = SarvamService(
+        api_key="sk_samvaad_test_workspace_key",
+        access_token="eyJ.expired.jwt",
+    )
+    assert svc_samvaad._is_valid_workspace_api_key("sk_samvaad_test_workspace_key") is True
+    headers = svc_samvaad._get_headers()
+    assert headers["X-API-Key"] == "sk_samvaad_test_workspace_key"
+    assert "Authorization" not in headers
+
+    assert SarvamService._is_valid_workspace_api_key("sk_model_only_key") is False
+
+
+@pytest.mark.asyncio
+async def test_webhook_supports_interaction_id_output_vars_and_schedules_recording_bg_task():
+    """Sarvam payloads with interaction_id, interaction_transcript, output_agent_variables schedule background audio sync."""
+    from fastapi import BackgroundTasks
+    from app.services.sarvam_service import SarvamService
+
+    mock_supabase = MagicMock()
+    sarvam = SarvamService(
+        webhook_auth_mode="inline_token",
+        webhook_token="test-inline-token",
+    )
+    service = ScreeningService(db_client=mock_supabase)
+    service.sarvam = sarvam
+
+    inserted_result = {}
+
+    def table_router(table_name):
+        q = MagicMock()
+        q.select.return_value = q
+        q.eq.return_value = q
+        q.single.return_value = q
+        q.order.return_value = q
+        q.limit.return_value = q
+        q.update.return_value = q
+
+        if table_name == "screening_cycles":
+            q.execute.return_value = MagicMock(data={
+                "id": "cycle-bg-001",
+                "tenant_id": "tenant-001",
+                "application_id": "app-001",
+                "cycle_number": 1,
+                "status": "IN_PROGRESS",
+            })
+        elif table_name == "screening_results":
+            def insert_res(data):
+                inserted_result.update(data)
+                return q
+            q.insert.side_effect = insert_res
+            q.execute.return_value = MagicMock(data=[])
+        elif table_name == "applications":
+            q.execute.return_value = MagicMock(data={"candidate_id": "cand-001"})
+        else:
+            q.insert.return_value = q
+            q.execute.return_value = MagicMock(data=[])
+        return q
+
+    mock_supabase.table.side_effect = table_router
+    bg_tasks = BackgroundTasks()
+
+    payload = {
+        "interaction_id": "int-sarvam-777",
+        "metadata": {"user_identifier": "cycle-bg-001"},
+        "status": "COMPLETED",
+        "duration": 19.8,
+        "interaction_transcript": [{"role": "assistant", "content": "Hello"}],
+        "output_agent_variables": {"screening_score": "88", "recommendation": "shortlist"},
+    }
+
+    res = await service.process_sarvam_webhook(
+        raw_body=json.dumps(payload).encode("utf-8"),
+        inline_token="test-inline-token",
+        background_tasks=bg_tasks,
+    )
+
+    assert res["status"] == "success"
+    assert res["attempt_id"] == "int-sarvam-777"
+    assert inserted_result["match_score"] == 88.0
+    assert len(bg_tasks.tasks) == 1
+    assert bg_tasks.tasks[0].func == service._download_and_store_recording
+
+
+@pytest.mark.asyncio
+async def test_webhook_next_action_status_null_marks_failed_and_output_vars_take_priority():
+    """next_action_status: null on failed attempt transitions cycle to FAILED; output_agent_variables overrides final_agent_variables."""
+    from app.services.sarvam_service import SarvamService
+
+    mock_supabase = MagicMock()
+    sarvam = SarvamService(webhook_auth_mode="inline_token", webhook_token="test-inline-token")
+    service = ScreeningService(db_client=mock_supabase)
+    service.sarvam = sarvam
+
+    cycle_updates = []
+
+    def table_router(table_name):
+        q = MagicMock()
+        q.select.return_value = q
+        q.eq.return_value = q
+        q.single.return_value = q
+        q.order.return_value = q
+        q.limit.return_value = q
+        q.insert.return_value = q
+
+        if table_name == "screening_cycles":
+            def update_side(data):
+                cycle_updates.append(data)
+                return q
+            q.update.side_effect = update_side
+            q.execute.return_value = MagicMock(data={
+                "id": "cycle-term-001",
+                "tenant_id": "tenant-001",
+                "application_id": "app-001",
+                "cycle_number": 1,
+                "status": "IN_PROGRESS",
+            })
+        else:
+            q.update.return_value = q
+            q.execute.return_value = MagicMock(data=[])
+        return q
+
+    mock_supabase.table.side_effect = table_router
+
+    # 1. Terminal failed attempt (next_action_status: null) -> cycle transitions to FAILED
+    failed_payload = {
+        "attempt_id": "att-fail-001",
+        "user_identifier": "cycle-term-001",
+        "user_phone_number": "+919876543210",
+        "completion_status": "failed",
+        "connectivity_status": "no_answer",
+        "next_action_status": None,
+        "failure_reason": "No answer after 30s",
+        "executed_at": "2026-12-02T06:00:00Z",
+    }
+    res = await service.process_sarvam_webhook(
+        raw_body=json.dumps(failed_payload).encode("utf-8"),
+        inline_token="test-inline-token",
+    )
+    assert res["status"] == "success"
+    assert any(u.get("status") == "FAILED" for u in cycle_updates)
+
+
+
+
 
 
 

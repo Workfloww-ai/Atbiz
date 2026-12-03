@@ -1,3 +1,4 @@
+import asyncio
 import re
 import json
 import uuid
@@ -180,6 +181,16 @@ def resolve_job_context(supabase: Client, application_id: str, tenant_id: str) -
         "job_title": job_title.strip(),
         "job_description": (job_description or "").strip()
     }
+
+
+def _coerce_duration_seconds(value: Any) -> Optional[int]:
+    """Coerces float/string duration values from Sarvam webhooks into non-negative integers."""
+    if value is None or value == "":
+        return None
+    try:
+        return max(0, int(round(float(value))))
+    except (TypeError, ValueError):
+        return None
 
 
 def format_transcript_turns(transcript_data: Any) -> Optional[str]:
@@ -469,12 +480,13 @@ class ScreeningService:
                         })
                         continue
 
-                # 4. Check Historical Cycles & Max Attempts Ceiling (Max 3 Attempts)
+                # 4. Check Historical Cycles & Max Attempts Ceiling (Max 3 Non-Cancelled Attempts)
                 history = self._get_screening_cycles_history(app_id, tenant_id)
-                total_previous_cycles = len(history)
+                non_cancelled_history = [c for c in history if c.get("status") != "CANCELLED"]
+                total_previous_cycles = len(non_cancelled_history)
 
-                if total_previous_cycles > 0:
-                    latest = history[0]
+                if non_cancelled_history:
+                    latest = non_cancelled_history[0]
                     if not force_rescreen and latest.get("status") in ("COMPLETED", "FAILED"):
                         rejected.append({
                             "application_id": app_id,
@@ -493,9 +505,8 @@ class ScreeningService:
                         })
                         continue
 
-                    next_cycle_number = total_previous_cycles + 1
-                else:
-                    next_cycle_number = 1
+                cycle_numbers = [c.get("cycle_number") or 0 for c in history if isinstance(c, dict)]
+                next_cycle_number = (max(cycle_numbers) + 1) if cycle_numbers else 1
 
                 # 5. Prepare Sarvam Agent Input Variables (All 5 Input Variables as Strings)
                 cycle_id = str(uuid.uuid4())
@@ -786,13 +797,18 @@ class ScreeningService:
     async def process_sarvam_webhook(
         self,
         raw_body: bytes,
-        webhook_secret_header: Optional[str]
+        sarvam_signature: Optional[str] = None,
+        sarvam_timestamp: Optional[str] = None,
+        webhook_secret_header: Optional[str] = None,
+        inline_token: Optional[str] = None,
+        background_tasks: Optional[Any] = None
     ) -> Dict[str, Any]:
         """
         Inbound webhook receiver for Sarvam AI Voice Agent call events.
         
         Strict Requirements:
-        - Authenticates via X-Webhook-Secret header exclusively. Fails closed (401).
+        - Authenticates according to SARVAM_WEBHOOK_AUTH_MODE ('signed' or 'inline_token').
+          Fails closed (401).
         - Maps actual Sarvam fields: attempt_id, user_identifier, user_phone_number,
           campaign_id, agent_id, status, connectivity_status, call_duration_seconds,
           started_at, completed_at, recording_url, metadata, initial_variables,
@@ -804,11 +820,17 @@ class ScreeningService:
         - Preserves terminal cycle states (COMPLETED, FAILED) from out-of-order regression.
         - Never modifies applications.stage.
         """
-        # 1. Strict Authentication via X-Webhook-Secret Header
-        if not self.sarvam.verify_webhook_secret(webhook_secret_header):
+        # 1. Strict Authentication (mode-dispatched before JSON parsing or DB writes)
+        if not self.sarvam.verify_webhook_request(
+            raw_body=raw_body,
+            signature=sarvam_signature,
+            timestamp=sarvam_timestamp,
+            webhook_secret_header=webhook_secret_header,
+            inline_token=inline_token
+        ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Unauthorized: Invalid or missing X-Webhook-Secret header"
+                detail="Unauthorized: Invalid or missing Sarvam webhook authentication"
             )
 
         # 2. Parse JSON Payload
@@ -821,20 +843,37 @@ class ScreeningService:
             )
 
         # 3. Extract Field Values from Sarvam Payload
-        attempt_id = str(payload.get("attempt_id") or payload.get("call_id") or "").strip()
-        user_identifier = str(payload.get("user_identifier") or payload.get("user_id") or "").strip()
+        interaction_id = str(payload.get("interaction_id") or "").strip() or None
+        webhook_app_id = str(payload.get("app_id") or "").strip() or None
+        attempt_id = str(payload.get("attempt_id") or payload.get("call_id") or interaction_id or "").strip()
+        initial_vars = payload.get("initial_variables") or payload.get("initial_agent_variables") or {}
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        user_identifier = str(
+            payload.get("user_identifier")
+            or payload.get("user_id")
+            or metadata.get("user_identifier")
+            or (initial_vars.get("user_identifier") if isinstance(initial_vars, dict) else "")
+            or ""
+        ).strip()
         user_phone_number = payload.get("user_phone_number") or payload.get("phone_number")
         call_status = str(payload.get("status") or payload.get("completion_status") or payload.get("call_status") or "COMPLETED").upper()
         connectivity_status = payload.get("connectivity_status") or payload.get("telephony_status")
-        call_duration = payload.get("call_duration_seconds") or payload.get("duration")
-        started_at = payload.get("started_at") or payload.get("start_datetime") or payload.get("initiated_at")
+        raw_duration = payload.get("call_duration_seconds")
+        if raw_duration is None:
+            raw_duration = payload.get("duration")
+        call_duration = _coerce_duration_seconds(raw_duration)
+        started_at = payload.get("started_at") or payload.get("start_datetime") or payload.get("initiated_at") or payload.get("executed_at")
         completed_at = payload.get("completed_at") or payload.get("end_datetime") or payload.get("ended_at")
         recording_url = payload.get("recording_url") or payload.get("audio_url")
-        initial_vars = payload.get("initial_variables") or payload.get("initial_agent_variables") or {}
-        final_vars = payload.get("final_variables") or payload.get("final_agent_variables") or payload.get("output_agent_variables") or {}
-        transcript_raw = payload.get("transcript") or payload.get("interaction_transcript")
+        base_vars = payload.get("final_variables") or payload.get("final_agent_variables") or {}
+        output_vars = payload.get("output_agent_variables") or {}
+        final_vars = {
+            **(base_vars if isinstance(base_vars, dict) else {}),
+            **(output_vars if isinstance(output_vars, dict) else {}),
+        }
+        transcript_raw = payload.get("transcript") or payload.get("interaction_transcript") or payload.get("transcript_turns")
 
-        if not user_identifier:
+        if not user_identifier and not user_phone_number:
             logger.warning(f"Webhook received without user_identifier / cycle_id: {payload}")
             return {"status": "ignored", "reason": "missing_user_identifier"}
 
@@ -971,13 +1010,15 @@ class ScreeningService:
 
         # 6. Log Webhook Audit Record in screening_webhook_events
         try:
+            verified_ts = int(sarvam_timestamp.strip()) if (sarvam_timestamp and sarvam_timestamp.strip().isdigit()) else int(datetime.now(timezone.utc).timestamp())
+            auth_label = "Inline-Token Verified" if self.sarvam.webhook_auth_mode == "inline_token" else "Sarvam-Signature Verified"
             webhook_event_record = {
                 "tenant_id": tenant_id,
                 "event_id": str(uuid.uuid4()),
                 "sarvam_interaction_id": attempt_id,
                 "event_type": "call_completed" if call_status == "COMPLETED" else "call_attempt",
-                "sarvam_timestamp": int(datetime.now(timezone.utc).timestamp()),
-                "signature_header": "X-Webhook-Secret Verified",
+                "sarvam_timestamp": verified_ts,
+                "signature_header": auth_label,
                 "payload": payload,
                 "processed": True
             }
@@ -986,8 +1027,23 @@ class ScreeningService:
             logger.warning(f"Error logging webhook event record: {e}")
 
         # 7. Evaluate Terminal State & Results Persistence
-        is_completed = (call_status == "COMPLETED")
-        is_failed = call_status in ("FAILED", "UNREACHABLE", "NO_ANSWER", "BUSY") and payload.get("terminal", False)
+        has_next_action = payload.get("next_action_status") is not None
+        is_terminal_signal = (
+            bool(payload.get("terminal"))
+            or ("next_action_status" in payload and payload.get("next_action_status") is None)
+        )
+        is_completed = (call_status == "COMPLETED") or (
+            call_status == "PARTIAL"
+            and is_terminal_signal
+            and not has_next_action
+            and bool(interaction_id or transcript_raw or final_vars)
+        )
+        is_failed = (
+            not is_completed
+            and call_status in ("FAILED", "UNREACHABLE", "NO_ANSWER", "BUSY", "PARTIAL")
+            and is_terminal_signal
+            and not has_next_action
+        )
         now_iso = datetime.now(timezone.utc).isoformat()
 
         if is_completed:
@@ -1007,9 +1063,17 @@ class ScreeningService:
             if recommendation not in ("shortlist", "hold", "reject"):
                 recommendation = "hold"
 
-            match_score = final_vars.get("match_score")
-            if not isinstance(match_score, (int, float)):
-                match_score = None
+            raw_score = final_vars.get("match_score")
+            if raw_score is None:
+                raw_score = final_vars.get("screening_score")
+            match_score: Optional[float] = None
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                match_score = float(raw_score)
+            elif isinstance(raw_score, str) and raw_score.strip():
+                try:
+                    match_score = float(raw_score.strip())
+                except ValueError:
+                    match_score = None
 
             # Persist exactly one screening_results record per cycle
             existing_result = (
@@ -1034,8 +1098,8 @@ class ScreeningService:
                     "notes": call_summary or "Screening completed by Sarvam Voice Agent"
                 }).eq("id", existing_result.data[0]["id"]).execute()
 
-            # Persist Voice Recording if recording_url or interaction_id present
-            if recording_url or interaction_id:
+            # Persist Voice Recording if recording_url or attempt_id present
+            if recording_url or attempt_id:
                 app_res = (
                     self.supabase.table("applications")
                     .select("candidate_id")
@@ -1075,6 +1139,15 @@ class ScreeningService:
                             "transcription": readable_transcript
                         }).eq("id", existing_rec.data[0]["id"]).execute()
 
+                    if interaction_id and not recording_url and background_tasks is not None:
+                        background_tasks.add_task(
+                            self._download_and_store_recording,
+                            interaction_id,
+                            user_identifier,
+                            tenant_id,
+                            webhook_app_id,
+                        )
+
         elif is_failed and cycle.get("status") not in ("COMPLETED", "FAILED"):
             self.supabase.table("screening_cycles").update({
                 "status": "FAILED",
@@ -1092,6 +1165,65 @@ class ScreeningService:
             "call_status": call_status,
             "interaction_number": interaction_num
         }
+
+    async def _download_and_store_recording(
+        self,
+        interaction_id: str,
+        cycle_id: str,
+        tenant_id: str,
+        app_id: Optional[str] = None,
+        retry_delays: tuple = (0, 5, 10),
+    ) -> None:
+        """
+        Background task: downloads dual-channel WAV from Sarvam Analytics API,
+        uploads it to Supabase Storage ('voice-recordings'), and updates voice_recordings.storage_url.
+        """
+        try:
+            audio_bytes: Optional[bytes] = None
+            for delay in retry_delays:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                audio_bytes = await self.sarvam.download_recording(interaction_id, app_id=app_id)
+                if audio_bytes:
+                    break
+
+            if not audio_bytes:
+                logger.warning(f"No audio bytes returned for interaction '{interaction_id}'")
+                return
+
+            safe_name = f"{interaction_id.replace('/', '_')}.wav"
+
+            def _upload_and_update() -> None:
+                self.supabase.storage.from_("voice-recordings").upload(
+                    safe_name,
+                    audio_bytes,
+                    {"content-type": "audio/wav", "upsert": "true"},
+                )
+                # Store canonical bucket/object path; sign on read so links never expire
+                stored_ref = f"voice-recordings/{safe_name}"
+                self.supabase.table("voice_recordings").update({
+                    "storage_url": stored_ref
+                }).eq("cycle_id", cycle_id).eq("tenant_id", tenant_id).execute()
+
+            await asyncio.to_thread(_upload_and_update)
+            logger.info(f"Stored Sarvam audio recording in background for cycle {cycle_id}: {safe_name}")
+        except Exception as exc:
+            logger.exception(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
+
+    def _sign_recording_urls(self, recordings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Resolves canonical 'voice-recordings/<object>' paths into short-lived signed URLs on read."""
+        for rec in recordings:
+            url = rec.get("storage_url")
+            if isinstance(url, str) and url.startswith(("voice-recordings/", "screening-recordings/")):
+                bucket, object_path = url.split("/", 1)
+                try:
+                    signed = self.supabase.storage.from_(bucket).create_signed_url(object_path, 3600)
+                    signed_url = signed.get("signedURL") or signed.get("signedUrl") if isinstance(signed, dict) else None
+                    if signed_url:
+                        rec["storage_url"] = signed_url
+                except Exception as exc:
+                    logger.debug(f"Could not sign recording path '{url}': {exc}")
+        return recordings
 
     def get_application_screening_summary(self, application_id: str, tenant_id: str) -> Dict[str, Any]:
         """Returns the full screening lifecycle and history for an application."""
@@ -1154,6 +1286,7 @@ class ScreeningService:
             )
             recordings = recs_c.data or []
 
+        recordings = self._sign_recording_urls(recordings)
         latest_recording = recordings[0] if recordings else None
 
         # Fetch interactions for all cycles in this application
@@ -1202,6 +1335,7 @@ class ScreeningService:
                 .order("created_at", desc=True)
                 .execute()
             ).data or []
+            recs = self._sign_recording_urls(recs)
             return {
                 "candidate_id": candidate_id,
                 "application_id": None,

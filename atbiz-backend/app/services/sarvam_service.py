@@ -1,6 +1,7 @@
 import io
 import csv
 import glob
+import hashlib
 import hmac
 import json
 import os
@@ -9,6 +10,7 @@ import time
 import base64
 import logging
 import httpx
+from urllib.parse import quote
 from typing import Dict, Any, List, Optional
 from app.config import settings
 
@@ -46,6 +48,9 @@ class SarvamService:
         workspace_id: Optional[str] = None,
         campaign_id: Optional[str] = None,
         webhook_secret: Optional[str] = None,
+        signing_secret: Optional[str] = None,
+        webhook_token: Optional[str] = None,
+        webhook_auth_mode: Optional[str] = None,
         base_url: Optional[str] = None
     ):
         self.api_key = api_key if api_key is not None else getattr(settings, "SARVAM_API_KEY", "")
@@ -54,6 +59,10 @@ class SarvamService:
         self.workspace_id = workspace_id if workspace_id is not None else getattr(settings, "SARVAM_WORKSPACE_ID", "01a12f81-982c-7e96-a0c4-2ab8a36aff22")
         self.campaign_id = campaign_id if campaign_id is not None else getattr(settings, "SARVAM_CAMPAIGN_ID", "test-atbiz-7fa8c7a0-49b9")
         self.webhook_secret = webhook_secret if webhook_secret is not None else getattr(settings, "SARVAM_WEBHOOK_SECRET", "")
+        self.signing_secret = signing_secret if signing_secret is not None else getattr(settings, "SARVAM_SIGNING_SECRET", "")
+        self.webhook_token = webhook_token if webhook_token is not None else getattr(settings, "SARVAM_WEBHOOK_TOKEN", "")
+        raw_mode = webhook_auth_mode if webhook_auth_mode is not None else getattr(settings, "SARVAM_WEBHOOK_AUTH_MODE", "signed")
+        self.webhook_auth_mode = (raw_mode or "signed").strip().lower()
         self.base_url = (base_url or getattr(settings, "SARVAM_BASE_URL", "https://apps.sarvam.ai")).rstrip("/")
 
     @staticmethod
@@ -85,15 +94,16 @@ class SarvamService:
     def _is_valid_workspace_api_key(api_key: Optional[str]) -> bool:
         """
         Validates that a configured SARVAM_API_KEY is a Voice Agents Workspace API key
-        for apps.sarvam.ai rather than an empty value or an `sk_` Model API key.
+        (e.g. 'sk_samvaad_...') for apps.sarvam.ai rather than an empty value or a
+        Sarvam Model API key ('sk_...' without 'sk_samvaad_').
         """
         if not api_key or not api_key.strip():
             return False
         key = api_key.strip()
-        if key.startswith("sk_"):
+        if key.startswith("sk_") and not key.startswith("sk_samvaad_"):
             logger.warning(
                 "SARVAM_API_KEY starts with 'sk_' (Sarvam Model API key), which apps.sarvam.ai rejects with 401. "
-                "Generate a Voice Agents Workspace API Key in apps.sarvam.ai -> Settings -> API Key."
+                "Generate a Voice Agents Workspace API Key ('sk_samvaad_...') in apps.sarvam.ai -> Settings -> API Key."
             )
             return False
         return True
@@ -350,8 +360,9 @@ class SarvamService:
             return None
 
         clean_interaction_id = interaction_id.strip()
-        target_app = app_id or getattr(settings, "SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
-        url = f"{self.base_url}/api/analytics/v1/{self.org_id}/{self.workspace_id}/{target_app}/recordings/{clean_interaction_id}"
+        encoded_interaction_id = quote(clean_interaction_id, safe="")
+        target_app = (app_id or "").strip() or getattr(settings, "SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
+        url = f"{self.base_url}/api/analytics/v1/{self.org_id}/{self.workspace_id}/{target_app}/recordings/{encoded_interaction_id}"
 
         # Resolve authentication header (X-API-Key)
         token = self._resolve_token()
@@ -406,17 +417,14 @@ class SarvamService:
 
     def verify_webhook_secret(self, provided_secret: Optional[str]) -> bool:
         """
-        Verifies incoming X-Webhook-Secret header if configured.
-        
-        Sarvam Compatibility:
-        - Sarvam's standard campaign webhook does not send an X-Webhook-Secret header unless custom headers are supported.
-        - If SARVAM_WEBHOOK_SECRET is empty or not configured in environment, incoming webhooks from Sarvam are accepted.
-        - If SARVAM_WEBHOOK_SECRET is set, strict constant-time comparison is enforced.
+        Strictly verifies incoming X-Webhook-Secret header against SARVAM_WEBHOOK_SECRET.
+        Always fails closed (returns False) if the configured secret is missing/empty,
+        the header is missing/invalid, or the constant-time comparison fails.
         """
         configured = (self.webhook_secret or "").strip()
         if not configured:
-            # Sarvam does not provide/require a webhook secret by default. Allow delivery.
-            return True
+            logger.warning("Webhook authentication failed: SARVAM_WEBHOOK_SECRET is not configured.")
+            return False
 
         if not provided_secret or not isinstance(provided_secret, str):
             logger.warning("Webhook authentication failed: Missing or invalid X-Webhook-Secret header.")
@@ -426,6 +434,133 @@ class SarvamService:
         if not is_valid:
             logger.warning("Webhook authentication failed: Provided X-Webhook-Secret does not match.")
         return is_valid
+
+    def verify_signed_webhook(
+        self,
+        raw_body: bytes,
+        signature: Optional[str],
+        timestamp: Optional[str],
+        webhook_secret_header: Optional[str] = None,
+        tolerance_seconds: int = 300,
+        now: Optional[float] = None
+    ) -> bool:
+        """
+        Verifies Sarvam HMAC-SHA256 signed webhook deliveries using Sarvam-Signature
+        and Sarvam-Timestamp headers against the raw request body bytes.
+        Optionally also enforces X-Webhook-Secret if SARVAM_WEBHOOK_SECRET is configured.
+        Always fails closed on unsupported auth mode, missing secrets, missing/malformed headers,
+        replay window violations (> tolerance_seconds in past or future), or signature mismatches.
+        """
+        if self.webhook_auth_mode != "signed":
+            logger.warning(f"Webhook authentication failed: Unsupported SARVAM_WEBHOOK_AUTH_MODE '{self.webhook_auth_mode}'.")
+            return False
+
+        configured_signing_secret = (self.signing_secret or "").strip()
+        if not configured_signing_secret:
+            logger.warning("Webhook authentication failed: SARVAM_SIGNING_SECRET is not configured.")
+            return False
+
+        if not isinstance(raw_body, (bytes, bytearray)):
+            logger.warning("Webhook authentication failed: Raw request body must be bytes.")
+            return False
+
+        if not timestamp or not isinstance(timestamp, str) or not timestamp.strip():
+            logger.warning("Webhook authentication failed: Missing or invalid Sarvam-Timestamp header.")
+            return False
+
+        try:
+            ts_int = int(timestamp.strip())
+        except ValueError:
+            logger.warning("Webhook authentication failed: Sarvam-Timestamp is not a valid integer.")
+            return False
+
+        current_time = time.time() if now is None else float(now)
+        if abs(current_time - ts_int) > tolerance_seconds:
+            logger.warning("Webhook authentication failed: Sarvam-Timestamp outside tolerance window.")
+            return False
+
+        if not signature or not isinstance(signature, str):
+            logger.warning("Webhook authentication failed: Missing or invalid Sarvam-Signature header.")
+            return False
+
+        sig_str = signature.strip()
+        if not re.fullmatch(r"sha256=[0-9a-f]{64}", sig_str):
+            logger.warning("Webhook authentication failed: Malformed Sarvam-Signature format.")
+            return False
+
+        message = f"{timestamp}.".encode("utf-8") + bytes(raw_body)
+        expected_hex = hmac.new(
+            configured_signing_secret.encode("utf-8"),
+            message,
+            hashlib.sha256
+        ).hexdigest()
+        expected_signature = f"sha256={expected_hex}"
+
+        if not hmac.compare_digest(expected_signature, sig_str):
+            logger.warning("Webhook authentication failed: Sarvam-Signature mismatch.")
+            return False
+
+        # Optional additional shared-secret check if SARVAM_WEBHOOK_SECRET is configured
+        if (self.webhook_secret or "").strip():
+            if not self.verify_webhook_secret(webhook_secret_header):
+                return False
+
+        return True
+
+    def verify_inline_webhook_token(self, provided_token: Optional[str]) -> bool:
+        """
+        Verifies an inline webhook URL token (?token=...) against SARVAM_WEBHOOK_TOKEN
+        using constant-time comparison. Fails closed when unconfigured or mismatched.
+        """
+        configured_token = (self.webhook_token or "").strip()
+        if not configured_token:
+            logger.warning("Webhook authentication failed: SARVAM_WEBHOOK_TOKEN is not configured.")
+            return False
+
+        if not provided_token or not isinstance(provided_token, str) or not provided_token.strip():
+            logger.warning("Webhook authentication failed: Missing or invalid inline webhook token.")
+            return False
+
+        is_valid = hmac.compare_digest(provided_token.strip(), configured_token)
+        if not is_valid:
+            logger.warning("Webhook authentication failed: Inline webhook token mismatch.")
+        return is_valid
+
+    def verify_webhook_request(
+        self,
+        raw_body: bytes,
+        signature: Optional[str] = None,
+        timestamp: Optional[str] = None,
+        webhook_secret_header: Optional[str] = None,
+        inline_token: Optional[str] = None,
+        tolerance_seconds: int = 300,
+        now: Optional[float] = None
+    ) -> bool:
+        """
+        Dispatches webhook authentication strictly according to SARVAM_WEBHOOK_AUTH_MODE:
+        - 'signed': enforces Sarvam-Signature + Sarvam-Timestamp HMAC-SHA256 verification.
+        - 'inline_token': enforces ?token= against SARVAM_WEBHOOK_TOKEN (plus optional X-Webhook-Secret).
+        Always fails closed for unknown modes or missing credentials.
+        """
+        if self.webhook_auth_mode == "signed":
+            return self.verify_signed_webhook(
+                raw_body=raw_body,
+                signature=signature,
+                timestamp=timestamp,
+                webhook_secret_header=webhook_secret_header,
+                tolerance_seconds=tolerance_seconds,
+                now=now
+            )
+
+        if self.webhook_auth_mode == "inline_token":
+            if not self.verify_inline_webhook_token(inline_token):
+                return False
+            if (self.webhook_secret or "").strip():
+                return self.verify_webhook_secret(webhook_secret_header)
+            return True
+
+        logger.warning(f"Webhook authentication failed: Unsupported SARVAM_WEBHOOK_AUTH_MODE '{self.webhook_auth_mode}'.")
+        return False
 
     def verify_webhook_authenticity(
         self,
@@ -437,13 +572,15 @@ class SarvamService:
         tolerance_seconds: int = 300
     ) -> bool:
         """
-        Backward-compatible authenticity check delegating to verify_webhook_secret.
-        Checks header token or echoed metadata token strictly against configured secret.
+        Authenticity check delegating to verify_signed_webhook.
         """
-        secret_candidate = token
-        if not secret_candidate and payload_meta:
-            secret_candidate = payload_meta.get("token") or payload_meta.get("webhook_token") or payload_meta.get("secret")
-        return self.verify_webhook_secret(secret_candidate)
+        return self.verify_signed_webhook(
+            raw_body=raw_body,
+            signature=signature,
+            timestamp=timestamp,
+            webhook_secret_header=token,
+            tolerance_seconds=tolerance_seconds
+        )
 
 
 # Singleton instance
