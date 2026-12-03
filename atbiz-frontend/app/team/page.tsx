@@ -439,7 +439,7 @@ export default function TeamPage() {
                 <Building2 className="w-4 h-4 text-white" />
               </div>
               <div className="hidden sm:block">
-                <span className="font-bold text-sm text-slate-900 tracking-tight">Kreww</span>
+                <span className="font-bold text-sm text-slate-900 tracking-tight">Sparq</span>
               </div>
             </Link>
 

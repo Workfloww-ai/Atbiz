@@ -14,8 +14,8 @@ async def lifespan(app: FastAPI):
     scheduler.stop()
 
 app = FastAPI(
-    title="Kreww API",
-    description="Kreww Recruitment and Workforce Platform Backend (Client: AT BiZ)",
+    title="Sparq API",
+    description="Sparq Recruitment and Workforce Platform Backend (Client: AT BiZ)",
     version="1.0.0",
     lifespan=lifespan
 )
@@ -43,7 +43,7 @@ app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook, methods=["PO
 def home():
     return {
         "status": "success",
-        "message": "Kreww Backend is running (Client: AT BiZ)",
+        "message": "Sparq Backend is running (Client: AT BiZ)",
         "version": "1.0.0",
         "docs_url": "/docs"
     }

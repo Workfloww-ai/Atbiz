@@ -74,8 +74,12 @@ class OfferCreateRequest(BaseModel):
     client_id: Optional[str] = None
     site_id: Optional[str] = None
     template_id: Optional[str] = None
+    salutation: Optional[str] = Field(default="Mr./Ms.", max_length=20)
     designation: str = Field(..., min_length=2, max_length=150)
     candidate_address: Optional[str] = None
+    candidate_location: Optional[str] = None
+    site_address: Optional[str] = None
+    offer_date: Optional[str] = None
     gross_salary_monthly: float = Field(..., ge=0)
     ctc_annual: float = Field(..., ge=0)
     salary_breakup: Dict[str, Any] = Field(default_factory=dict)
@@ -87,8 +91,12 @@ class OfferCreateRequest(BaseModel):
 
 class OfferUpdateRequest(BaseModel):
     template_id: Optional[str] = None
+    salutation: Optional[str] = Field(None, max_length=20)
     designation: Optional[str] = Field(None, min_length=2, max_length=150)
     candidate_address: Optional[str] = None
+    candidate_location: Optional[str] = None
+    site_address: Optional[str] = None
+    offer_date: Optional[str] = None
     gross_salary_monthly: Optional[float] = Field(None, ge=0)
     ctc_annual: Optional[float] = Field(None, ge=0)
     salary_breakup: Optional[Dict[str, Any]] = None
@@ -250,23 +258,13 @@ def _fetch_offer_context_record(supabase, t_id: str, offer: Dict[str, Any]) -> D
             .eq("id", offer["template_id"])\
             .execute()
         template = (tpl_res.data or [None])[0]
-    if not template:
-        # Fallback to client's active template or tenant default
-        tpl_res = supabase.table("offer_templates")\
-            .select("*")\
-            .eq("tenant_id", t_id)\
-            .eq("is_active", True)\
-            .execute()
-        templates = tpl_res.data or []
-        template = next((t for t in templates if t.get("client_id") == offer["client_id"]), None) or next(
-            (t for t in templates if not t.get("client_id")), None
-        )
 
     merged_layout = merge_pdf_layout(
         template.get("pdf_layout") if template else None,
         template.get("variables_schema") if template else None,
     )
 
+    breakup = offer.get("salary_breakup") or {}
     cand_name = (
         f"{candidate.get('first_name', '')} {candidate.get('last_name') or ''}".strip()
         if candidate
@@ -276,20 +274,31 @@ def _fetch_offer_context_record(supabase, t_id: str, offer: Dict[str, Any]) -> D
         "id": offer["id"],
         "application_id": offer["application_id"],
         "candidate_id": candidate["id"] if candidate else None,
+        "salutation": (breakup.get("_salutation") if isinstance(breakup, dict) else None) or "Mr./Ms.",
         "candidate_name": cand_name,
         "candidate_email": candidate.get("email") if candidate else None,
         "candidate_phone": candidate.get("phone") if candidate else None,
         "candidate_address": (
             offer.get("candidate_address")
-            or (offer.get("salary_breakup") or {}).get("_candidate_address")
+            or (breakup.get("_candidate_address") if isinstance(breakup, dict) else None)
             or (candidate.get("location") if candidate else None)
             or ""
         ),
+        "candidate_location": (
+            (breakup.get("_candidate_location") if isinstance(breakup, dict) else None)
+            or (candidate.get("location") if candidate else None)
+            or ((site.get("site_name") or site.get("state")) if site else "")
+            or ""
+        ),
+        "offer_date": (breakup.get("_offer_date") if isinstance(breakup, dict) else None) or offer.get("created_at"),
         "client_id": offer["client_id"],
         "client_name": client.get("name") if client else "Client",
         "site_id": offer["site_id"],
-        "site_name": (site.get("site_name") or site.get("state")) if site else "Site",
-        "organization_name": tenant.get("name") if tenant else "AT BiZ Workforce Solutions Ltd.",
+        "site_name": (
+            (breakup.get("_site_address") if isinstance(breakup, dict) else None)
+            or ((site.get("site_name") or site.get("state")) if site else "Site")
+        ),
+        "organization_name": tenant.get("name") if tenant else "AT BiZ Infra Pvt. Ltd.",
         "designation": offer["designation"],
         "gross_salary_monthly": offer["gross_salary_monthly"],
         "ctc_annual": offer["ctc_annual"],
@@ -1063,6 +1072,39 @@ def list_offers(
     }
 
 
+def _merge_offer_meta_into_breakup(
+    base_breakup: Optional[Dict[str, Any]],
+    salutation: Optional[str] = None,
+    candidate_location: Optional[str] = None,
+    site_address: Optional[str] = None,
+    offer_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    sb = dict(base_breakup or {})
+    if salutation is not None:
+        cleaned_sal = salutation.strip()
+        if cleaned_sal:
+            sb["_salutation"] = cleaned_sal
+    if candidate_location is not None:
+        cleaned_loc = candidate_location.strip()
+        if cleaned_loc:
+            sb["_candidate_location"] = cleaned_loc
+        else:
+            sb.pop("_candidate_location", None)
+    if site_address is not None:
+        cleaned_site = site_address.strip()
+        if cleaned_site:
+            sb["_site_address"] = cleaned_site
+        else:
+            sb.pop("_site_address", None)
+    if offer_date is not None:
+        cleaned_date = offer_date.strip()
+        if cleaned_date:
+            sb["_offer_date"] = _normalize_date(cleaned_date, "offer_date")
+        else:
+            sb.pop("_offer_date", None)
+    return sb
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_offer(
     req: OfferCreateRequest,
@@ -1103,23 +1145,19 @@ def create_offer(
     if not user.is_admin and not user.can_access_client(client_id):
         raise HTTPException(status_code=403, detail="Access denied for this client.")
 
-    # Resolve template if omitted (client-specific active template, else tenant default)
-    template_id = req.template_id
-    if not template_id:
-        tpl_rows = supabase.table("offer_templates")\
-            .select("id, client_id")\
-            .eq("tenant_id", t_id)\
-            .eq("is_active", True)\
-            .execute().data or []
-        matched = next((t for t in tpl_rows if t.get("client_id") == client_id), None) or next(
-            (t for t in tpl_rows if not t.get("client_id")), None
-        )
-        if matched:
-            template_id = matched["id"]
+    # Use explicit template_id if provided; otherwise default to built-in AT BiZ Offer Letter
+    template_id = req.template_id or None
 
     joining_date_str = _normalize_date(req.joining_date, "joining_date")
     valid_until_str = _normalize_timestamptz(req.valid_until, "valid_until")
     now_iso = datetime.now(timezone.utc).isoformat()
+    merged_breakup = _merge_offer_meta_into_breakup(
+        req.salary_breakup,
+        salutation=req.salutation,
+        candidate_location=req.candidate_location,
+        site_address=req.site_address,
+        offer_date=req.offer_date,
+    )
 
     insert_payload = {
         "tenant_id": t_id,
@@ -1131,7 +1169,7 @@ def create_offer(
         "candidate_address": (req.candidate_address or "").strip() or None,
         "gross_salary_monthly": req.gross_salary_monthly,
         "ctc_annual": req.ctc_annual,
-        "salary_breakup": req.salary_breakup or {},
+        "salary_breakup": merged_breakup,
         "joining_date": joining_date_str,
         "valid_until": valid_until_str,
         "offer_status": "draft",
@@ -1334,8 +1372,17 @@ def update_offer(
         updates["gross_salary_monthly"] = req.gross_salary_monthly
     if req.ctc_annual is not None:
         updates["ctc_annual"] = req.ctc_annual
-    if req.salary_breakup is not None:
-        updates["salary_breakup"] = req.salary_breakup
+    if req.salary_breakup is not None or any(
+        x is not None for x in (req.salutation, req.candidate_location, req.site_address, req.offer_date)
+    ):
+        base_sb = req.salary_breakup if req.salary_breakup is not None else offer.get("salary_breakup")
+        updates["salary_breakup"] = _merge_offer_meta_into_breakup(
+            base_sb,
+            salutation=req.salutation,
+            candidate_location=req.candidate_location,
+            site_address=req.site_address,
+            offer_date=req.offer_date,
+        )
     if req.joining_date is not None:
         updates["joining_date"] = _normalize_date(req.joining_date, "joining_date")
     if req.valid_until is not None:
@@ -1357,6 +1404,42 @@ def update_offer(
         else:
             raise
     return {"status": "success", "offer": (upd_res.data or [{}])[0]}
+
+
+@router.delete("/{offer_id}")
+def delete_offer(
+    offer_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Deletes an offer letter and cleans up its stored PDFs."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offers").select("id, client_id").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+    offer = res.data[0]
+
+    if not user.is_admin and not user.can_access_client(offer["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+
+    # Best-effort cleanup of stored PDFs in Supabase Storage
+    try:
+        docs_res = supabase.table("offer_documents")\
+            .select("storage_path")\
+            .eq("tenant_id", t_id)\
+            .eq("offer_id", offer_id)\
+            .execute()
+        paths = [d["storage_path"] for d in (docs_res.data or []) if d.get("storage_path")]
+        if paths:
+            supabase.storage.from_(OFFER_STORAGE_BUCKET).remove(paths)
+    except Exception as storage_err:
+        print(f"Warning: failed to remove offer storage objects for {offer_id}: {storage_err}")
+
+    supabase.table("offers").delete().eq("id", offer_id).eq("tenant_id", t_id).execute()
+    return {"status": "success", "deleted_id": offer_id}
 
 
 @router.post("/{offer_id}/generate-pdf")

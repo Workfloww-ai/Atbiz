@@ -14,8 +14,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Kreww | Enterprise Recruitment Platform",
-  description: "Kreww Enterprise Recruitment & Operations Platform for AT BiZ",
+  title: "Sparq | Enterprise Recruitment Platform",
+  description: "Sparq Enterprise Recruitment & Operations Platform for AT BiZ",
 };
 
 export default function RootLayout({

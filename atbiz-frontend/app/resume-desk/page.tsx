@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import { supabase } from "@/src/lib/supabase";
 import TeamManagementModal from "@/src/components/TeamManagementModal";
 import AiScreeningModal from "@/src/components/AiScreeningModal";
 import {
@@ -328,6 +329,9 @@ export default function ResumeDeskDashboard() {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [driveChanges, setDriveChanges] = useState<
+    { id: string; event_type: "added" | "edited" | "deleted"; file_name?: string; candidate_id?: string | null; created_at: string }[]
+  >([]);
 
   // Modals & Drawers
   const [activeCandidate, setActiveCandidate] = useState<Candidate | null>(null);
@@ -692,7 +696,7 @@ export default function ResumeDeskDashboard() {
           if (statusRes.ok) {
             const data = await statusRes.json();
             setSyncStatus(data);
-            if (!data.is_syncing || checks >= 30) {
+            if (!data.is_syncing || checks >= 90) {
               clearInterval(interval);
               setSyncing(false);
               setSyncNotice(null);
@@ -701,7 +705,7 @@ export default function ResumeDeskDashboard() {
             }
           }
         } catch {
-          if (checks >= 30) {
+          if (checks >= 90) {
             clearInterval(interval);
             setSyncing(false);
             setSyncNotice(null);
@@ -737,6 +741,60 @@ export default function ResumeDeskDashboard() {
     if (!authLoading && user && (isAdmin || canAccessModule("resume_desk") || canAccessModule("pipeline"))) {
       fetchMetaAndStatus();
     }
+  }, [authLoading, user, isAdmin]);
+
+  const fetchDriveChanges = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/ingest/changes?only_unacked=true&limit=25`);
+      if (res.ok) {
+        const data = await res.json();
+        setDriveChanges(data.events || []);
+      }
+    } catch {
+      // Ignore transient polling errors
+    }
+  };
+
+  const handleAcknowledgeChanges = async (refreshData: boolean) => {
+    try {
+      await fetch(`${API_BASE}/api/ingest/changes/ack`, { method: "POST" });
+      setDriveChanges([]);
+      if (refreshData) {
+        await fetchMetaAndStatus();
+        await fetchCandidates();
+      }
+    } catch {
+      setDriveChanges([]);
+    }
+  };
+
+  // Live Drive Webhook Change Flagging (Supabase Realtime + 30s fallback poll)
+  useEffect(() => {
+    if (authLoading || !user || !(isAdmin || canAccessModule("resume_desk") || canAccessModule("pipeline"))) {
+      return;
+    }
+    fetchDriveChanges();
+
+    const channel = supabase
+      .channel("drive-change-events-live")
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "drive_change_events" },
+        (payload: any) => {
+          const newEv = payload?.new;
+          if (newEv && newEv.id) {
+            setDriveChanges((prev) => [newEv, ...prev.filter((e) => e.id !== newEv.id)].slice(0, 25));
+            fetchMetaAndStatus();
+          }
+        }
+      )
+      .subscribe();
+
+    const fallbackInterval = setInterval(fetchDriveChanges, 30_000);
+    return () => {
+      clearInterval(fallbackInterval);
+      supabase.removeChannel(channel);
+    };
   }, [authLoading, user, isAdmin]);
 
   useEffect(() => {
@@ -877,9 +935,9 @@ export default function ResumeDeskDashboard() {
     URL.revokeObjectURL(url);
   };
 
-  // Format date helper matching screenshot: "18 Nov 2026, 1:23 pm"
+  // Format date helper
   const formatTime = (isoString?: string | null) => {
-    if (!isoString) return "18 Nov 2026, 1:23 pm";
+    if (!isoString) return "Never";
     try {
       const d = new Date(isoString);
       return d.toLocaleDateString("en-IN", {
@@ -1237,25 +1295,27 @@ export default function ResumeDeskDashboard() {
               <div className="flex items-center gap-2.5 text-xs text-slate-600 flex-wrap">
                 <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span>
                 <span>
-                  Last updated {formatTime(syncStatus?.last_synced_at)}
+                  {syncStatus?.last_synced_at
+                    ? `Last updated ${formatTime(syncStatus.last_synced_at)}`
+                    : "Not synced yet"}
                 </span>
                 <span className="text-slate-300 font-normal">•</span>
 
                 {/* Badge 1: Total Resumes Synced */}
                 <span className="inline-flex items-center gap-1.5 text-slate-800 font-medium bg-slate-100 px-2.5 py-0.5 rounded-full text-[11px] border border-slate-200">
                   <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
-                  <span className="font-semibold text-slate-900">{syncStatus?.total_scanned ?? syncStatus?.last_synced_resumes_count ?? 40}</span>
+                  <span className="font-semibold text-slate-900">{syncStatus?.total_scanned ?? syncStatus?.last_synced_resumes_count ?? 0}</span>
                   <span>resumes synced</span>
-                  <span className="text-slate-400 font-normal">({syncStatus?.total_candidates ?? 30} unique)</span>
+                  <span className="text-slate-400 font-normal">({syncStatus?.total_candidates ?? 0} unique)</span>
                 </span>
 
                 {/* Badge 2: Duplicates Count */}
                 <span
                   className="inline-flex items-center gap-1 text-amber-900 font-medium bg-amber-50 px-2.5 py-0.5 rounded-full text-[11px] border border-amber-200 shadow-2xs"
-                  title={`${syncStatus?.total_duplicates ?? 10} duplicate resumes blocked across ${syncStatus?.candidates_with_duplicates ?? 8} candidates`}
+                  title={`${syncStatus?.total_duplicates ?? 0} duplicate resumes blocked across ${syncStatus?.candidates_with_duplicates ?? 0} candidates`}
                 >
                   <span className="text-amber-500 font-bold">⚠️</span>
-                  <span className="font-semibold text-amber-950">{syncStatus?.total_duplicates ?? 10}</span>
+                  <span className="font-semibold text-amber-950">{syncStatus?.total_duplicates ?? 0}</span>
                   <span>duplicates</span>
                 </span>
 
@@ -1274,6 +1334,37 @@ export default function ResumeDeskDashboard() {
                     <span>{syncNotice}</span>
                   </span>
                 )}
+
+                {driveChanges.length > 0 && (() => {
+                  const added = driveChanges.filter((e) => e.event_type === "added").length;
+                  const edited = driveChanges.filter((e) => e.event_type === "edited").length;
+                  const deleted = driveChanges.filter((e) => e.event_type === "deleted").length;
+                  const parts: string[] = [];
+                  if (added) parts.push(`${added} added`);
+                  if (edited) parts.push(`${edited} moved/edited`);
+                  if (deleted) parts.push(`${deleted} deleted`);
+                  return (
+                    <span className="inline-flex items-center gap-2 text-[11px] font-medium text-rose-800 bg-rose-50 border border-rose-200 px-2.5 py-0.5 rounded-full">
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
+                      <span>Drive update: {parts.join(" • ")}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleAcknowledgeChanges(true)}
+                        className="font-semibold underline hover:text-rose-950 cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAcknowledgeChanges(false)}
+                        className="text-rose-500 hover:text-rose-800 cursor-pointer"
+                        title="Dismiss"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  );
+                })()}
               </div>
             </div>
 

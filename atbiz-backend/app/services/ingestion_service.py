@@ -792,6 +792,206 @@ class IngestionService:
             "deleted_candidates": deleted_candidates_count
         }
 
+    def record_change_event(
+        self,
+        event_type: str,
+        drive_file_id: str,
+        candidate_id: Optional[str] = None,
+        file_name: Optional[str] = None,
+        folder_path: Optional[str] = None,
+        previous_path: Optional[str] = None,
+        client_name: Optional[str] = None,
+        site_name: Optional[str] = None,
+        role_name: Optional[str] = None,
+    ) -> None:
+        """Best-effort records a Drive change event for live dashboard flagging."""
+        try:
+            self.supabase.table("drive_change_events").insert({
+                "tenant_id": self.tenant_id,
+                "event_type": event_type,
+                "candidate_id": candidate_id,
+                "drive_file_id": drive_file_id,
+                "file_name": file_name,
+                "folder_path": folder_path,
+                "previous_path": previous_path,
+                "client_name": client_name,
+                "site_name": site_name,
+                "role_name": role_name,
+            }).execute()
+        except Exception as ev_err:
+            print(f"Warning: could not record drive_change_event ({event_type}): {ev_err}")
+
+    def _delete_single_drive_file(self, drive_file_id: str) -> Dict[str, int]:
+        """Removes a single deleted/trashed Drive file from candidate_files and cleans up orphaned candidates."""
+        from datetime import datetime, timezone
+
+        cf_res = self.supabase.table("candidate_files")\
+            .select("id, candidate_id, file_name, folder_path, site_id, role_name")\
+            .eq("tenant_id", self.tenant_id)\
+            .eq("drive_file_id", drive_file_id)\
+            .execute()
+        cf_rows = cf_res.data or []
+        if not cf_rows:
+            return {"deleted_from_drive": 0, "deleted_candidates": 0}
+
+        deleted_candidates = 0
+        for cf in cf_rows:
+            cand_id = cf.get("candidate_id")
+            self.supabase.table("candidate_files").delete().eq("id", cf["id"]).execute()
+
+            rem_res = self.supabase.table("candidate_files")\
+                .select("id, drive_file_id, folder_path, site_id")\
+                .eq("tenant_id", self.tenant_id)\
+                .eq("candidate_id", cand_id)\
+                .execute()
+            rem_files = rem_res.data or []
+
+            if not rem_files:
+                self.supabase.table("candidates").delete().eq("id", cand_id).execute()
+                deleted_candidates += 1
+                self.record_change_event(
+                    event_type="deleted",
+                    drive_file_id=drive_file_id,
+                    candidate_id=None,
+                    file_name=cf.get("file_name"),
+                    folder_path=cf.get("folder_path"),
+                    role_name=cf.get("role_name"),
+                )
+            else:
+                cand_res = self.supabase.table("candidates").select("id, extracted_attributes").eq("id", cand_id).execute()
+                attrs = ((cand_res.data[0].get("extracted_attributes") if cand_res.data else {}) or {}).copy()
+                locs = attrs.get("locations_present") or []
+                attrs["locations_present"] = [
+                    l for l in locs
+                    if l.get("file_id") != drive_file_id and l.get("path") != cf.get("folder_path")
+                ]
+                primary_file = rem_files[0]
+                self.supabase.table("candidates").update({
+                    "drive_file_id": primary_file.get("drive_file_id"),
+                    "drive_folder_path": primary_file.get("folder_path"),
+                    "extracted_attributes": attrs,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }).eq("id", cand_id).execute()
+                self.record_change_event(
+                    event_type="deleted",
+                    drive_file_id=drive_file_id,
+                    candidate_id=cand_id,
+                    file_name=cf.get("file_name"),
+                    folder_path=cf.get("folder_path"),
+                    role_name=cf.get("role_name"),
+                )
+
+        return {"deleted_from_drive": len(cf_rows), "deleted_candidates": deleted_candidates}
+
+    def run_gdrive_delta_sync(
+        self,
+        page_token: str,
+        root_folder_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Processes only Google Drive changes since page_token and records dashboard change events."""
+        from datetime import datetime
+
+        gdrive = GoogleDriveService()
+        delta = gdrive.list_changes(page_token)
+        changes = delta.get("changes") or []
+        new_token = delta.get("new_start_page_token") or page_token
+
+        stats: Dict[str, Any] = {
+            "total_scanned": 0,
+            "newly_ingested": 0,
+            "skipped_duplicates": 0,
+            "renamed_in_drive": 0,
+            "unchanged_files": 0,
+            "deleted_from_drive": 0,
+            "deleted_candidates": 0,
+            "synced_at": datetime.utcnow().isoformat() + "Z",
+            "errors": [],
+        }
+
+        for ch in changes:
+            file_id = ch.get("fileId")
+            file_meta = ch.get("file") or {}
+            if not file_id:
+                continue
+
+            if ch.get("removed") or file_meta.get("trashed"):
+                del_res = self._delete_single_drive_file(file_id)
+                stats["deleted_from_drive"] += del_res["deleted_from_drive"]
+                stats["deleted_candidates"] += del_res["deleted_candidates"]
+                continue
+
+            fname = (file_meta.get("name") or "").lower()
+            mime = file_meta.get("mimeType") or ""
+            if mime == "application/vnd.google-apps.folder":
+                continue
+
+            is_gdoc = mime == "application/vnd.google-apps.document"
+            if not (fname.endswith((".pdf", ".docx", ".doc")) or is_gdoc):
+                continue
+
+            hierarchy = gdrive.resolve_file_hierarchy(file_meta, root_folder_id=root_folder_id)
+            if not hierarchy:
+                # If it was previously tracked and moved outside root/staging, prune it
+                del_res = self._delete_single_drive_file(file_id)
+                stats["deleted_from_drive"] += del_res["deleted_from_drive"]
+                stats["deleted_candidates"] += del_res["deleted_candidates"]
+                continue
+
+            stats["total_scanned"] += 1
+            f_display_name = file_meta.get("name") or file_id
+            if is_gdoc and not f_display_name.lower().endswith((".docx", ".doc", ".pdf")):
+                f_display_name = f"{f_display_name}.docx"
+            folder_path = f"/{hierarchy['client_name']}/{hierarchy['site_name']}/{hierarchy['role_name']}/{f_display_name}"
+
+            try:
+                file_bytes = gdrive.download_file_bytes(file_id, mime_type=mime)
+                file_item = {
+                    "file_id": file_id,
+                    "file_name": f_display_name,
+                    "client_name": hierarchy["client_name"],
+                    "site_name": hierarchy["site_name"],
+                    "role_name": hierarchy["role_name"],
+                    "folder_path": folder_path,
+                    "file_bytes": file_bytes,
+                    "web_link": file_meta.get("webViewLink"),
+                    "file_size_bytes": len(file_bytes),
+                }
+                res = self.ingest_single_file(file_item)
+                st = res.get("status")
+                if st == "success":
+                    stats["newly_ingested"] += 1
+                    self.record_change_event(
+                        event_type="added",
+                        drive_file_id=file_id,
+                        candidate_id=res.get("candidate_id"),
+                        file_name=f_display_name,
+                        folder_path=folder_path,
+                        client_name=hierarchy["client_name"],
+                        site_name=hierarchy["site_name"],
+                        role_name=hierarchy["role_name"],
+                    )
+                elif st == "renamed":
+                    stats["renamed_in_drive"] += 1
+                    self.record_change_event(
+                        event_type="edited",
+                        drive_file_id=file_id,
+                        candidate_id=res.get("candidate_id"),
+                        file_name=f_display_name,
+                        folder_path=folder_path,
+                        previous_path=res.get("old_path"),
+                        client_name=hierarchy["client_name"],
+                        site_name=hierarchy["site_name"],
+                        role_name=hierarchy["role_name"],
+                    )
+                elif st in ("duplicate_content", "duplicate_identity"):
+                    stats["skipped_duplicates"] += 1
+                elif st == "skipped":
+                    stats["unchanged_files"] += 1
+            except Exception as e:
+                stats["errors"].append({"file": f_display_name, "path": folder_path, "error": str(e)})
+
+        return {"stats": stats, "new_start_page_token": new_token}
+
     def run_gdrive_sync(self, root_folder_id: Optional[str] = None) -> Dict[str, Any]:
         """Crawl Google Drive and ingest all resumes with duplicate and deletion tracking."""
         from datetime import datetime, timezone

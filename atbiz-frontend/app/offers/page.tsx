@@ -222,6 +222,44 @@ interface SalaryRow {
   amount: string;
 }
 
+interface AnnexureAItem {
+  srNo: number;
+  key: string;
+  label: string;
+  section: "A" | "B" | "D";
+}
+
+const ANNEXURE_A_ITEMS: AnnexureAItem[] = [
+  { srNo: 1, key: "basic", label: "Basic", section: "A" },
+  { srNo: 2, key: "hra", label: "HRA", section: "A" },
+  { srNo: 3, key: "bonus_a", label: "Bonus", section: "A" },
+  { srNo: 4, key: "additional_allowance", label: "Additional Allowance", section: "A" },
+  { srNo: 5, key: "emp_pf", label: "Employee Contribution to Provident Fund", section: "B" },
+  { srNo: 6, key: "emp_esic", label: "Employee Contribution to ESIC", section: "B" },
+  { srNo: 7, key: "professional_tax", label: "Professional Tax", section: "B" },
+  { srNo: 8, key: "emp_lwf", label: "Employee Contribution to Labour Welfare Fund", section: "B" },
+  { srNo: 9, key: "empr_pf", label: "Employer Contribution to Provident Fund", section: "D" },
+  { srNo: 10, key: "empr_esic", label: "Employer Contribution to ESIC", section: "D" },
+  { srNo: 11, key: "empr_lwf", label: "Employer Contribution Labour Welfare Fund", section: "D" },
+  { srNo: 12, key: "empr_medical_insurance", label: "Employer Contribution to Medical Insurance", section: "D" },
+  { srNo: 13, key: "empr_term_insurance", label: "Employer Contribution to Term Insurance", section: "D" },
+  { srNo: 14, key: "bonus_d", label: "Bonus", section: "D" },
+];
+
+type AnnexureValuesMap = Record<string, { monthly: string; annual: string }>;
+
+function createEmptyAnnexureValues(): AnnexureValuesMap {
+  const map: AnnexureValuesMap = {};
+  for (const item of ANNEXURE_A_ITEMS) {
+    map[item.key] = { monthly: "", annual: "" };
+  }
+  return map;
+}
+
+function formatInr(n: number): string {
+  return n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
 const OFFER_STATUS_META: Record<
   string,
   { label: string; bg: string; text: string; border: string; dot: string }
@@ -302,6 +340,7 @@ export default function OffersPage() {
 
   // Core Data
   const [offers, setOffers] = useState<OfferRecord[]>([]);
+  const [selectedOfferIds, setSelectedOfferIds] = useState<string[]>([]);
   const [loadingOffers, setLoadingOffers] = useState(true);
   const [templates, setTemplates] = useState<OfferTemplate[]>([]);
   const [loadingTemplates, setLoadingTemplates] = useState(false);
@@ -320,20 +359,44 @@ export default function OffersPage() {
   const [candSearch, setCandSearch] = useState("");
   const [selectedCandidateId, setSelectedCandidateId] = useState("");
   const [formTemplateId, setFormTemplateId] = useState("");
+  const [formSalutation, setFormSalutation] = useState<"Mr./Ms." | "Mr." | "Ms.">("Mr./Ms.");
   const [formDesignation, setFormDesignation] = useState("");
   const [formCandidateAddress, setFormCandidateAddress] = useState("");
-  const [formGrossMonthly, setFormGrossMonthly] = useState("25000");
-  const [formCtcAnnual, setFormCtcAnnual] = useState("300000");
+  const [formCandidateLocation, setFormCandidateLocation] = useState("");
+  const [formSiteAddress, setFormSiteAddress] = useState("");
+  const [formOfferDate, setFormOfferDate] = useState("");
   const [formJoiningDate, setFormJoiningDate] = useState("");
   const [formValidUntil, setFormValidUntil] = useState("");
   const [formGeneratePdf, setFormGeneratePdf] = useState(true);
-  const [salaryRows, setSalaryRows] = useState<SalaryRow[]>([
-    { label: "Basic Pay", amount: "12500" },
-    { label: "HRA", amount: "6250" },
-    { label: "Special Allowance", amount: "6250" },
-  ]);
+  const [annexureValues, setAnnexureValues] = useState<AnnexureValuesMap>(() => createEmptyAnnexureValues());
   const [creatingOffer, setCreatingOffer] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+
+  const annexureTotals = useMemo(() => {
+    const num = (v: string) => {
+      const parsed = parseFloat(v);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const sumSection = (sec: "A" | "B" | "D") => {
+      let monthly = 0;
+      let annual = 0;
+      for (const item of ANNEXURE_A_ITEMS) {
+        if (item.section !== sec) continue;
+        const row = annexureValues[item.key];
+        if (row) {
+          monthly += num(row.monthly);
+          annual += num(row.annual);
+        }
+      }
+      return { monthly, annual };
+    };
+    const A = sumSection("A");
+    const B = sumSection("B");
+    const D = sumSection("D");
+    const C = { monthly: A.monthly - B.monthly, annual: A.annual - B.annual };
+    const E = { monthly: A.monthly + D.monthly, annual: A.annual + D.annual };
+    return { A, B, C, D, E };
+  }, [annexureValues]);
 
   // Offer Detail Drawer / Modal
   const [activeOfferId, setActiveOfferId] = useState<string | null>(null);
@@ -400,6 +463,9 @@ export default function OffersPage() {
 
   // Set default dates for Create Offer form
   useEffect(() => {
+    if (!formOfferDate) {
+      setFormOfferDate(new Date().toISOString().slice(0, 10));
+    }
     if (!formJoiningDate) {
       const join = new Date();
       join.setDate(join.getDate() + 14);
@@ -410,7 +476,7 @@ export default function OffersPage() {
       valid.setDate(valid.getDate() + 7);
       setFormValidUntil(valid.toISOString().slice(0, 10));
     }
-  }, [formJoiningDate, formValidUntil]);
+  }, [formOfferDate, formJoiningDate, formValidUntil]);
 
   const authHeaders = (): Record<string, string> => {
     const h: Record<string, string> = {};
@@ -523,14 +589,17 @@ export default function OffersPage() {
     if (selectedCandidateObj.location && !formCandidateAddress) {
       setFormCandidateAddress(selectedCandidateObj.location);
     }
-    const clientId = selectedCandidateObj.locations_present?.[0]?.client_id;
-    if (clientId && !formTemplateId) {
-      const match =
-        templates.find((t) => t.client_id === clientId && t.is_active) ||
-        templates.find((t) => !t.client_id && t.is_active);
-      if (match) setFormTemplateId(match.id);
+    if (selectedCandidateObj.location && !formCandidateLocation) {
+      setFormCandidateLocation(selectedCandidateObj.location);
     }
-  }, [selectedCandidateObj, templates]);
+    const siteName =
+      selectedCandidateObj.locations_present?.[0]?.site_name ||
+      selectedCandidateObj.contextual_site ||
+      "";
+    if (siteName && !formSiteAddress) {
+      setFormSiteAddress(siteName);
+    }
+  }, [selectedCandidateObj]);
 
   // Open Offer Detail
   const loadOfferPdfPreview = async (offerId: string) => {
@@ -589,13 +658,15 @@ export default function OffersPage() {
     setCreateError(null);
     setCreatingOffer(true);
 
-    const breakupObj: Record<string, number> = {};
-    for (const row of salaryRows) {
-      const k = row.label.trim();
-      const val = parseFloat(row.amount);
-      if (k && !Number.isNaN(val)) {
-        breakupObj[k] = val;
-      }
+    const annexureRowsPayload: Record<string, { monthly: number; annual: number }> = {};
+    for (const item of ANNEXURE_A_ITEMS) {
+      const row = annexureValues[item.key];
+      const m = parseFloat(row?.monthly || "0");
+      const a = parseFloat(row?.annual || "0");
+      annexureRowsPayload[item.key] = {
+        monthly: Number.isFinite(m) ? m : 0,
+        annual: Number.isFinite(a) ? a : 0,
+      };
     }
 
     try {
@@ -606,11 +677,19 @@ export default function OffersPage() {
           candidate_id: selectedCandidateId,
           application_id: selectedCandidateObj?.application_id || undefined,
           template_id: formTemplateId || undefined,
+          salutation: formSalutation,
           designation: formDesignation.trim(),
           candidate_address: formCandidateAddress.trim() || undefined,
-          gross_salary_monthly: parseFloat(formGrossMonthly) || 0,
-          ctc_annual: parseFloat(formCtcAnnual) || 0,
-          salary_breakup: breakupObj,
+          candidate_location: formCandidateLocation.trim() || undefined,
+          site_address: formSiteAddress.trim() || undefined,
+          offer_date: formOfferDate || undefined,
+          gross_salary_monthly: Math.max(0, annexureTotals.A.monthly),
+          ctc_annual: Math.max(0, annexureTotals.E.annual),
+          salary_breakup: {
+            _annexure_a: {
+              rows: annexureRowsPayload,
+            },
+          },
           joining_date: formJoiningDate,
           valid_until: formValidUntil,
           generate_pdf: formGeneratePdf,
@@ -625,8 +704,12 @@ export default function OffersPage() {
 
       setCreateModalOpen(false);
       setSelectedCandidateId("");
+      setFormSalutation("Mr./Ms.");
       setFormDesignation("");
       setFormCandidateAddress("");
+      setFormCandidateLocation("");
+      setFormSiteAddress("");
+      setAnnexureValues(createEmptyAnnexureValues());
       setBannerSuccess("Offer created successfully.");
       setTimeout(() => setBannerSuccess(null), 4000);
       await fetchOffers();
@@ -680,6 +763,92 @@ export default function OffersPage() {
     } catch (err: any) {
       setBannerError(err.message || "Failed to open offer PDF.");
     }
+  };
+
+  const handleDeleteOffer = async (offer: OfferRecord) => {
+    if (!confirm(`Delete offer letter for "${offer.candidate_name}" (${offer.designation})? This cannot be undone.`)) {
+      return;
+    }
+    setActionBusy(`delete-${offer.id}`);
+    setBannerError(null);
+    try {
+      const res = await fetch(`/api/offers/${offer.id}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBannerError(data.detail || "Failed to delete offer.");
+        return;
+      }
+      if (activeOfferId === offer.id) {
+        setActiveOfferId(null);
+        setActiveOffer(null);
+      }
+      setBannerSuccess(`Offer letter for ${offer.candidate_name} deleted.`);
+      setTimeout(() => setBannerSuccess(null), 4000);
+      setSelectedOfferIds((prev) => prev.filter((id) => id !== offer.id));
+      await fetchOffers();
+    } catch (err: any) {
+      setBannerError(err.message || "Error deleting offer.");
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const toggleSelectOffer = (offerId: string) => {
+    setSelectedOfferIds((prev) =>
+      prev.includes(offerId) ? prev.filter((id) => id !== offerId) : [...prev, offerId]
+    );
+  };
+
+  const toggleSelectAllOffers = () => {
+    if (offers.length > 0 && selectedOfferIds.length === offers.length) {
+      setSelectedOfferIds([]);
+    } else {
+      setSelectedOfferIds(offers.map((o) => o.id));
+    }
+  };
+
+  const handleBulkDeleteOffers = async () => {
+    if (selectedOfferIds.length === 0) return;
+    const count = selectedOfferIds.length;
+    if (!confirm(`Delete ${count} selected offer letter${count > 1 ? "s" : ""}? This cannot be undone.`)) {
+      return;
+    }
+    setActionBusy("bulk-delete");
+    setBannerError(null);
+    let deletedCount = 0;
+    let failedCount = 0;
+    for (const id of selectedOfferIds) {
+      try {
+        const res = await fetch(`/api/offers/${id}`, {
+          method: "DELETE",
+          headers: authHeaders(),
+        });
+        if (res.ok) {
+          deletedCount += 1;
+          if (activeOfferId === id) {
+            setActiveOfferId(null);
+            setActiveOffer(null);
+          }
+        } else {
+          failedCount += 1;
+        }
+      } catch {
+        failedCount += 1;
+      }
+    }
+    setSelectedOfferIds([]);
+    if (deletedCount > 0) {
+      setBannerSuccess(`Deleted ${deletedCount} offer letter${deletedCount > 1 ? "s" : ""}.`);
+      setTimeout(() => setBannerSuccess(null), 4000);
+    }
+    if (failedCount > 0) {
+      setBannerError(`Failed to delete ${failedCount} offer letter${failedCount > 1 ? "s" : ""}.`);
+    }
+    await fetchOffers();
+    setActionBusy(null);
   };
 
   // Send Email
@@ -1137,7 +1306,7 @@ export default function OffersPage() {
                 <Building2 className="w-4 h-4 text-white" />
               </div>
               <div className="hidden sm:block">
-                <span className="font-bold text-sm text-slate-900 tracking-tight">Kreww</span>
+                <span className="font-bold text-sm text-slate-900 tracking-tight">Sparq</span>
               </div>
             </Link>
 
@@ -1236,9 +1405,7 @@ export default function OffersPage() {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-bold text-slate-900">Offer Letter Management</h1>
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium border border-slate-200">
-                {profile?.tenant_name || "AT BiZ Workforce Solutions"}
-              </span>
+
             </div>
             <p className="text-xs text-slate-500 mt-1">
               Configure client-specific templates, generate PDF offer letters, dispatch via email, and track acceptance history.
@@ -1313,7 +1480,6 @@ export default function OffersPage() {
                 : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
               }`}
           >
-            <Sparkles className="w-3.5 h-3.5" />
             <span>Client Offer Templates ({templates.length})</span>
           </button>
         </div>
@@ -1384,6 +1550,46 @@ export default function OffersPage() {
               </div>
             </div>
 
+            {selectedOfferIds.length > 0 && (
+              <div className="px-4 py-2 bg-indigo-50/60 border-b border-indigo-100 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-slate-700">
+                  <span className="inline-flex items-center justify-center min-w-5 h-5 px-1.5 rounded-md bg-indigo-100 text-indigo-700 font-semibold text-[11px] tabular-nums">
+                    {selectedOfferIds.length}
+                  </span>
+                  <span className="font-medium">
+                    selected
+                  </span>
+                  {selectedOfferIds.length < offers.length && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOfferIds(offers.map((o) => o.id))}
+                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer"
+                    >
+                      Select all {offers.length}
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedOfferIds([])}
+                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-white/80 rounded-md transition cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionBusy === "bulk-delete"}
+                    onClick={handleBulkDeleteOffers}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-rose-600 bg-white hover:bg-rose-50 border border-rose-200 rounded-md transition shadow-2xs cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{actionBusy === "bulk-delete" ? "Deleting..." : `Delete (${selectedOfferIds.length})`}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {loadingOffers ? (
               <div className="py-16 text-center text-xs text-slate-400">
                 <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2" />
@@ -1408,33 +1614,57 @@ export default function OffersPage() {
                 <table className="w-full text-left text-xs">
                   <thead className="bg-[#f8fafc] border-b border-slate-200 text-slate-500 text-[11px] font-semibold uppercase tracking-wider">
                     <tr>
-                      <th className="px-4 py-3">Candidate</th>
-                      <th className="px-4 py-3">Role &amp; Client Site</th>
-                      <th className="px-4 py-3">Compensation</th>
-                      <th className="px-4 py-3">Joining &amp; Validity</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3">Document &amp; Delivery</th>
-                      <th className="px-4 py-3 text-right">Actions</th>
+                      <th className="pl-4 pr-2 py-3 w-9">
+                        <input
+                          type="checkbox"
+                          checked={offers.length > 0 && selectedOfferIds.length === offers.length}
+                          onChange={toggleSelectAllOffers}
+                          aria-label="Select all offers"
+                          className="w-3.5 h-3.5 rounded border-slate-300 accent-slate-900 cursor-pointer align-middle"
+                        />
+                      </th>
+                      <th className="px-4 py-3 whitespace-nowrap">Candidate</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Role &amp; Client Site</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Compensation</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Joining &amp; Validity</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Status</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Document &amp; Delivery</th>
+                      <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {offers.map((o) => {
                       const meta = OFFER_STATUS_META[o.offer_status] || OFFER_STATUS_META.draft;
+                      const isSelected = selectedOfferIds.includes(o.id);
                       return (
-                        <tr key={o.id} className="hover:bg-slate-50/70 transition-colors">
-                          <td className="px-4 py-3">
-                            <div className="font-semibold text-slate-900">{o.candidate_name}</div>
-                            <div className="text-[11px] text-slate-400">
+                        <tr
+                          key={o.id}
+                          className={`hover:bg-slate-50/80 transition-colors ${
+                            isSelected ? "bg-indigo-50/35" : ""
+                          }`}
+                        >
+                          <td className="pl-4 pr-2 py-3.5 w-9">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectOffer(o.id)}
+                              aria-label={`Select offer for ${o.candidate_name}`}
+                              className="w-3.5 h-3.5 rounded border-slate-300 accent-slate-900 cursor-pointer align-middle"
+                            />
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <div className="font-semibold text-slate-900 whitespace-nowrap">{o.candidate_name}</div>
+                            <div className="text-[11px] text-slate-400 truncate max-w-[200px]">
                               {o.candidate_email || o.candidate_phone || "No contact"}
                             </div>
                           </td>
-                          <td className="px-4 py-3">
-                            <div className="font-medium text-slate-800">{o.designation}</div>
-                            <div className="text-[11px] text-slate-500">
+                          <td className="px-4 py-3.5">
+                            <div className="font-medium text-slate-800 whitespace-nowrap">{o.designation}</div>
+                            <div className="text-[11px] text-slate-500 truncate max-w-[240px]" title={`${o.client_name} • ${o.site_name}`}>
                               {o.client_name} • {o.site_name}
                             </div>
                           </td>
-                          <td className="px-4 py-3">
+                          <td className="px-4 py-3.5 whitespace-nowrap tabular-nums">
                             <div className="font-semibold text-slate-900">
                               ₹{formatMoney(o.gross_salary_monthly)}/mo
                             </div>
@@ -1442,29 +1672,29 @@ export default function OffersPage() {
                               CTC ₹{formatMoney(o.ctc_annual)}/yr
                             </div>
                           </td>
-                          <td className="px-4 py-3">
+                          <td className="px-4 py-3.5 whitespace-nowrap tabular-nums">
                             <div className="text-slate-700">Join: {formatDateOnly(o.joining_date)}</div>
                             <div className={`text-[11px] ${o.is_expired ? "text-rose-600 font-semibold" : "text-slate-400"}`}>
                               Valid: {formatDateOnly(o.valid_until)} {o.is_expired ? "(Overdue)" : ""}
                             </div>
                           </td>
-                          <td className="px-4 py-3">
+                          <td className="px-4 py-3.5 whitespace-nowrap">
                             <span
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${meta.bg} ${meta.text} ${meta.border}`}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${meta.bg} ${meta.text} ${meta.border}`}
                             >
-                              <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} />
+                              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${meta.dot}`} />
                               {meta.label}
                             </span>
                           </td>
-                          <td className="px-4 py-3 text-[11px]">
+                          <td className="px-4 py-3.5 text-[11px] whitespace-nowrap">
                             <div className="flex flex-col gap-0.5">
                               {o.latest_document ? (
                                 <button
                                   type="button"
                                   onClick={() => handleDownloadPdf(o.id)}
-                                  className="inline-flex items-center gap-1 text-indigo-600 hover:underline font-medium cursor-pointer w-fit"
+                                  className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-700 hover:underline font-medium cursor-pointer w-fit"
                                 >
-                                  <Download className="w-3 h-3" />
+                                  <Download className="w-3 h-3 shrink-0" />
                                   <span>PDF Stored</span>
                                 </button>
                               ) : (
@@ -1477,14 +1707,25 @@ export default function OffersPage() {
                               )}
                             </div>
                           </td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => openOfferDetail(o.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-md transition shadow-2xs cursor-pointer"
-                            >
-                              <span>Manage &amp; Track</span>
-                            </button>
+                          <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openOfferDetail(o.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-md transition shadow-2xs cursor-pointer"
+                              >
+                                <span>Manage &amp; Track</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy === `delete-${o.id}`}
+                                onClick={() => handleDeleteOffer(o)}
+                                title="Delete Offer Letter"
+                                className="inline-flex items-center justify-center p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 rounded-md transition cursor-pointer disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1668,7 +1909,19 @@ export default function OffersPage() {
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Salutation</label>
+                  <select
+                    value={formSalutation}
+                    onChange={(e) => setFormSalutation(e.target.value as "Mr./Ms." | "Mr." | "Ms.")}
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg"
+                  >
+                    <option value="Mr./Ms.">Mr./Ms.</option>
+                    <option value="Mr.">Mr.</option>
+                    <option value="Ms.">Ms.</option>
+                  </select>
+                </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
                     Offer Designation <span className="text-rose-500">*</span>
@@ -1689,7 +1942,7 @@ export default function OffersPage() {
                     onChange={(e) => setFormTemplateId(e.target.value)}
                     className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg"
                   >
-                    <option value="">Auto (Client Template or Standard Default)</option>
+                    <option value="">Auto (AT BiZ Standard Default)</option>
                     {templates
                       .filter((t) => t.is_active)
                       .map((t) => (
@@ -1701,48 +1954,58 @@ export default function OffersPage() {
                 </div>
               </div>
 
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Candidate Address
-                </label>
-                <textarea
-                  rows={2}
-                  value={formCandidateAddress}
-                  onChange={(e) => setFormCandidateAddress(e.target.value)}
-                  placeholder="House/Flat No, Street, City, State, PIN"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Employee Address
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={formCandidateAddress}
+                    onChange={(e) => setFormCandidateAddress(e.target.value)}
+                    placeholder="House/Flat No, Street, Area, PIN"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Location (City, State)
+                  </label>
+                  <input
+                    type="text"
+                    value={formCandidateLocation}
+                    onChange={(e) => setFormCandidateLocation(e.target.value)}
+                    placeholder="e.g. Gwalior, Madhya Pradesh"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Site / Office Address (Place of Work)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={formSiteAddress}
+                    onChange={(e) => setFormSiteAddress(e.target.value)}
+                    placeholder="e.g. 3rd Floor, Rolex Square, Gwalior / Client Site Address"
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
+                  />
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Monthly Gross (INR)</label>
+                  <label className="block font-semibold text-slate-700 mb-1">Offer Sharing Date</label>
                   <input
-                    type="number"
-                    min="0"
+                    type="date"
                     required
-                    value={formGrossMonthly}
-                    onChange={(e) => {
-                      setFormGrossMonthly(e.target.value);
-                      const num = parseFloat(e.target.value);
-                      if (!Number.isNaN(num)) setFormCtcAnnual(String(Math.round(num * 12)));
-                    }}
+                    value={formOfferDate}
+                    onChange={(e) => setFormOfferDate(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg"
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Annual CTC (INR)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    required
-                    value={formCtcAnnual}
-                    onChange={(e) => setFormCtcAnnual(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Joining Date</label>
+                  <label className="block font-semibold text-slate-700 mb-1">Date of Joining</label>
                   <input
                     type="date"
                     required
@@ -1763,52 +2026,181 @@ export default function OffersPage() {
                 </div>
               </div>
 
-              {/* Salary Breakup */}
+              {/* Annexure A : Salary Package */}
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="font-semibold text-slate-700">Monthly Salary Breakup (INR)</label>
-                  <button
-                    type="button"
-                    onClick={() => setSalaryRows((prev) => [...prev, { label: "", amount: "" }])}
-                    className="text-[11px] font-semibold text-slate-700 hover:text-slate-950 cursor-pointer"
-                  >
-                    + Add Component
-                  </button>
+                  <label className="font-semibold text-slate-700">
+                    Annexure – A : Salary Package (INR)
+                  </label>
+                  <span className="text-[11px] text-slate-500">
+                    Enter Monthly &amp; Annually amounts; totals A–E calculate automatically
+                  </span>
                 </div>
-                <div className="space-y-1.5 border border-slate-200 rounded-lg p-2.5 bg-slate-50/50">
-                  {salaryRows.map((row, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        placeholder="Component (e.g. Basic Pay)"
-                        value={row.label}
-                        onChange={(e) => {
-                          const next = [...salaryRows];
-                          next[idx].label = e.target.value;
-                          setSalaryRows(next);
-                        }}
-                        className="flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded"
-                      />
-                      <input
-                        type="number"
-                        placeholder="Monthly Amount"
-                        value={row.amount}
-                        onChange={(e) => {
-                          const next = [...salaryRows];
-                          next[idx].amount = e.target.value;
-                          setSalaryRows(next);
-                        }}
-                        className="w-36 px-2.5 py-1.5 bg-white border border-slate-200 rounded"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setSalaryRows((prev) => prev.filter((_, i) => i !== idx))}
-                        className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                <div className="border border-slate-300 rounded-lg overflow-hidden">
+                  <table className="w-full text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-slate-200 text-slate-900 font-bold border-b border-slate-300">
+                        <th className="py-1.5 px-2 text-center w-12 border-r border-slate-300">Sr.No.</th>
+                        <th className="py-1.5 px-2.5 text-left border-r border-slate-300">Particulars</th>
+                        <th className="py-1.5 px-2 text-right w-32 border-r border-slate-300">Amount (Rs.) - Monthly</th>
+                        <th className="py-1.5 px-2 text-right w-32">Amount (Rs.) - Annually</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ANNEXURE_A_ITEMS.filter((i) => i.section === "A").map((item) => (
+                        <tr key={item.key} className="border-b border-slate-200 bg-white">
+                          <td className="py-1 px-2 text-center text-slate-600 border-r border-slate-200">{item.srNo}</td>
+                          <td className="py-1 px-2.5 text-slate-800 border-r border-slate-200">{item.label}</td>
+                          <td className="py-1 px-1.5 border-r border-slate-200">
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={annexureValues[item.key]?.monthly || ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAnnexureValues((prev) => ({
+                                  ...prev,
+                                  [item.key]: { ...prev[item.key], monthly: val },
+                                }));
+                              }}
+                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+                            />
+                          </td>
+                          <td className="py-1 px-1.5">
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={annexureValues[item.key]?.annual || ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAnnexureValues((prev) => ({
+                                  ...prev,
+                                  [item.key]: { ...prev[item.key], annual: val },
+                                }));
+                              }}
+                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+                        <td className="py-1.5 px-2 border-r border-slate-300" />
+                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Total Salary (A)</td>
+                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.A.monthly)}</td>
+                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.A.annual)}</td>
+                      </tr>
+
+                      {ANNEXURE_A_ITEMS.filter((i) => i.section === "B").map((item) => (
+                        <tr key={item.key} className="border-b border-slate-200 bg-white">
+                          <td className="py-1 px-2 text-center text-slate-600 border-r border-slate-200">{item.srNo}</td>
+                          <td className="py-1 px-2.5 text-slate-800 border-r border-slate-200">{item.label}</td>
+                          <td className="py-1 px-1.5 border-r border-slate-200">
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={annexureValues[item.key]?.monthly || ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAnnexureValues((prev) => ({
+                                  ...prev,
+                                  [item.key]: { ...prev[item.key], monthly: val },
+                                }));
+                              }}
+                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+                            />
+                          </td>
+                          <td className="py-1 px-1.5">
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={annexureValues[item.key]?.annual || ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAnnexureValues((prev) => ({
+                                  ...prev,
+                                  [item.key]: { ...prev[item.key], annual: val },
+                                }));
+                              }}
+                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+                        <td className="py-1.5 px-2 border-r border-slate-300" />
+                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Employee Statutory Contributions (B)</td>
+                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.B.monthly)}</td>
+                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.B.annual)}</td>
+                      </tr>
+                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+                        <td className="py-1.5 px-2 border-r border-slate-300" />
+                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Net Salary/ In Hand Salary (C = A-B)</td>
+                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.C.monthly)}</td>
+                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.C.annual)}</td>
+                      </tr>
+
+                      {ANNEXURE_A_ITEMS.filter((i) => i.section === "D").map((item) => (
+                        <tr key={item.key} className="border-b border-slate-200 bg-white">
+                          <td className="py-1 px-2 text-center text-slate-600 border-r border-slate-200">{item.srNo}</td>
+                          <td className="py-1 px-2.5 text-slate-800 border-r border-slate-200">{item.label}</td>
+                          <td className="py-1 px-1.5 border-r border-slate-200">
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={annexureValues[item.key]?.monthly || ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAnnexureValues((prev) => ({
+                                  ...prev,
+                                  [item.key]: { ...prev[item.key], monthly: val },
+                                }));
+                              }}
+                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+                            />
+                          </td>
+                          <td className="py-1 px-1.5">
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder="0.00"
+                              value={annexureValues[item.key]?.annual || ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAnnexureValues((prev) => ({
+                                  ...prev,
+                                  [item.key]: { ...prev[item.key], annual: val },
+                                }));
+                              }}
+                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+                        <td className="py-1.5 px-2 border-r border-slate-300" />
+                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Employer Statutory Contributions (D)</td>
+                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.D.monthly)}</td>
+                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.D.annual)}</td>
+                      </tr>
+                      <tr className="bg-slate-300/80 font-bold text-slate-950">
+                        <td className="py-1.5 px-2 border-r border-slate-300" />
+                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Total Compensation (E = A+D)</td>
+                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.E.monthly)}</td>
+                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.E.annual)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
               </div>
 
@@ -1931,6 +2323,15 @@ export default function OffersPage() {
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      disabled={actionBusy === `delete-${activeOffer.id}`}
+                      onClick={() => handleDeleteOffer(activeOffer)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{actionBusy === `delete-${activeOffer.id}` ? "Deleting..." : "Delete"}</span>
+                    </button>
                   </div>
                 </div>
 

@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from main import app
 from app.dependencies.auth import AuthUser, get_current_user
-from app.services.offer_pdf_service import generate_offer_pdf_bytes
+from app.services.offer_pdf_service import compute_annexure_a_totals, generate_offer_pdf_bytes
 
 
 class FakeQuery:
@@ -115,6 +115,11 @@ class FakeBucket:
     def create_signed_url(self, path: str, expires_in: int):
         return {"signedURL": f"https://example.supabase.co/storage/v1/object/sign/offer-letters/{path}?token=abc"}
 
+    def remove(self, paths):
+        for p in paths:
+            self.files_store.pop(p, None)
+        return {"removed": paths}
+
 
 class FakeStorage:
     def __init__(self):
@@ -219,6 +224,105 @@ class TestOfferManagement(unittest.TestCase):
         )
         self.assertTrue(pdf_bytes.startswith(b"%PDF-1."))
         self.assertEqual(len(md5_hex), 32)
+
+    def test_atbiz_default_offer_pdf_and_annexure_a(self):
+        import pymupdf
+
+        breakup = {
+            "_salutation": "Ms.",
+            "_candidate_location": "Gwalior, Madhya Pradesh",
+            "_offer_date": "2026-12-02",
+            "_annexure_a": {
+                "rows": {
+                    "basic": {"monthly": 15000, "annual": 180000},
+                    "hra": {"monthly": 6000, "annual": 72000},
+                    "bonus_a": {"monthly": 1000, "annual": 12000},
+                    "additional_allowance": {"monthly": 3000, "annual": 36000},
+                    "emp_pf": {"monthly": 1800, "annual": 21600},
+                    "emp_esic": {"monthly": 188, "annual": 2256},
+                    "professional_tax": {"monthly": 200, "annual": 2400},
+                    "emp_lwf": {"monthly": 20, "annual": 240},
+                    "empr_pf": {"monthly": 1800, "annual": 21600},
+                    "empr_esic": {"monthly": 812, "annual": 9744},
+                    "empr_lwf": {"monthly": 40, "annual": 480},
+                    "empr_medical_insurance": {"monthly": 500, "annual": 6000},
+                    "empr_term_insurance": {"monthly": 200, "annual": 2400},
+                    "bonus_d": {"monthly": 1000, "annual": 12000},
+                }
+            },
+        }
+        totals = compute_annexure_a_totals(breakup)
+        self.assertEqual(totals["A"]["monthly"], 25000.0)
+        self.assertEqual(totals["B"]["monthly"], 2208.0)
+        self.assertEqual(totals["C"]["monthly"], 22792.0)
+        self.assertEqual(totals["D"]["monthly"], 4352.0)
+        self.assertEqual(totals["E"]["monthly"], 29352.0)
+        self.assertEqual(totals["E"]["annual"], 352224.0)
+
+        pdf_bytes, _ = generate_offer_pdf_bytes(
+            {
+                "id": "atbiz-test-1",
+                "candidate_name": "Priya Sharma",
+                "candidate_email": "priya@example.com",
+                "candidate_phone": "9039052563",
+                "candidate_address": "42 City Centre, Gwalior",
+                "designation": "HR Executive",
+                "client_name": "AT BiZ",
+                "site_name": "Gwalior Site",
+                "gross_salary_monthly": totals["A"]["monthly"],
+                "ctc_annual": totals["E"]["annual"],
+                "salary_breakup": breakup,
+                "joining_date": "2026-12-15",
+                "valid_until": "2026-12-10",
+            }
+        )
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        full_text = "\n".join(page.get_text("text") for page in doc)
+        last_page_text = doc[-1].get_text("text")
+        page_count = len(doc)
+        doc.close()
+
+        self.assertGreaterEqual(page_count, 6)
+        self.assertIn("Offer Letter by AT BiZ Infra Pvt. Ltd.", full_text)
+        self.assertIn("Ms. Priya Sharma", full_text)
+        self.assertIn("Dear Ms. Priya,", full_text)
+        self.assertIn("42 City Centre, Gwalior", full_text)
+        self.assertIn("Gwalior, Madhya Pradesh", full_text)
+        self.assertIn("9039052563", full_text)
+        self.assertIn("priya@example.com", full_text)
+        self.assertIn("15 Dec 2026", full_text)
+        self.assertIn("HR Executive", full_text)
+        self.assertIn("Gwalior Site", full_text)
+        self.assertIn("Annexure", last_page_text)
+        self.assertIn("25,000.00", last_page_text)
+        self.assertIn("22,792.00", last_page_text)
+        self.assertIn("352,224.00", last_page_text)
+
+    def test_delete_offer_and_storage_cleanup(self):
+        with patch("app.routers.offers.get_supabase", return_value=self.fake_sb):
+            create_resp = self.client.post(
+                "/api/offers",
+                json={
+                    "candidate_id": self.candidate_id,
+                    "application_id": self.app_id,
+                    "designation": "Site Supervisor",
+                    "gross_salary_monthly": 25000,
+                    "ctc_annual": 300000,
+                    "joining_date": "2026-12-15",
+                    "valid_until": "2026-12-10",
+                    "generate_pdf": True,
+                },
+            )
+            self.assertEqual(create_resp.status_code, 201)
+            offer_id = create_resp.json()["offer"]["id"]
+            self.assertEqual(len(self.store["offers"]), 1)
+            self.assertEqual(len(self.fake_sb.storage.files), 1)
+
+            del_resp = self.client.delete(f"/api/offers/{offer_id}")
+            self.assertEqual(del_resp.status_code, 200)
+            self.assertEqual(del_resp.json()["deleted_id"], offer_id)
+            self.assertEqual(len(self.store["offers"]), 0)
+            self.assertEqual(len(self.fake_sb.storage.files), 0)
 
     def test_template_crud_and_permissions(self):
         with patch("app.routers.offers.get_supabase", return_value=self.fake_sb):
