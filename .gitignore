@@ -27,3 +27,12 @@ out/
 .cursor/*
 
 notes/*
+
+# Agent instructions
+AGENTS.md
+agent.md
+
+# Python test files
+**/tests/*.py
+test_*.py
+*_test.py

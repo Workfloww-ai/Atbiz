@@ -4,6 +4,8 @@ from pydantic import BaseModel, Field
 
 from app.dependencies.auth import AuthUser, get_current_user
 from app.config import settings
+from app.services.analytics_sync_service import analytics_sync_service
+from app.services.report_builder import render_report_pdf
 from app.services.screening_service import screening_service
 
 router = APIRouter(prefix="/api/screening", tags=["AI Screening"])
@@ -66,6 +68,23 @@ class TriggerScreeningRequest(BaseModel):
     force_rescreen: bool = Field(
         default=False,
         description="Whether to allow re-screening of previously completed applications"
+    )
+
+
+class AnalyticsSyncRequest(BaseModel):
+    application_id: Optional[str] = Field(
+        default=None,
+        description="Optional application UUID to refresh report for"
+    )
+    lookback_days: int = Field(
+        default=1,
+        ge=1,
+        le=30,
+        description="Number of days to sync (1-30)"
+    )
+    resume: bool = Field(
+        default=True,
+        description="Whether to resume an interrupted backfill window"
     )
 
 
@@ -155,6 +174,122 @@ def get_application_call_interactions(
         auth_user=current_user,
     )
     return {"application_id": application_id, "interactions": interactions}
+
+
+def _get_or_build_application_report(application_id: str, current_user: AuthUser) -> dict:
+    tenant_id = _resolve_screening_tenant_id(current_user)
+    # Enforce existing application/site access checks
+    screening_service.get_application_screening_summary(
+        application_id=application_id,
+        tenant_id=tenant_id,
+        auth_user=current_user,
+    )
+    sr_res = (
+        analytics_sync_service.supabase.table("screening_results")
+        .select("report_status, report_generated_at, report_data, report_error")
+        .eq("tenant_id", tenant_id)
+        .eq("application_id", application_id)
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    row = sr_res.data[0] if sr_res.data else None
+    if not row or row.get("report_status") in (None, "not_generated") or not row.get("report_data"):
+        row = analytics_sync_service.build_report_for_application(
+            tenant_id=tenant_id,
+            application_id=application_id,
+        )
+    return {
+        "application_id": application_id,
+        "report_status": row.get("report_status") or "not_generated",
+        "report_generated_at": row.get("report_generated_at"),
+        "report_data": row.get("report_data"),
+        "report_error": row.get("report_error"),
+    }
+
+
+@router.get("/applications/{application_id}/report")
+def get_application_generated_report(
+    application_id: str,
+    current_user: AuthUser = Depends(require_screening_user),
+):
+    """
+    Returns the read-only individual candidate screening report (latest completed attempt)
+    without match_score.
+    """
+    return _get_or_build_application_report(application_id=application_id, current_user=current_user)
+
+
+@router.get("/applications/{application_id}/report/pdf")
+def download_application_report_pdf(
+    application_id: str,
+    current_user: AuthUser = Depends(require_screening_user),
+):
+    """
+    Downloads the compact 1-1.5 A4 page PDF rendered from the validated report_data.
+    """
+    report_payload = _get_or_build_application_report(application_id=application_id, current_user=current_user)
+    report_data = report_payload.get("report_data")
+    if not report_data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Screening report is not available for this application yet",
+        )
+    pdf_bytes = render_report_pdf(report_data)
+    raw_name = ((report_data.get("candidate") or {}).get("name") or "Candidate").strip()
+    safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in raw_name).strip("_") or "Candidate"
+    filename = f"{safe_name}_Screening_Report.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/analytics/sync")
+async def trigger_analytics_sync(
+    request: AnalyticsSyncRequest,
+    current_user: AuthUser = Depends(require_screening_user),
+):
+    """
+    Manually triggers tenant-scoped Sarvam Analytics synchronization and report generation
+    using existing authentication and tenant isolation.
+    """
+    tenant_id = _resolve_screening_tenant_id(current_user)
+    if request.application_id:
+        screening_service.get_application_screening_summary(
+            application_id=request.application_id,
+            tenant_id=tenant_id,
+            auth_user=current_user,
+        )
+    sync_summary = await analytics_sync_service.sync_window(
+        tenant_id=tenant_id,
+        lookback_days=request.lookback_days,
+        resume=request.resume,
+    )
+    if request.application_id:
+        report_res = analytics_sync_service.build_report_for_application(
+            tenant_id=tenant_id,
+            application_id=request.application_id,
+        )
+        sync_summary["report_status"] = report_res.get("report_status")
+    return sync_summary
+
+
+@router.post("/reports/backfill-webhooks")
+def backfill_reports_from_webhooks(
+    force_regenerate: bool = False,
+    current_user: AuthUser = Depends(require_screening_user),
+):
+    """
+    Backfills screening reports directly from existing stored webhook/interaction
+    records for the authenticated tenant without making outbound calls.
+    """
+    tenant_id = _resolve_screening_tenant_id(current_user)
+    return analytics_sync_service.backfill_reports_from_stored_webhooks(
+        tenant_id=tenant_id,
+        force_regenerate=force_regenerate,
+    )
 
 
 @router.get("/cohorts/{cohort_id}/status")

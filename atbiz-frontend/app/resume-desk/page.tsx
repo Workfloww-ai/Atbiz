@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
 import TeamManagementModal from "@/src/components/TeamManagementModal";
 import AiScreeningModal from "@/src/components/AiScreeningModal";
+import ScreeningReportModal, { ScreeningReportData } from "@/src/components/ScreeningReportModal";
 import {
   Search,
   RefreshCw,
@@ -337,6 +338,16 @@ export default function ResumeDeskDashboard() {
   const [screeningReport, setScreeningReport] = useState<any | null>(null);
   const [screeningReportLoading, setScreeningReportLoading] = useState(false);
   const [screeningReportError, setScreeningReportError] = useState<string | null>(null);
+  const [generatedReport, setGeneratedReport] = useState<{
+    application_id?: string;
+    report_status: string;
+    report_generated_at?: string | null;
+    report_data?: ScreeningReportData | null;
+    report_error?: string | null;
+  } | null>(null);
+  const [generatedReportLoading, setGeneratedReportLoading] = useState(false);
+  const [showFullReportModal, setShowFullReportModal] = useState(false);
+  const [downloadingReportPdf, setDownloadingReportPdf] = useState(false);
   const [newNoteText, setNewNoteText] = useState("");
   const [isSubmittingNote, setIsSubmittingNote] = useState(false);
 
@@ -360,10 +371,59 @@ export default function ResumeDeskDashboard() {
       }
       const data = await res.json();
       setScreeningReport(data);
+
+      if (data?.application_id) {
+        setGeneratedReportLoading(true);
+        try {
+          const repRes = await fetch(`/api/screening/applications/${data.application_id}/report`, { headers });
+          if (repRes.ok) {
+            const repData = await repRes.json();
+            setGeneratedReport(repData);
+          } else {
+            setGeneratedReport(null);
+          }
+        } catch {
+          setGeneratedReport(null);
+        } finally {
+          setGeneratedReportLoading(false);
+        }
+      } else {
+        setGeneratedReport(null);
+      }
     } catch (err: any) {
       setScreeningReportError(err.message || "Failed to load AI screening report");
     } finally {
       setScreeningReportLoading(false);
+    }
+  };
+
+  const handleDownloadReportPdf = async () => {
+    const appId = generatedReport?.application_id || screeningReport?.application_id;
+    if (!appId) return;
+    setDownloadingReportPdf(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch(`/api/screening/applications/${appId}/report/pdf`, { headers });
+      if (!res.ok) throw new Error("Failed to download report PDF");
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const candidateFullName = [activeCandidate?.first_name, activeCandidate?.last_name].filter(Boolean).join("_");
+      const rawName = generatedReport?.report_data?.candidate?.name || candidateFullName || "Candidate";
+      const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, "_");
+      a.download = `${safeName}_Screening_Report.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setDownloadingReportPdf(false);
     }
   };
 
@@ -373,6 +433,8 @@ export default function ResumeDeskDashboard() {
     } else {
       setScreeningReport(null);
       setScreeningReportError(null);
+      setGeneratedReport(null);
+      setShowFullReportModal(false);
     }
   }, [activeCandidate?.id]);
 
@@ -2602,6 +2664,63 @@ export default function ResumeDeskDashboard() {
                       </div>
                     )}
 
+                    {/* Generated Screening Report */}
+                    <div className="p-3 bg-white border border-slate-200 rounded space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-700">
+                          Generated Screening Report
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full ${
+                            generatedReport?.report_status === "ready"
+                              ? "bg-emerald-100 text-emerald-700"
+                              : generatedReport?.report_status === "partial"
+                              ? "bg-amber-100 text-amber-700"
+                              : generatedReport?.report_status === "failed"
+                              ? "bg-rose-100 text-rose-700"
+                              : "bg-slate-100 text-slate-600"
+                          }`}
+                        >
+                          {generatedReportLoading
+                            ? "Loading..."
+                            : generatedReport?.report_status || "not_generated"}
+                        </span>
+                      </div>
+
+                      {generatedReport?.report_generated_at && (
+                        <div className="text-[10px] text-slate-500">
+                          Generated: {formatTime(generatedReport.report_generated_at)}
+                        </div>
+                      )}
+
+                      {generatedReport?.report_error && (
+                        <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                          {generatedReport.report_error}
+                        </p>
+                      )}
+
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowFullReportModal(true)}
+                          disabled={!generatedReport?.report_data}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>View Full Report</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadReportPdf}
+                          disabled={!generatedReport?.report_data || downloadingReportPdf}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>{downloadingReportPdf ? "Generating..." : "Download PDF"}</span>
+                        </button>
+                      </div>
+                    </div>
+
                     {/* Call Attempts / Interactions */}
                     {screeningReport.interactions && screeningReport.interactions.length > 0 && (
                       <div className="space-y-1.5">
@@ -3003,6 +3122,15 @@ export default function ResumeDeskDashboard() {
             fetchScreeningReport(activeCandidate.id);
           }
         }}
+      />
+
+      <ScreeningReportModal
+        isOpen={showFullReportModal}
+        onClose={() => setShowFullReportModal(false)}
+        reportData={generatedReport?.report_data || null}
+        reportStatus={generatedReport?.report_status || "not_generated"}
+        onDownloadPdf={handleDownloadReportPdf}
+        downloadingPdf={downloadingReportPdf}
       />
     </div>
   );

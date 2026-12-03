@@ -64,6 +64,7 @@ class SarvamService:
         raw_mode = webhook_auth_mode if webhook_auth_mode is not None else getattr(settings, "SARVAM_WEBHOOK_AUTH_MODE", "signed")
         self.webhook_auth_mode = (raw_mode or "signed").strip().lower()
         self.base_url = (base_url or getattr(settings, "SARVAM_BASE_URL", "https://apps.sarvam.ai")).rstrip("/")
+        self.app_id = getattr(settings, "SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
 
     @staticmethod
     def _is_valid_token(token: Optional[str]) -> bool:
@@ -526,6 +527,96 @@ class SarvamService:
             logger.warning("Webhook authentication failed: Inline webhook token mismatch.")
         return is_valid
 
+    async def _analytics_get_with_backoff(
+        self,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+        max_retries: int = 3,
+        timeout_seconds: float = 20.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Executes a rate-limit-aware GET against Sarvam Analytics API with
+        bounded exponential backoff on HTTP 429 and transient 5xx responses.
+        """
+        import asyncio
+
+        token = self._resolve_token()
+        headers: Dict[str, str] = {}
+        if token:
+            headers["X-API-Key"] = token
+
+        for attempt in range(max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                    res = await client.get(url, headers=headers, params=params)
+                if res.status_code == 200:
+                    return res.json()
+                if res.status_code == 429 or res.status_code >= 500:
+                    if attempt < max_retries:
+                        retry_after = res.headers.get("Retry-After")
+                        try:
+                            delay = min(float(retry_after), 30.0) if retry_after else min(2.0 ** attempt, 16.0)
+                        except (TypeError, ValueError):
+                            delay = min(2.0 ** attempt, 16.0)
+                        await asyncio.sleep(delay)
+                        continue
+                    raise SarvamAPIError(f"Sarvam Analytics API rate-limited/failed ({res.status_code})")
+                if res.status_code == 404:
+                    return None
+                raise SarvamAPIError(f"Sarvam Analytics API returned {res.status_code}")
+            except httpx.RequestError as exc:
+                if attempt < max_retries:
+                    await asyncio.sleep(min(2.0 ** attempt, 16.0))
+                    continue
+                raise SarvamAPIError(f"Network error calling Sarvam Analytics API: {exc}")
+        return None
+
+    async def fetch_analytics_attempts(
+        self,
+        start_datetime: str,
+        end_datetime: str,
+        offset: int = 0,
+        limit: int = 500,
+        app_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetches paginated call attempts from Sarvam Analytics API."""
+        target_app = (app_id or "").strip() or self.app_id
+        url = f"{self.base_url}/api/analytics/v1/{self.org_id}/{self.workspace_id}/{target_app}/attempts"
+        params = {
+            "start_datetime": start_datetime,
+            "end_datetime": end_datetime,
+            "offset": offset,
+            "limit": min(max(limit, 1), 500),
+        }
+        data = await self._analytics_get_with_backoff(url, params=params)
+        return data if isinstance(data, dict) else {"items": [], "pagination": {"more": False}}
+
+    async def fetch_analytics_interaction(
+        self,
+        interaction_id: str,
+        app_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetches full interaction details (output variables, metadata) from Sarvam Analytics API."""
+        if not interaction_id or not interaction_id.strip():
+            return None
+        target_app = (app_id or "").strip() or self.app_id
+        encoded_id = quote(interaction_id.strip(), safe="")
+        url = f"{self.base_url}/api/analytics/v1/{self.org_id}/{self.workspace_id}/{target_app}/interactions/{encoded_id}"
+        return await self._analytics_get_with_backoff(url)
+
+    async def fetch_analytics_transcript(
+        self,
+        interaction_id: str,
+        app_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetches transcript turns for an interaction from Sarvam Analytics API."""
+        if not interaction_id or not interaction_id.strip():
+            return None
+        target_app = (app_id or "").strip() or self.app_id
+        encoded_id = quote(interaction_id.strip(), safe="")
+        url = f"{self.base_url}/api/analytics/v1/{self.org_id}/{self.workspace_id}/{target_app}/interactions/{encoded_id}/transcript"
+        return await self._analytics_get_with_backoff(url)
+
     def verify_webhook_request(
         self,
         raw_body: bytes,
@@ -537,30 +628,24 @@ class SarvamService:
         now: Optional[float] = None
     ) -> bool:
         """
-        Dispatches webhook authentication strictly according to SARVAM_WEBHOOK_AUTH_MODE:
-        - 'signed': enforces Sarvam-Signature + Sarvam-Timestamp HMAC-SHA256 verification.
-        - 'inline_token': enforces ?token= against SARVAM_WEBHOOK_TOKEN (plus optional X-Webhook-Secret).
-        Always fails closed for unknown modes or missing credentials.
+        Enforces strict signed webhook verification (Sarvam-Signature + Sarvam-Timestamp).
+        Unsigned deliveries (including inline ?token= URLs without HMAC signatures)
+        are rejected unconditionally.
         """
-        if self.webhook_auth_mode == "signed":
-            return self.verify_signed_webhook(
-                raw_body=raw_body,
-                signature=signature,
-                timestamp=timestamp,
-                webhook_secret_header=webhook_secret_header,
-                tolerance_seconds=tolerance_seconds,
-                now=now
+        if self.webhook_auth_mode != "signed":
+            logger.warning(
+                f"Webhook authentication rejected: unsigned/unsupported mode '{self.webhook_auth_mode}' is disabled."
             )
+            return False
 
-        if self.webhook_auth_mode == "inline_token":
-            if not self.verify_inline_webhook_token(inline_token):
-                return False
-            if (self.webhook_secret or "").strip():
-                return self.verify_webhook_secret(webhook_secret_header)
-            return True
-
-        logger.warning(f"Webhook authentication failed: Unsupported SARVAM_WEBHOOK_AUTH_MODE '{self.webhook_auth_mode}'.")
-        return False
+        return self.verify_signed_webhook(
+            raw_body=raw_body,
+            signature=signature,
+            timestamp=timestamp,
+            webhook_secret_header=webhook_secret_header,
+            tolerance_seconds=tolerance_seconds,
+            now=now
+        )
 
     def verify_webhook_authenticity(
         self,

@@ -1278,40 +1278,25 @@ def test_api_screening_webhook_auth_matrix(route):
 
 
 @pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
-def test_api_screening_webhook_inline_token_mode(route):
-    """Verify inline_token auth mode across both webhook routes and strict mode isolation."""
+def test_api_screening_webhook_rejects_unsigned_inline_token(route):
+    """Verify unsigned/inline_token deliveries are unconditionally rejected with 401."""
     client = TestClient(test_app)
     test_token = "inline_test_token_0123456789abcdef0123456789abcdef"
 
-    # 1. Missing configured SARVAM_WEBHOOK_TOKEN -> 401 (fails closed)
-    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
-         patch.object(screening.screening_service.sarvam, "webhook_token", ""), \
-         patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
-        res = client.post(f"{route}?token={test_token}", json={})
-        assert res.status_code == 401
-
-    # 2. Configured inline_token mode: missing/invalid token -> 401, valid token -> 200 (no signature needed)
+    # 1. Even if webhook_auth_mode is set to 'inline_token' with a matching token, reject (401)
     with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
          patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
          patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
         assert client.post(route, json={}).status_code == 401
-        assert client.post(f"{route}?token=wrong_token", json={}).status_code == 401
+        assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
 
-        res_ok = client.post(f"{route}?token={test_token}", json={})
-        assert res_ok.status_code == 200
-        assert res_ok.json() == {"status": "ignored", "reason": "missing_user_identifier"}
-
-        # Malformed JSON with valid token -> 400 (passed auth); invalid token -> 401
-        assert client.post(f"{route}?token={test_token}", content=b"{bad-json").status_code == 400
-        assert client.post(f"{route}?token=wrong_token", content=b"{bad-json").status_code == 401
-
-    # 3. Cross-mode isolation: in 'signed' mode, inline ?token= alone is rejected (401)
+    # 2. In 'signed' mode, inline ?token= alone is rejected (401)
     with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
          patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
          patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET):
         assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
 
-    # 4. Unsupported auth mode -> 401 (fails closed)
+    # 3. Unsupported auth mode -> 401 (fails closed)
     with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "unsigned"), \
          patch.object(screening.screening_service.sarvam, "webhook_token", test_token):
         assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
@@ -2476,8 +2461,8 @@ async def test_webhook_coerces_float_duration_and_handles_missing_recording_url(
 
     mock_supabase = MagicMock()
     sarvam = SarvamService(
-        webhook_auth_mode="inline_token",
-        webhook_token="test-inline-token",
+        webhook_auth_mode="signed",
+        signing_secret=TEST_SIGNING_SECRET,
     )
     service = ScreeningService(db_client=mock_supabase)
     service.sarvam = sarvam
@@ -2536,9 +2521,12 @@ async def test_webhook_coerces_float_duration_and_handles_missing_recording_url(
         "final_variables": {"recommendation": "shortlist", "match_score": 82},
     }
 
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     res = await service.process_sarvam_webhook(
-        raw_body=json.dumps(payload).encode("utf-8"),
-        inline_token="test-inline-token",
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
     )
 
     assert res["status"] == "success"
@@ -2671,8 +2659,8 @@ async def test_webhook_supports_interaction_id_output_vars_and_schedules_recordi
 
     mock_supabase = MagicMock()
     sarvam = SarvamService(
-        webhook_auth_mode="inline_token",
-        webhook_token="test-inline-token",
+        webhook_auth_mode="signed",
+        signing_secret=TEST_SIGNING_SECRET,
     )
     service = ScreeningService(db_client=mock_supabase)
     service.sarvam = sarvam
@@ -2721,9 +2709,12 @@ async def test_webhook_supports_interaction_id_output_vars_and_schedules_recordi
         "output_agent_variables": {"screening_score": "88", "recommendation": "shortlist"},
     }
 
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     res = await service.process_sarvam_webhook(
-        raw_body=json.dumps(payload).encode("utf-8"),
-        inline_token="test-inline-token",
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         background_tasks=bg_tasks,
     )
 
@@ -2740,7 +2731,7 @@ async def test_webhook_next_action_status_null_marks_failed_and_output_vars_take
     from app.services.sarvam_service import SarvamService
 
     mock_supabase = MagicMock()
-    sarvam = SarvamService(webhook_auth_mode="inline_token", webhook_token="test-inline-token")
+    sarvam = SarvamService(webhook_auth_mode="signed", signing_secret=TEST_SIGNING_SECRET)
     service = ScreeningService(db_client=mock_supabase)
     service.sarvam = sarvam
 
@@ -2785,9 +2776,12 @@ async def test_webhook_next_action_status_null_marks_failed_and_output_vars_take
         "failure_reason": "No answer after 30s",
         "executed_at": "2026-12-02T06:00:00Z",
     }
+    raw_failed = json.dumps(failed_payload).encode("utf-8")
+    sig_f, ts_f = _make_sarvam_signature(raw_failed)
     res = await service.process_sarvam_webhook(
-        raw_body=json.dumps(failed_payload).encode("utf-8"),
-        inline_token="test-inline-token",
+        raw_body=raw_failed,
+        sarvam_signature=sig_f,
+        sarvam_timestamp=ts_f,
     )
     assert res["status"] == "success"
     assert any(u.get("status") == "FAILED" for u in cycle_updates)

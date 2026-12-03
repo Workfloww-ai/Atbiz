@@ -14,6 +14,8 @@ from app.config import settings
 from app.database import get_supabase
 from app.dependencies.auth import AuthUser
 from app.services.sarvam_service import sarvam_service, SarvamService
+from app.services.report_builder import redact_pii_text
+from app.utils.interaction_status import normalize_interaction_status
 from app.utils.pii_sanitizer import SanitizationError, sanitize_sarvam_payload, sanitize_text
 
 logger = logging.getLogger("screening_service")
@@ -211,9 +213,12 @@ def format_transcript_turns(transcript_data: Any) -> Optional[str]:
             if isinstance(turn, dict):
                 speaker_raw = str(turn.get("speaker") or turn.get("role") or "Speaker").lower()
                 speaker = "Agent" if speaker_raw == "agent" else ("Candidate" if speaker_raw in ("user", "candidate") else speaker_raw.capitalize())
-                text = str(turn.get("text") or turn.get("en_text") or turn.get("indic_text") or turn.get("content") or "").strip()
-                if text:
-                    formatted_turns.append(f"{speaker}: {text}")
+                en_text = str(turn.get("en_text") or turn.get("text") or turn.get("content") or "").strip()
+                indic_text = str(turn.get("indic_text") or "").strip()
+                if en_text and indic_text and en_text != indic_text:
+                    formatted_turns.append(f"{speaker}: {en_text} ({indic_text})")
+                elif en_text or indic_text:
+                    formatted_turns.append(f"{speaker}: {en_text or indic_text}")
             elif isinstance(turn, str) and turn.strip():
                 formatted_turns.append(turn.strip())
         return "\n".join(formatted_turns) if formatted_turns else None
@@ -865,7 +870,7 @@ class ScreeningService:
             or ""
         ).strip()
         user_phone_number = payload.get("user_phone_number") or payload.get("phone_number")
-        call_status = str(payload.get("status") or payload.get("completion_status") or payload.get("call_status") or "COMPLETED").upper()
+        raw_call_status = payload.get("status") or payload.get("completion_status") or payload.get("call_status")
         connectivity_status = payload.get("connectivity_status") or payload.get("telephony_status")
         raw_duration = payload.get("call_duration_seconds")
         if raw_duration is None:
@@ -887,6 +892,13 @@ class ScreeningService:
                 f"Webhook received without cycle identifier: attempt_id={attempt_id or None}, keys={sorted(payload.keys())}"
             )
             return {"status": "ignored", "reason": "missing_user_identifier"}
+
+        try:
+            call_status = normalize_interaction_status(str(raw_call_status) if raw_call_status is not None else None)
+        except ValueError as exc:
+            safe_diag = redact_pii_text(str(exc))
+            logger.warning(f"Unsupported webhook interaction status for attempt_id={attempt_id or None}: {safe_diag}")
+            return {"status": "ignored", "reason": "unsupported_status"}
 
         # 4. Locate the screening cycle and verify tenant isolation
         cycle = None
@@ -1147,6 +1159,17 @@ class ScreeningService:
                     "recommendation": recommendation,
                     "notes": call_summary or "Screening completed by Sarvam Voice Agent"
                 }).eq("id", existing_result.data[0]["id"]).execute()
+
+            # Non-blocking report generation from stored webhook payload
+            try:
+                from app.services.analytics_sync_service import analytics_sync_service
+
+                analytics_sync_service.build_report_for_application(
+                    tenant_id=tenant_id,
+                    application_id=cycle["application_id"],
+                )
+            except Exception as rep_err:
+                logger.warning(f"Non-blocking report generation skipped: {redact_pii_text(str(rep_err))}")
 
             # Persist Voice Recording if recording_url or attempt_id present
             if recording_url or attempt_id:
