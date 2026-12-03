@@ -224,17 +224,53 @@ def list_candidates(
 
     # If site_id, client_id, or status is filtered, join through applications
     if site_id or client_id or status:
-        app_query = supabase.table("applications").select("candidate_id, stage, status").eq("tenant_id", t_id)
+        app_query = supabase.table("applications").select("id, candidate_id, stage, status").eq("tenant_id", t_id)
         if site_id:
             app_query = app_query.eq("site_id", site_id)
         if client_id:
             app_query = app_query.eq("client_id", client_id)
-        if status and status.lower() != "all":
-            mapped_stage, _ = DISPLAY_TO_STAGE.get(status, (status.lower(), "active"))
-            app_query = app_query.eq("stage", mapped_stage)
 
-        app_res = app_query.execute()
-        app_cand_ids = set(row["candidate_id"] for row in (app_res.data or []))
+        app_rows = app_query.execute().data or []
+
+        if status and status.lower() != "all":
+            pre_offer_stages = ("applied", "screened", "interview_scheduled", "interviewed")
+            pre_offer_app_ids = [r["id"] for r in app_rows if r.get("stage") in pre_offer_stages]
+            latest_cycle_by_app: Dict[str, str] = {}
+            if pre_offer_app_ids:
+                cy_rows = (
+                    supabase.table("screening_cycles")
+                    .select("application_id, status, created_at")
+                    .eq("tenant_id", t_id)
+                    .in_("application_id", pre_offer_app_ids)
+                    .is_("deleted_at", "null")
+                    .order("created_at", desc=True)
+                    .execute()
+                ).data or []
+                for cy in cy_rows:
+                    aid = cy.get("application_id")
+                    if aid and aid not in latest_cycle_by_app:
+                        latest_cycle_by_app[aid] = cy.get("status") or ""
+
+            app_cand_ids = set()
+            for r in app_rows:
+                st = r.get("stage") or "applied"
+                if st in pre_offer_stages:
+                    cy_st = latest_cycle_by_app.get(r["id"])
+                    if cy_st in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
+                        eff = "AI Call Initiated"
+                    elif cy_st == "COMPLETED":
+                        eff = "AI Call Completed"
+                    elif cy_st == "FAILED":
+                        eff = "AI Calling Failed"
+                    else:
+                        eff = STAGE_TO_DISPLAY.get(st, "New")
+                else:
+                    eff = STAGE_TO_DISPLAY.get(st, "New")
+                if eff == status:
+                    app_cand_ids.add(r["candidate_id"])
+        else:
+            app_cand_ids = {row["candidate_id"] for row in app_rows}
+
         if filtered_candidate_ids is not None:
             filtered_candidate_ids = filtered_candidate_ids.intersection(app_cand_ids)
         else:
@@ -328,18 +364,22 @@ def list_candidates(
             cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
             c["screening_status"] = cycle.get("status") if cycle else None
             
-            if cycle and cycle.get("status") in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
-                c["display_status"] = "AI Call Initiated"
-                c["ai_call_badge"] = "In Progress"
-            elif cycle and cycle.get("status") == "COMPLETED":
-                c["display_status"] = "AI Call Completed"
-                c["ai_call_badge"] = "Completed"
-            elif cycle and cycle.get("status") == "FAILED":
-                c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                c["ai_call_badge"] = "Failed (Retry)"
+            if stage in ("applied", "screened", "interview_scheduled", "interviewed"):
+                if cycle and cycle.get("status") in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
+                    c["display_status"] = "AI Call Initiated"
+                    c["ai_call_badge"] = "In Progress"
+                elif cycle and cycle.get("status") == "COMPLETED":
+                    c["display_status"] = "AI Call Completed"
+                    c["ai_call_badge"] = "Completed"
+                elif cycle and cycle.get("status") == "FAILED":
+                    c["display_status"] = "AI Calling Failed"
+                    c["ai_call_badge"] = "Failed (Retry)"
+                else:
+                    c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
+                    c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
             else:
                 c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
+                c["ai_call_badge"] = "Completed" if (cycle and cycle.get("status") == "COMPLETED") else attrs.get("ai_call_badge", "AI Call")
             file_id = c.get("drive_file_id")
             c["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
             

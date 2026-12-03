@@ -8,6 +8,54 @@ from app.services.screening_service import screening_service
 
 router = APIRouter(prefix="/api/screening", tags=["AI Screening"])
 
+_LOCAL_AUTH_FALLBACK_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def require_screening_user(
+    authorization: Optional[str] = Header(None),
+    current_user: AuthUser = Depends(get_current_user),
+) -> AuthUser:
+    """
+    Requires a real, non-empty Bearer JWT, valid tenant assignment (or developer),
+    and screening-module access without modifying shared get_current_user.
+    """
+    if not authorization or not authorization.startswith("Bearer ") or not authorization[7:].strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required: Bearer token missing",
+        )
+    if current_user.id == _LOCAL_AUTH_FALLBACK_ID:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required: Valid user session required",
+        )
+    if not current_user.tenant_id and not current_user.is_developer:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: User is not assigned to a tenant",
+        )
+    if not (
+        current_user.is_admin
+        or current_user.can_access_module("resume_desk")
+        or current_user.can_access_module("pipeline")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Screening module permission required",
+        )
+    return current_user
+
+
+def _resolve_screening_tenant_id(user: AuthUser) -> str:
+    if user.tenant_id:
+        return user.tenant_id
+    if user.is_developer:
+        return settings.DEFAULT_TENANT_ID
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Access denied: User is not assigned to a tenant",
+    )
+
 
 class TriggerScreeningRequest(BaseModel):
     application_ids: List[str] = Field(
@@ -39,7 +87,7 @@ class ExportCohortCsvRequest(BaseModel):
 @router.post("/trigger", status_code=status.HTTP_200_OK)
 async def trigger_screening(
     request: TriggerScreeningRequest,
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Triggers outbound AI screening for selected candidate applications.
@@ -63,48 +111,48 @@ async def trigger_screening(
 @router.get("/applications/{application_id}/status")
 def get_application_screening_status(
     application_id: str,
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Returns the real-time AI screening status, latest assessment, and cycle history
     for a given recruitment application.
     """
-    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
     return screening_service.get_application_screening_summary(
         application_id=application_id,
-        tenant_id=tenant_id
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        auth_user=current_user,
     )
 
 
 @router.get("/candidates/{candidate_id}/report")
 def get_candidate_screening_report(
     candidate_id: str,
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Returns the real-time AI screening report, transcript, call interaction,
     and voice recording for a given candidate.
     """
-    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
     return screening_service.get_candidate_screening_summary(
         candidate_id=candidate_id,
-        tenant_id=tenant_id
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        auth_user=current_user,
     )
 
 
 @router.get("/applications/{application_id}/interactions")
 def get_application_call_interactions(
     application_id: str,
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Returns all telephony attempts and interaction events across all screening cycles
     for a given recruitment application.
     """
-    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
     interactions = screening_service.get_application_call_interactions(
         application_id=application_id,
-        tenant_id=tenant_id
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        auth_user=current_user,
     )
     return {"application_id": application_id, "interactions": interactions}
 
@@ -112,26 +160,32 @@ def get_application_call_interactions(
 @router.get("/cohorts/{cohort_id}/status")
 async def get_cohort_status(
     cohort_id: str,
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Polls real-time cohort ingestion status from Sarvam Voice Agent Campaign.
     Syncs terminal status (completed, failed) and rejected record summaries to Supabase.
     """
-    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
-    return await screening_service.get_cohort_status(cohort_id=cohort_id, tenant_id=tenant_id)
+    return await screening_service.get_cohort_status(
+        cohort_id=cohort_id,
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        auth_user=current_user,
+    )
 
 
 @router.get("/cohorts/{cohort_id}/csv")
 def download_cohort_csv(
     cohort_id: str,
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Downloads the RFC 4180 compliant CSV for an existing screening cohort.
     """
-    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
-    csv_data = screening_service.get_cohort_csv(cohort_id=cohort_id, tenant_id=tenant_id)
+    csv_data = screening_service.get_cohort_csv(
+        cohort_id=cohort_id,
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        auth_user=current_user,
+    )
     return Response(
         content=csv_data["csv_content"],
         media_type="text/csv",
@@ -142,16 +196,19 @@ def download_cohort_csv(
 @router.post("/cohorts/export-csv")
 async def export_cohort_csv(
     request: ExportCohortCsvRequest,
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Exports or generates a downloadable RFC 4180 compliant CSV.
     If cohort_id is provided, exports the existing cohort CSV.
     If application_ids are provided, queues the screening cycles and returns the generated CSV.
     """
-    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
     if request.cohort_id:
-        return screening_service.get_cohort_csv(cohort_id=request.cohort_id, tenant_id=tenant_id)
+        return screening_service.get_cohort_csv(
+            cohort_id=request.cohort_id,
+            tenant_id=_resolve_screening_tenant_id(current_user),
+            auth_user=current_user,
+        )
     elif request.application_ids:
         return await screening_service.trigger_screening_batch(
             application_ids=request.application_ids,
@@ -169,17 +226,17 @@ async def export_cohort_csv(
 def cancel_screening_cohort(
     cohort_id: str,
     reason: Optional[str] = "Abandoned before upload",
-    current_user: AuthUser = Depends(get_current_user)
+    current_user: AuthUser = Depends(require_screening_user)
 ):
     """
     Safely cancels an un-uploaded screening cohort and its queued cycles.
     Never cancels cycles that are already IN_PROGRESS, COMPLETED, or FAILED.
     """
-    tenant_id = current_user.tenant_id or settings.DEFAULT_TENANT_ID
     return screening_service.cancel_screening_cohort(
         cohort_id=cohort_id,
-        tenant_id=tenant_id,
-        reason=reason
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        reason=reason,
+        auth_user=current_user,
     )
 
 

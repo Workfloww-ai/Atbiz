@@ -209,7 +209,7 @@ export default function AiScreeningModal({
                 AI Candidate Screening
               </h3>
               <p className="text-xs text-slate-500">
-                Sarvam Voice Agent Campaign • Outbound Telephony
+                Automated Voice Screening
               </p>
             </div>
           </div>
@@ -312,9 +312,9 @@ export default function AiScreeningModal({
           {step === "submitting" && (
             <div className="py-12 flex flex-col items-center justify-center space-y-3">
               <div className="w-10 h-10 border-4 border-rose-600 border-t-transparent rounded-full animate-spin"></div>
-              <p className="font-semibold text-slate-800 text-sm">Streaming to Sarvam Voice Dialer...</p>
+              <p className="font-semibold text-slate-800 text-sm">Scheduling AI Screening Calls...</p>
               <p className="text-xs text-slate-500 text-center max-w-sm">
-                Validating daily duplicate policies and dispatching candidate records directly to campaign test-atbiz.
+                Validating candidate eligibility and queuing automated screening calls.
               </p>
             </div>
           )}
@@ -360,46 +360,58 @@ export default function AiScreeningModal({
                 </div>
               )}
 
-              {/* Cohort Stream Status Card */}
+              {/* Unified Screening Status Card */}
               {results.accepted_count > 0 && !isCancelled && (
-                <div className="p-4 bg-gradient-to-r from-slate-900 to-slate-800 text-white rounded-xl shadow-md space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-9 h-9 rounded-lg bg-emerald-500/20 flex items-center justify-center text-emerald-400 border border-emerald-500/30">
-                        <PhoneCall className="w-4 h-4" />
+                results.stream_status === "submitted" || results.status === "submitted" ? (
+                  <div className="p-4 bg-emerald-50/60 border border-emerald-200 rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-lg bg-emerald-100 text-emerald-700 border border-emerald-200 flex items-center justify-center shrink-0">
+                          <PhoneCall className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <h4 className="font-semibold text-xs text-slate-900">
+                            AI Screening Scheduled
+                          </h4>
+                          <p className="text-[11px] text-slate-600">
+                            {results.accepted_count} candidate(s) queued • {results.screening_local_date}
+                          </p>
+                        </div>
                       </div>
-                      <div>
-                        <h4 className="font-semibold text-xs text-slate-100">
-                          {results.cohort_name}
-                        </h4>
-                        <p className="text-[10px] text-slate-400">
-                          Campaign: test-atbiz-7fa8c7a0-49b9 (+918064260770) • Date: {results.screening_local_date}
-                        </p>
-                      </div>
+                      <span className="bg-white text-emerald-700 text-[10px] font-semibold px-2.5 py-1 rounded-full border border-emerald-200 flex items-center gap-1.5 shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        Scheduled
+                      </span>
                     </div>
-                    {results.stream_status === "submitted" || results.status === "submitted" ? (
-                      <span className="bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold px-2.5 py-1 rounded-full border border-emerald-500/30 flex items-center gap-1.5">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                        Live in Dialer
-                      </span>
-                    ) : (
-                      <span className="bg-rose-500/20 text-rose-300 text-[10px] font-semibold px-2.5 py-1 rounded-full border border-rose-500/30">
-                        Stream Error
-                      </span>
-                    )}
+                    <p className="text-[11px] text-emerald-900/90 leading-relaxed pt-2 border-t border-emerald-200/70">
+                      Selected candidates have been queued for automated voice screening. Calls will be placed automatically during active calling hours (09:00 – 18:00 IST).
+                    </p>
                   </div>
-
-                  <div className="pt-2 border-t border-slate-700/60 flex items-center justify-between text-[11px] text-slate-300">
-                    <span>
-                      {results.accepted_count} candidate(s) streamed to Sarvam dialer.
-                    </span>
-                    {results.sarvam_cohort_id && (
-                      <span className="text-[10px] font-mono text-slate-400">
-                        ID: {results.sarvam_cohort_id.slice(0, 16)}...
+                ) : (
+                  <div className="p-4 bg-rose-50/70 border border-rose-200 rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-lg bg-rose-100 text-rose-700 border border-rose-200 flex items-center justify-center shrink-0">
+                          <AlertTriangle className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <h4 className="font-semibold text-xs text-slate-900">
+                            Screening Dispatch Failed
+                          </h4>
+                          <p className="text-[11px] text-slate-600">
+                            {results.accepted_count} candidate(s) • {results.screening_local_date}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="bg-white text-rose-700 text-[10px] font-semibold px-2.5 py-1 rounded-full border border-rose-200 shrink-0">
+                        Dispatch Error
                       </span>
-                    )}
+                    </div>
+                    <p className="text-[11px] text-rose-900/90 leading-relaxed pt-2 border-t border-rose-200/70">
+                      Could not queue the selected candidate(s) for AI screening. All reservation locks have been released so you can retry.
+                    </p>
                   </div>
-                </div>
+                )
               )}
 
               {/* Cancelled Banner */}
@@ -407,36 +419,9 @@ export default function AiScreeningModal({
                 <div className="p-3 bg-slate-100 border border-slate-300 text-slate-700 rounded-lg text-xs flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-slate-600" />
                   <span>
-                    Cohort cancelled. All queued reservations have been released for today.
+                    Screening cancelled. All queued reservations have been released for today.
                   </span>
                 </div>
-              )}
-
-              {/* Instructions / Confirmation Notice */}
-              {results.accepted_count > 0 && !isCancelled && (
-                results.stream_status === "submitted" || results.status === "submitted" ? (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg text-[11px] flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
-                    <div>
-                      <span className="font-semibold block text-emerald-950">Automated Outbound Dialing Active:</span>
-                      <span>
-                        Candidate records have been successfully submitted to the Sarvam Campaign via the Stream Cohort API
-                        {results.sarvam_cohort_id ? ` (Cohort: ${results.sarvam_cohort_id})` : ""}.
-                        Outbound screening calls will be dispatched automatically according to the active campaign schedule (09:00 - 18:00 IST).
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-3 bg-rose-50 border border-rose-200 text-rose-900 rounded-lg text-[11px] flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-rose-700 mt-0.5 shrink-0" />
-                    <div>
-                      <span className="font-semibold block text-rose-950">Stream Dispatch Failed:</span>
-                      <span>
-                        {results.notice || "Failed to submit candidate to Sarvam Stream Cohort API. All reservation locks have been released so you can retry."}
-                      </span>
-                    </div>
-                  </div>
-                )
               )}
             </div>
           )}
@@ -485,7 +470,7 @@ export default function AiScreeningModal({
               ) : <span />}
               <button
                 onClick={onClose}
-                className="px-4 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-medium transition-colors cursor-pointer"
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold shadow-sm transition-colors cursor-pointer"
               >
                 Done
               </button>

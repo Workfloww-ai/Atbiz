@@ -680,7 +680,7 @@ async def test_webhook_successful_processing_complete_payload():
 
     assert result["status"] == "success"
     assert result["attempt_id"] == "att_001_prod"
-    assert result["user_identifier"] == cycle_id
+    assert result["cycle_id"] == cycle_id
     assert result["call_status"] == "COMPLETED"
 
 
