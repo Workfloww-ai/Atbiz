@@ -225,6 +225,10 @@ def invite_user(
             "email": req.email,
             "password": temp_password,
             "email_confirm": True,
+            "app_metadata": {
+                "tenant_id": target_tenant_id,
+                "account_tier": req.account_tier
+            },
             "user_metadata": {
                 "full_name": req.full_name,
                 "phone": req.phone or "",
