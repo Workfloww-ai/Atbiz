@@ -12,6 +12,7 @@ token.json
 
 # Python
 venv/
+.venv/
 __pycache__/
 *.pyc
 
@@ -22,3 +23,16 @@ out/
 
 # Mac
 .DS_Store
+
+.cursor/*
+
+notes/*
+
+# Agent instructions
+AGENTS.md
+agent.md
+
+# Python test files
+**/tests/*.py
+test_*.py
+*_test.py

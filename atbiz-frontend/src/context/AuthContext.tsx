@@ -13,6 +13,7 @@ export interface UserProfile {
   tenant_name?: string;
   account_tier: "developer" | "tenant_super_admin" | "tenant_admin" | "tenant_user";
   role_name?: string;
+  designation?: string;
   must_change_password: boolean;
   assigned_client_ids: string[];
   assigned_site_ids: string[];
@@ -88,6 +89,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           phone: prof.phone,
           tenant_id: prof.tenant_id,
           account_tier: prof.account_tier || "tenant_user",
+          role_name: prof.designation || undefined,
+          designation: prof.designation || undefined,
           must_change_password: prof.must_change_password || false,
           assigned_client_ids: (cRes.data || []).map((r: any) => r.client_id),
           assigned_site_ids: [],

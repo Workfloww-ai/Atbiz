@@ -35,7 +35,27 @@ class Settings:
 
     # Email / Resend Configuration
     RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
-    RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "Lucid Intelligence <notifications@atbiz.in>")
+    RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "Sparq <notifications@atbiz.in>")
     FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+
+    # Sarvam AI Configuration
+    SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "")
+    SARVAM_ACCESS_TOKEN = os.getenv("SARVAM_ACCESS_TOKEN", "")
+    SARVAM_ORG_ID = os.getenv("SARVAM_ORG_ID", "01a12f81-9826-7a7e-b651-b385b5409531")
+    SARVAM_WORKSPACE_ID = os.getenv("SARVAM_WORKSPACE_ID", "01a12f81-982c-7e96-a0c4-2ab8a36aff22")
+    SARVAM_CAMPAIGN_ID = os.getenv("SARVAM_CAMPAIGN_ID", "test-atbiz-7fa8c7a0-49b9")
+    SARVAM_WEBHOOK_AUTH_MODE = os.getenv("SARVAM_WEBHOOK_AUTH_MODE", "inline_token").strip().lower()
+    SARVAM_SIGNING_SECRET = os.getenv("SARVAM_SIGNING_SECRET", "")
+    SARVAM_WEBHOOK_TOKEN = os.getenv("SARVAM_WEBHOOK_TOKEN") or os.getenv("SARVAM_INLINE_WEBHOOK_TOKEN", "")
+    SARVAM_WEBHOOK_SECRET = os.getenv("SARVAM_WEBHOOK_SECRET", "")
+    SARVAM_BASE_URL = os.getenv("SARVAM_BASE_URL", "https://apps.sarvam.ai")
+    SARVAM_APP_ID = os.getenv("SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
+    MAX_SCREENING_ATTEMPTS = int(os.getenv("MAX_SCREENING_ATTEMPTS", "3"))
+
+    # Analytics Sync & Screening Report Configuration
+    ANALYTICS_SYNC_ENABLED = os.getenv("ANALYTICS_SYNC_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    ANALYTICS_SYNC_INTERVAL_MINUTES = int(os.getenv("ANALYTICS_SYNC_INTERVAL_MINUTES", "10"))
+    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 settings = Settings()

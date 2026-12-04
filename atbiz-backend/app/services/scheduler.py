@@ -7,12 +7,14 @@ from app.config import settings
 
 class SyncScheduler:
     INTERVAL_SECONDS = 6 * 3600  # 6 hours
+    ANALYTICS_INTERVAL_SECONDS = max(60, int(getattr(settings, "ANALYTICS_SYNC_INTERVAL_MINUTES", 10)) * 60)
 
     def __init__(self):
         self.last_synced_at: Optional[datetime] = None
         self.last_stats: Dict[str, Any] = {}
         self.is_running: bool = False
         self._task: Optional[asyncio.Task] = None
+        self._analytics_task: Optional[asyncio.Task] = None
         self.current_run_id: Optional[str] = None
 
     def get_status(self) -> Dict[str, Any]:
@@ -112,7 +114,7 @@ class SyncScheduler:
         sync_status = "completed"
 
         try:
-            stats = service.run_gdrive_sync()
+            stats = service.run_gdrive_sync_delta_first()
             if stats.get("errors"):
                 sync_status = "completed" if (stats.get("newly_ingested", 0) + stats.get("unchanged_files", 0)) > 0 else "failed"
             self.last_synced_at = datetime.utcnow()
@@ -143,7 +145,7 @@ class SyncScheduler:
         sync_status = "completed"
         stats = {}
         try:
-            stats = await asyncio.to_thread(service.run_gdrive_sync)
+            stats = await asyncio.to_thread(service.run_gdrive_sync_delta_first)
             self.last_synced_at = datetime.utcnow()
             self.last_stats = stats
             return stats
@@ -170,13 +172,36 @@ class SyncScheduler:
                 print(f"Error during scheduled sync: {e}")
             await asyncio.sleep(self.INTERVAL_SECONDS)
 
+    async def _analytics_loop(self):
+        if not getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
+            return
+
+        from app.services.analytics_sync_service import analytics_sync_service
+
+        await asyncio.sleep(15)
+        while self.is_running and getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
+            try:
+                await analytics_sync_service.sync_window(
+                    tenant_id=settings.DEFAULT_TENANT_ID,
+                    lookback_days=1,
+                    resume=True,
+                )
+            except Exception as e:
+                print(f"Error during scheduled analytics sync: {e}")
+            await asyncio.sleep(self.ANALYTICS_INTERVAL_SECONDS)
+
     def start(self):
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
+        if getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
+            if self._analytics_task is None or self._analytics_task.done():
+                self._analytics_task = asyncio.create_task(self._analytics_loop())
 
     def stop(self):
         self.is_running = False
         if self._task and not self._task.done():
             self._task.cancel()
+        if self._analytics_task and not self._analytics_task.done():
+            self._analytics_task.cancel()
 
 scheduler = SyncScheduler()

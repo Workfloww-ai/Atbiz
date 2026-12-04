@@ -83,7 +83,16 @@ class GoogleDriveService:
             with open(self.token_path, "w") as token:
                 token.write(creds.to_json())
 
-        # 3. Service Account
+        # 3. Service Account (JSON env var for Cloud Run, or file path)
+        sa_json_raw = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+        if not creds and sa_json_raw:
+            import json
+            sa_info = json.loads(sa_json_raw)
+            creds = service_account.Credentials.from_service_account_info(
+                sa_info,
+                scopes=SCOPES
+            )
+
         candidate_sa_paths = [
             self.service_account_path,
             os.path.join(BASE_DIR, "service_account.json"),
@@ -432,3 +441,99 @@ class GoogleDriveService:
                             }
 
         cls.last_crawl_metadata["completed"] = True
+
+    def get_start_page_token(self) -> str:
+        """Returns the current Drive Changes API startPageToken."""
+        service = self._get_service()
+
+        def req():
+            return service.changes().getStartPageToken(supportsAllDrives=True).execute()
+
+        res = self.execute_with_retry(req)
+        return res["startPageToken"]
+
+    def list_changes(self, page_token: str) -> Dict[str, Any]:
+        """Lists all Drive file changes since page_token and returns (changes, new_start_page_token)."""
+        service = self._get_service()
+        changes: List[Dict[str, Any]] = []
+        current_token = page_token
+        new_start_token = page_token
+
+        while current_token:
+            def req():
+                return service.changes().list(
+                    pageToken=current_token,
+                    spaces="drive",
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
+                    fields=(
+                        "nextPageToken, newStartPageToken, "
+                        "changes(fileId, removed, file(id, name, mimeType, trashed, parents, size, webViewLink))"
+                    ),
+                ).execute()
+
+            res = self.execute_with_retry(req)
+            changes.extend(res.get("changes") or [])
+            if res.get("newStartPageToken"):
+                new_start_token = res["newStartPageToken"]
+            current_token = res.get("nextPageToken")
+
+        return {"changes": changes, "new_start_page_token": new_start_token}
+
+    def resolve_file_hierarchy(
+        self,
+        file_meta: Dict[str, Any],
+        root_folder_id: Optional[str] = None,
+    ) -> Optional[Dict[str, str]]:
+        """
+        Resolves [Client -> Site -> Role] for a Drive file by walking parent folders up to root_folder_id.
+        Returns None if the file is outside the root folder, not 3 levels deep, or in a skipped staging folder.
+        """
+        target_root = root_folder_id or settings.GOOGLE_DRIVE_ROOT_FOLDER_ID
+        if not target_root:
+            return None
+
+        service = self._get_service()
+        folder_cache: Dict[str, Dict[str, Any]] = {}
+        segments: List[str] = []
+        parents = file_meta.get("parents") or []
+        visited = set()
+
+        while parents and len(segments) < 6:
+            parent_id = parents[0]
+            if parent_id in visited:
+                break
+            visited.add(parent_id)
+            if parent_id == target_root:
+                # Found root! Expected segments (reversed): [client, site, role]
+                if len(segments) != 3:
+                    return None
+                client_name, site_name, role_name = reversed(segments)
+                if client_name.strip().lower() in ("whatsapp", "whatsapp submissions", "trash", "archive"):
+                    return None
+                return {
+                    "client_name": client_name,
+                    "site_name": site_name,
+                    "role_name": role_name,
+                }
+
+            meta = folder_cache.get(parent_id)
+            if meta is None:
+                def req(pid=parent_id):
+                    return service.files().get(
+                        fileId=pid,
+                        fields="id, name, parents, trashed",
+                        supportsAllDrives=True,
+                    ).execute()
+                try:
+                    meta = self.execute_with_retry(req)
+                    folder_cache[parent_id] = meta
+                except Exception:
+                    return None
+
+            if meta.get("trashed"):
+                return None
+            segments.append(meta["name"])
+            parents = meta.get("parents") or []
+
+        return None

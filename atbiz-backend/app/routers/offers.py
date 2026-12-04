@@ -1,0 +1,1720 @@
+from datetime import date, datetime, timezone
+import io
+import re
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel, Field
+from pypdf import PdfReader
+
+from app.config import settings
+from app.database import get_supabase
+from app.dependencies.auth import AuthUser, get_current_user
+from app.services.email_service import EmailService
+from app.services.offer_pdf_service import (
+    AVAILABLE_PLACEHOLDERS,
+    DEFAULT_OFFER_TEMPLATE_CONTENT,
+    DEFAULT_PDF_LAYOUT,
+    build_offer_context,
+    generate_offer_pdf_bytes,
+    merge_pdf_layout,
+    render_template_text,
+)
+
+router = APIRouter(prefix="/api/offers", tags=["Offer Management"])
+
+LOCAL_FALLBACK_USER_ID = "00000000-0000-0000-0000-000000000001"
+OFFER_STORAGE_BUCKET = "offer-letters"
+VALID_OFFER_STATUSES = {
+    "draft",
+    "generated",
+    "sent",
+    "accepted",
+    "rejected",
+    "expired",
+    "cancelled",
+}
+
+
+# ------------------------------------------------------------------------------
+# Request Schemas
+# ------------------------------------------------------------------------------
+class OfferTemplateCreateRequest(BaseModel):
+    template_name: str = Field(..., min_length=2, max_length=150)
+    client_id: Optional[str] = None
+    content: str = Field(..., min_length=10)
+    variables_schema: Dict[str, Any] = Field(default_factory=dict)
+    pdf_layout: Dict[str, Any] = Field(default_factory=dict)
+    is_active: bool = True
+    tenant_id: Optional[str] = None
+
+
+class OfferTemplateUpdateRequest(BaseModel):
+    template_name: Optional[str] = Field(None, min_length=2, max_length=150)
+    client_id: Optional[str] = None
+    clear_client: bool = False
+    content: Optional[str] = Field(None, min_length=10)
+    variables_schema: Optional[Dict[str, Any]] = None
+    pdf_layout: Optional[Dict[str, Any]] = None
+    is_active: Optional[bool] = None
+
+
+class OfferTemplatePreviewRequest(BaseModel):
+    content: str = Field(default=DEFAULT_OFFER_TEMPLATE_CONTENT)
+    pdf_layout: Dict[str, Any] = Field(default_factory=dict)
+    variables_schema: Dict[str, Any] = Field(default_factory=dict)
+    client_id: Optional[str] = None
+    template_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+
+
+class OfferCreateRequest(BaseModel):
+    candidate_id: str
+    application_id: Optional[str] = None
+    client_id: Optional[str] = None
+    site_id: Optional[str] = None
+    template_id: Optional[str] = None
+    salutation: Optional[str] = Field(default="Mr./Ms.", max_length=20)
+    designation: str = Field(..., min_length=2, max_length=150)
+    candidate_address: Optional[str] = None
+    candidate_location: Optional[str] = None
+    site_address: Optional[str] = None
+    offer_date: Optional[str] = None
+    gross_salary_monthly: float = Field(..., ge=0)
+    ctc_annual: float = Field(..., ge=0)
+    salary_breakup: Dict[str, Any] = Field(default_factory=dict)
+    joining_date: str
+    valid_until: str
+    generate_pdf: bool = True
+    tenant_id: Optional[str] = None
+
+
+class OfferUpdateRequest(BaseModel):
+    template_id: Optional[str] = None
+    salutation: Optional[str] = Field(None, max_length=20)
+    designation: Optional[str] = Field(None, min_length=2, max_length=150)
+    candidate_address: Optional[str] = None
+    candidate_location: Optional[str] = None
+    site_address: Optional[str] = None
+    offer_date: Optional[str] = None
+    gross_salary_monthly: Optional[float] = Field(None, ge=0)
+    ctc_annual: Optional[float] = Field(None, ge=0)
+    salary_breakup: Optional[Dict[str, Any]] = None
+    joining_date: Optional[str] = None
+    valid_until: Optional[str] = None
+
+
+class OfferStatusUpdateRequest(BaseModel):
+    offer_status: str
+    reason: Optional[str] = None
+
+
+class SendOfferEmailRequest(BaseModel):
+    recipient_email: Optional[str] = None
+    subject: Optional[str] = None
+    message: Optional[str] = None
+
+
+# ------------------------------------------------------------------------------
+# Internal Helpers
+# ------------------------------------------------------------------------------
+def _resolve_tenant_id(user: AuthUser, tenant_id: Optional[str]) -> str:
+    if user.is_developer and tenant_id:
+        return tenant_id
+    return user.tenant_id or tenant_id or settings.DEFAULT_TENANT_ID
+
+
+def _require_offers_access(user: AuthUser) -> None:
+    if user.is_admin or user.can_access_module("offers") or user.can_access_module("onboarding"):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Access denied: Offer Management permission required.",
+    )
+
+
+def _changed_by_id(user: AuthUser) -> Optional[str]:
+    return None if user.id == LOCAL_FALLBACK_USER_ID else user.id
+
+
+def _normalize_date(val: str, field_name: str) -> str:
+    raw = (val or "").strip()
+    try:
+        return date.fromisoformat(raw[:10]).isoformat()
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {field_name} format. Expected YYYY-MM-DD.",
+        )
+
+
+def _normalize_timestamptz(val: str, field_name: str) -> str:
+    raw = (val or "").strip()
+    try:
+        if len(raw) == 10:
+            dt = datetime.fromisoformat(f"{raw}T23:59:59+00:00")
+        else:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {field_name} format. Expected ISO date/datetime.",
+        )
+
+
+def _is_offer_expired(offer: Dict[str, Any]) -> bool:
+    if offer.get("offer_status") not in ("draft", "generated", "sent"):
+        return False
+    valid_until = offer.get("valid_until")
+    if not valid_until:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(valid_until).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt < datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
+def _ensure_offer_bucket(supabase) -> None:
+    try:
+        buckets = supabase.storage.list_buckets()
+        existing_names = {
+            (b.name if hasattr(b, "name") else b.get("name"))
+            for b in (buckets or [])
+        }
+        if OFFER_STORAGE_BUCKET not in existing_names:
+            supabase.storage.create_bucket(
+                OFFER_STORAGE_BUCKET,
+                options={"public": False},
+            )
+    except Exception as e:
+        err_msg = str(e).lower()
+        if "already exists" not in err_msg and "duplicate" not in err_msg:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Storage bucket setup failed: {e}",
+            )
+
+
+def _extract_letterhead_path(template_row: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not template_row:
+        return None
+    direct = template_row.get("letterhead_storage_path")
+    if direct:
+        return direct
+    layout = template_row.get("pdf_layout")
+    if isinstance(layout, dict):
+        return layout.get("letterhead_storage_path")
+    return None
+
+
+def _is_missing_column_error(err: Exception, column_name: str) -> bool:
+    msg = str(err)
+    return ("PGRST204" in msg or "schema cache" in msg.lower()) and column_name in msg
+
+
+def _safe_pdf_filename(candidate_name: str, offer_id: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", (candidate_name or "Candidate").strip()).strip("_") or "Candidate"
+    return f"Offer_{slug}_{offer_id[:8]}.pdf"
+
+
+def _fetch_offer_context_record(supabase, t_id: str, offer: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolves candidate, client, site, tenant, and template details for a single offer."""
+    app_res = supabase.table("applications")\
+        .select("id, candidate_id, client_id, site_id, stage, status")\
+        .eq("tenant_id", t_id)\
+        .eq("id", offer["application_id"])\
+        .execute()
+    app = (app_res.data or [None])[0]
+
+    candidate = None
+    if app and app.get("candidate_id"):
+        c_res = supabase.table("candidates")\
+            .select("id, first_name, last_name, email, phone, location")\
+            .eq("tenant_id", t_id)\
+            .eq("id", app["candidate_id"])\
+            .execute()
+        candidate = (c_res.data or [None])[0]
+
+    client_res = supabase.table("clients").select("id, name, code").eq("id", offer["client_id"]).execute()
+    client = (client_res.data or [None])[0]
+
+    site_res = supabase.table("client_sites").select("id, site_name, state").eq("id", offer["site_id"]).execute()
+    site = (site_res.data or [None])[0]
+
+    tenant_res = supabase.table("tenants").select("id, name").eq("id", t_id).execute()
+    tenant = (tenant_res.data or [None])[0]
+
+    template = None
+    if offer.get("template_id"):
+        tpl_res = supabase.table("offer_templates")\
+            .select("*")\
+            .eq("tenant_id", t_id)\
+            .eq("id", offer["template_id"])\
+            .execute()
+        template = (tpl_res.data or [None])[0]
+
+    merged_layout = merge_pdf_layout(
+        template.get("pdf_layout") if template else None,
+        template.get("variables_schema") if template else None,
+    )
+
+    breakup = offer.get("salary_breakup") or {}
+    cand_name = (
+        f"{candidate.get('first_name', '')} {candidate.get('last_name') or ''}".strip()
+        if candidate
+        else "Candidate"
+    )
+    return {
+        "id": offer["id"],
+        "application_id": offer["application_id"],
+        "candidate_id": candidate["id"] if candidate else None,
+        "salutation": (breakup.get("_salutation") if isinstance(breakup, dict) else None) or "Mr./Ms.",
+        "candidate_name": cand_name,
+        "candidate_email": candidate.get("email") if candidate else None,
+        "candidate_phone": candidate.get("phone") if candidate else None,
+        "candidate_address": (
+            offer.get("candidate_address")
+            or (breakup.get("_candidate_address") if isinstance(breakup, dict) else None)
+            or (candidate.get("location") if candidate else None)
+            or ""
+        ),
+        "candidate_location": (
+            (breakup.get("_candidate_location") if isinstance(breakup, dict) else None)
+            or (candidate.get("location") if candidate else None)
+            or ((site.get("site_name") or site.get("state")) if site else "")
+            or ""
+        ),
+        "offer_date": (breakup.get("_offer_date") if isinstance(breakup, dict) else None) or offer.get("created_at"),
+        "client_id": offer["client_id"],
+        "client_name": client.get("name") if client else "Client",
+        "site_id": offer["site_id"],
+        "site_name": (
+            (breakup.get("_site_address") if isinstance(breakup, dict) else None)
+            or ((site.get("site_name") or site.get("state")) if site else "Site")
+        ),
+        "organization_name": tenant.get("name") if tenant else "AT BiZ Infra Pvt. Ltd.",
+        "designation": offer["designation"],
+        "gross_salary_monthly": offer["gross_salary_monthly"],
+        "ctc_annual": offer["ctc_annual"],
+        "salary_breakup": offer.get("salary_breakup") or {},
+        "joining_date": offer["joining_date"],
+        "valid_until": offer["valid_until"],
+        "created_at": offer.get("created_at"),
+        "template_content": template.get("content") if template else DEFAULT_OFFER_TEMPLATE_CONTENT,
+        "variables_schema": template.get("variables_schema") if template else {},
+        "pdf_layout": merged_layout,
+        "logo_storage_path": template.get("logo_storage_path") if template else None,
+        "letterhead_storage_path": _extract_letterhead_path(template),
+        "template_name": template.get("template_name") if template else "Standard Offer Template",
+    }
+
+
+def _record_offer_status_history(
+    supabase,
+    t_id: str,
+    offer_id: str,
+    from_status: Optional[str],
+    to_status: str,
+    reason: str,
+    user: AuthUser,
+) -> None:
+    supabase.table("offer_status_history").insert({
+        "tenant_id": t_id,
+        "offer_id": offer_id,
+        "from_status": from_status,
+        "to_status": to_status,
+        "reason": reason,
+        "changed_by": _changed_by_id(user),
+    }).execute()
+
+
+def _sync_application_stage(
+    supabase,
+    t_id: str,
+    application_id: str,
+    new_stage: str,
+    new_app_status: str,
+    remarks: str,
+    user: AuthUser,
+) -> None:
+    app_res = supabase.table("applications")\
+        .select("id, stage, status")\
+        .eq("tenant_id", t_id)\
+        .eq("id", application_id)\
+        .execute()
+    if not app_res.data:
+        return
+    app_row = app_res.data[0]
+    old_stage = app_row.get("stage")
+    if old_stage == new_stage and app_row.get("status") == new_app_status:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    supabase.table("applications").update({
+        "stage": new_stage,
+        "status": new_app_status,
+        "updated_at": now_iso,
+    }).eq("id", application_id).execute()
+
+    supabase.table("application_status_history").insert({
+        "tenant_id": t_id,
+        "application_id": application_id,
+        "from_stage": old_stage,
+        "to_stage": new_stage,
+        "changed_by": _changed_by_id(user),
+        "remarks": remarks,
+        "created_at": now_iso,
+    }).execute()
+
+
+def _generate_and_store_offer_pdf(
+    supabase,
+    t_id: str,
+    offer: Dict[str, Any],
+    user: AuthUser,
+) -> Dict[str, Any]:
+    ctx = _fetch_offer_context_record(supabase, t_id, offer)
+    logo_bytes: Optional[bytes] = None
+    if ctx.get("logo_storage_path"):
+        try:
+            logo_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(ctx["logo_storage_path"])
+        except Exception as logo_err:
+            print(f"Warning: could not download template logo '{ctx['logo_storage_path']}': {logo_err}")
+
+    letterhead_bytes: Optional[bytes] = None
+    if ctx.get("letterhead_storage_path"):
+        try:
+            letterhead_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(ctx["letterhead_storage_path"])
+        except Exception as lh_err:
+            print(f"Warning: could not download template letterhead '{ctx['letterhead_storage_path']}': {lh_err}")
+
+    pdf_bytes, md5_hex = generate_offer_pdf_bytes(
+        ctx,
+        template_content=ctx["template_content"],
+        variables_schema=ctx["variables_schema"],
+        pdf_layout=ctx["pdf_layout"],
+        logo_bytes=logo_bytes,
+        letterhead_bytes=letterhead_bytes,
+    )
+    filename = _safe_pdf_filename(ctx["candidate_name"], offer["id"])
+    storage_path = f"{t_id}/{offer['id']}/{filename}"
+
+    _ensure_offer_bucket(supabase)
+    try:
+        supabase.storage.from_(OFFER_STORAGE_BUCKET).upload(
+            path=storage_path,
+            file=pdf_bytes,
+            file_options={"content-type": "application/pdf", "upsert": "true"},
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to upload generated PDF to storage: {e}",
+        )
+
+    doc_res = supabase.table("offer_documents").insert({
+        "tenant_id": t_id,
+        "offer_id": offer["id"],
+        "file_type": "generated_pdf",
+        "storage_path": storage_path,
+        "hash_md5": md5_hex,
+    }).execute()
+    doc_row = (doc_res.data or [{}])[0]
+
+    old_status = offer.get("offer_status")
+    if old_status == "draft":
+        now_iso = datetime.now(timezone.utc).isoformat()
+        supabase.table("offers").update({
+            "offer_status": "generated",
+            "updated_at": now_iso,
+        }).eq("id", offer["id"]).execute()
+        offer["offer_status"] = "generated"
+        _record_offer_status_history(
+            supabase,
+            t_id,
+            offer["id"],
+            "draft",
+            "generated",
+            f"Generated offer PDF ({filename})",
+            user,
+        )
+
+    return {
+        "document": doc_row,
+        "filename": filename,
+        "storage_path": storage_path,
+        "pdf_bytes": pdf_bytes,
+        "context": ctx,
+    }
+
+
+def _batch_profiles_map(supabase, user_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    unique_ids = list({uid for uid in user_ids if uid})
+    if not unique_ids:
+        return {}
+    res = supabase.table("profiles").select("id, full_name, email").in_("id", unique_ids).execute()
+    return {p["id"]: p for p in (res.data or [])}
+
+
+# ------------------------------------------------------------------------------
+# Metadata & Template Endpoints
+# ------------------------------------------------------------------------------
+@router.get("/meta/placeholders")
+def get_template_placeholders(user: AuthUser = Depends(get_current_user)):
+    """Returns supported dynamic placeholders, default content, and default PDF layout config."""
+    _require_offers_access(user)
+    return {
+        "status": "success",
+        "placeholders": AVAILABLE_PLACEHOLDERS,
+        "default_content": DEFAULT_OFFER_TEMPLATE_CONTENT,
+        "default_pdf_layout": DEFAULT_PDF_LAYOUT,
+    }
+
+
+@router.get("/templates")
+def list_offer_templates(
+    client_id: Optional[str] = None,
+    active_only: bool = False,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Lists client-specific and tenant-wide offer templates with their Supabase PDF format config."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    query = supabase.table("offer_templates")\
+        .select("*")\
+        .eq("tenant_id", t_id)
+
+    if client_id:
+        query = query.eq("client_id", client_id)
+    if active_only:
+        query = query.eq("is_active", True)
+
+    templates = query.order("updated_at", desc=True).execute().data or []
+
+    # Client scope filtering for standard users
+    if not user.is_admin:
+        templates = [
+            t for t in templates
+            if not t.get("client_id") or user.can_access_client(t["client_id"])
+        ]
+
+    client_ids = list({t["client_id"] for t in templates if t.get("client_id")})
+    clients_map: Dict[str, str] = {}
+    if client_ids:
+        c_res = supabase.table("clients").select("id, name").in_("id", client_ids).execute()
+        clients_map = {c["id"]: c["name"] for c in (c_res.data or [])}
+
+    for t in templates:
+        t["client_name"] = clients_map.get(t.get("client_id")) if t.get("client_id") else "All Clients (Default)"
+        t["letterhead_storage_path"] = _extract_letterhead_path(t)
+        t["pdf_layout"] = merge_pdf_layout(t.get("pdf_layout"), t.get("variables_schema"))
+
+    return {"status": "success", "templates": templates}
+
+
+@router.post("/templates", status_code=status.HTTP_201_CREATED)
+def create_offer_template(
+    req: OfferTemplateCreateRequest,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Creates a new client-specific or tenant-wide offer letter template and PDF format."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, req.tenant_id)
+    if req.client_id and not user.is_admin and not user.can_access_client(req.client_id):
+        raise HTTPException(status_code=403, detail="Access denied for the selected client.")
+
+    supabase = get_supabase()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    merged_layout = merge_pdf_layout(req.pdf_layout, req.variables_schema)
+    res = supabase.table("offer_templates").insert({
+        "tenant_id": t_id,
+        "client_id": req.client_id or None,
+        "template_name": req.template_name.strip(),
+        "content": req.content,
+        "variables_schema": req.variables_schema or {},
+        "pdf_layout": merged_layout,
+        "is_active": req.is_active,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }).execute()
+
+    created = (res.data or [{}])[0]
+    created["pdf_layout"] = merge_pdf_layout(created.get("pdf_layout"), created.get("variables_schema"))
+    return {"status": "success", "template": created}
+
+
+@router.post("/templates/preview-pdf")
+def preview_template_pdf(
+    req: OfferTemplatePreviewRequest,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Generates a sample Offer Letter PDF using the provided client PDF layout & template body."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, req.tenant_id)
+    supabase = get_supabase()
+
+    client_name = "Sample Client"
+    if req.client_id:
+        c_res = supabase.table("clients").select("name").eq("id", req.client_id).execute()
+        if c_res.data:
+            client_name = c_res.data[0].get("name") or client_name
+
+    tenant_name = user.tenant_name or "AT BiZ Workforce Solutions Ltd."
+    logo_bytes: Optional[bytes] = None
+    letterhead_bytes: Optional[bytes] = None
+    if req.template_id:
+        tpl_res = supabase.table("offer_templates")\
+            .select("logo_storage_path, pdf_layout, letterhead_storage_path")\
+            .eq("tenant_id", t_id)\
+            .eq("id", req.template_id)\
+            .execute()
+        tpl_row = (tpl_res.data or [{}])[0]
+        logo_path = tpl_row.get("logo_storage_path")
+        if logo_path:
+            try:
+                logo_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(logo_path)
+            except Exception:
+                logo_bytes = None
+        lh_path = _extract_letterhead_path(tpl_row)
+        if lh_path:
+            try:
+                letterhead_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(lh_path)
+            except Exception:
+                letterhead_bytes = None
+
+    sample_offer = {
+        "id": "PREVIEW0-0000-0000-0000-000000000001",
+        "candidate_name": "Rahul Verma",
+        "candidate_email": "rahul.verma@example.com",
+        "candidate_phone": "+91 9876543210",
+        "candidate_address": "Flat 402, Sector 18, Noida, UP 201301",
+        "designation": "Site Supervisor",
+        "client_name": client_name,
+        "site_name": "Delhi NCR",
+        "organization_name": tenant_name,
+        "gross_salary_monthly": 28500,
+        "ctc_annual": 342000,
+        "salary_breakup": {
+            "Basic Pay": 14250,
+            "HRA": 7125,
+            "Special Allowance": 7125,
+        },
+        "joining_date": "2026-12-15",
+        "valid_until": "2026-12-08T23:59:59+00:00",
+    }
+
+    pdf_bytes, _ = generate_offer_pdf_bytes(
+        sample_offer,
+        template_content=req.content,
+        variables_schema=req.variables_schema,
+        pdf_layout=req.pdf_layout,
+        logo_bytes=logo_bytes,
+        letterhead_bytes=letterhead_bytes,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="Offer_Template_Preview.pdf"'},
+    )
+
+
+@router.patch("/templates/{template_id}")
+def update_offer_template(
+    template_id: str,
+    req: OfferTemplateUpdateRequest,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Updates an existing offer letter template and its client PDF layout."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    existing_res = supabase.table("offer_templates")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("id", template_id)\
+        .execute()
+    if not existing_res.data:
+        raise HTTPException(status_code=404, detail="Offer template not found.")
+
+    existing = existing_res.data[0]
+    if existing.get("client_id") and not user.is_admin and not user.can_access_client(existing["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this client template.")
+
+    updates: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
+    if req.template_name is not None:
+        updates["template_name"] = req.template_name.strip()
+    if req.clear_client:
+        updates["client_id"] = None
+    elif req.client_id is not None:
+        if req.client_id and not user.is_admin and not user.can_access_client(req.client_id):
+            raise HTTPException(status_code=403, detail="Access denied for the selected client.")
+        updates["client_id"] = req.client_id or None
+    if req.content is not None:
+        updates["content"] = req.content
+    if req.variables_schema is not None:
+        updates["variables_schema"] = req.variables_schema
+    if req.pdf_layout is not None:
+        updates["pdf_layout"] = merge_pdf_layout(
+            req.pdf_layout,
+            req.variables_schema if req.variables_schema is not None else existing.get("variables_schema"),
+        )
+    if req.is_active is not None:
+        updates["is_active"] = req.is_active
+
+    res = supabase.table("offer_templates").update(updates).eq("id", template_id).eq("tenant_id", t_id).execute()
+    updated = (res.data or [{}])[0]
+    updated["pdf_layout"] = merge_pdf_layout(updated.get("pdf_layout"), updated.get("variables_schema"))
+    return {"status": "success", "template": updated}
+
+
+@router.post("/templates/{template_id}/logo")
+async def upload_template_logo(
+    template_id: str,
+    file: UploadFile = File(...),
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Uploads a client logo image (PNG/JPEG <= 2MB) to Supabase Storage for the template PDF header."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    existing_res = supabase.table("offer_templates")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("id", template_id)\
+        .execute()
+    if not existing_res.data:
+        raise HTTPException(status_code=404, detail="Offer template not found.")
+    existing = existing_res.data[0]
+    if existing.get("client_id") and not user.is_admin and not user.can_access_client(existing["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this client template.")
+
+    content_type = (file.content_type or "").lower()
+    if content_type not in ("image/png", "image/jpeg", "image/jpg"):
+        raise HTTPException(status_code=400, detail="Only PNG or JPEG logo images are supported.")
+
+    img_bytes = await file.read()
+    if not img_bytes or len(img_bytes) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Logo file must be non-empty and under 2 MB.")
+
+    ext = "png" if content_type == "image/png" else "jpg"
+    storage_path = f"templates/{t_id}/{template_id}/logo.{ext}"
+
+    _ensure_offer_bucket(supabase)
+    try:
+        supabase.storage.from_(OFFER_STORAGE_BUCKET).upload(
+            path=storage_path,
+            file=img_bytes,
+            file_options={"content-type": content_type, "upsert": "true"},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to upload logo: {e}")
+
+    supabase.table("offer_templates").update({
+        "logo_storage_path": storage_path,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", template_id).eq("tenant_id", t_id).execute()
+
+    return {"status": "success", "logo_storage_path": storage_path}
+
+
+@router.get("/templates/{template_id}/logo")
+def get_template_logo(
+    template_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Streams the stored client logo image for an offer template."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offer_templates")\
+        .select("id, client_id, logo_storage_path")\
+        .eq("tenant_id", t_id)\
+        .eq("id", template_id)\
+        .execute()
+    if not res.data or not res.data[0].get("logo_storage_path"):
+        raise HTTPException(status_code=404, detail="Logo not found for this template.")
+    logo_path = res.data[0]["logo_storage_path"]
+    media_type = "image/png" if logo_path.lower().endswith(".png") else "image/jpeg"
+    img_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(logo_path)
+    return Response(content=img_bytes, media_type=media_type)
+
+
+@router.delete("/templates/{template_id}/logo")
+def remove_template_logo(
+    template_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Detaches the logo from an offer template."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offer_templates").update({
+        "logo_storage_path": None,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", template_id).eq("tenant_id", t_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer template not found.")
+    return {"status": "success"}
+
+
+@router.post("/templates/{template_id}/letterhead")
+async def upload_template_letterhead(
+    template_id: str,
+    file: UploadFile = File(...),
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Uploads a pre-designed PDF letterhead (<= 5MB) to Supabase Storage for overlaying offer text."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    existing_res = supabase.table("offer_templates")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("id", template_id)\
+        .execute()
+    if not existing_res.data:
+        raise HTTPException(status_code=404, detail="Offer template not found.")
+    existing = existing_res.data[0]
+    if existing.get("client_id") and not user.is_admin and not user.can_access_client(existing["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this client template.")
+
+    content_type = (file.content_type or "").lower()
+    filename_lower = (file.filename or "").lower()
+    if content_type != "application/pdf" and not filename_lower.endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported for letterhead upload.")
+
+    pdf_bytes = await file.read()
+    if not pdf_bytes or len(pdf_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Letterhead PDF must be non-empty and under 5 MB.")
+
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if not reader.pages:
+            raise ValueError("PDF has no pages.")
+    except Exception as pdf_err:
+        raise HTTPException(status_code=400, detail=f"Invalid PDF file: {pdf_err}")
+
+    storage_path = f"templates/{t_id}/{template_id}/letterhead.pdf"
+
+    _ensure_offer_bucket(supabase)
+    try:
+        supabase.storage.from_(OFFER_STORAGE_BUCKET).upload(
+            path=storage_path,
+            file=pdf_bytes,
+            file_options={"content-type": "application/pdf", "upsert": "true"},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to upload letterhead PDF: {e}")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        supabase.table("offer_templates").update({
+            "letterhead_storage_path": storage_path,
+            "updated_at": now_iso,
+        }).eq("id", template_id).eq("tenant_id", t_id).execute()
+    except Exception as upd_err:
+        if _is_missing_column_error(upd_err, "letterhead_storage_path"):
+            merged_layout = dict(existing.get("pdf_layout") or {})
+            merged_layout["letterhead_storage_path"] = storage_path
+            supabase.table("offer_templates").update({
+                "pdf_layout": merged_layout,
+                "updated_at": now_iso,
+            }).eq("id", template_id).eq("tenant_id", t_id).execute()
+        else:
+            raise HTTPException(status_code=500, detail=f"Failed to save letterhead reference: {upd_err}")
+
+    return {"status": "success", "letterhead_storage_path": storage_path}
+
+
+@router.get("/templates/{template_id}/letterhead")
+def get_template_letterhead(
+    template_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Streams the stored letterhead PDF for an offer template."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offer_templates")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("id", template_id)\
+        .execute()
+    lh_path = _extract_letterhead_path((res.data or [None])[0])
+    if not lh_path:
+        raise HTTPException(status_code=404, detail="Letterhead PDF not found for this template.")
+    pdf_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(lh_path)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="Template_Letterhead.pdf"'},
+    )
+
+
+@router.delete("/templates/{template_id}/letterhead")
+def remove_template_letterhead(
+    template_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Detaches the letterhead PDF from an offer template."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    existing_res = supabase.table("offer_templates")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("id", template_id)\
+        .execute()
+    if not existing_res.data:
+        raise HTTPException(status_code=404, detail="Offer template not found.")
+    existing = existing_res.data[0]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    merged_layout = dict(existing.get("pdf_layout") or {})
+    merged_layout.pop("letterhead_storage_path", None)
+
+    try:
+        supabase.table("offer_templates").update({
+            "letterhead_storage_path": None,
+            "pdf_layout": merged_layout,
+            "updated_at": now_iso,
+        }).eq("id", template_id).eq("tenant_id", t_id).execute()
+    except Exception as upd_err:
+        if _is_missing_column_error(upd_err, "letterhead_storage_path"):
+            supabase.table("offer_templates").update({
+                "pdf_layout": merged_layout,
+                "updated_at": now_iso,
+            }).eq("id", template_id).eq("tenant_id", t_id).execute()
+        else:
+            raise HTTPException(status_code=500, detail=f"Failed to remove letterhead reference: {upd_err}")
+    return {"status": "success"}
+
+
+@router.delete("/templates/{template_id}")
+def delete_offer_template(
+    template_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Deletes an offer letter template (Admin or creator tenant)."""
+    _require_offers_access(user)
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Only administrators can delete offer templates.")
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offer_templates").delete().eq("id", template_id).eq("tenant_id", t_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer template not found.")
+    return {"status": "success", "deleted_id": template_id}
+
+
+# ------------------------------------------------------------------------------
+# Offer CRUD, PDF Generation, Email Dispatch & Status Tracking
+# ------------------------------------------------------------------------------
+@router.get("")
+def list_offers(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    client_id: Optional[str] = None,
+    site_id: Optional[str] = None,
+    search: Optional[str] = None,
+    page: int = 1,
+    limit: int = 50,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Lists offers with enriched candidate, client, site, document, and delivery details."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    query = supabase.table("offers").select("*", count="exact").eq("tenant_id", t_id)
+
+    if status_filter and status_filter.lower() != "all":
+        query = query.eq("offer_status", status_filter.lower())
+    if client_id:
+        if not user.is_admin and not user.can_access_client(client_id):
+            raise HTTPException(status_code=403, detail="Access denied for selected client.")
+        query = query.eq("client_id", client_id)
+    elif not user.is_admin:
+        if not user.assigned_client_ids:
+            return {"status": "success", "data": [], "count": 0, "page": page, "limit": limit}
+        query = query.in_("client_id", user.assigned_client_ids)
+
+    if site_id:
+        query = query.eq("site_id", site_id)
+
+    start = max(0, (page - 1) * limit)
+    end = start + limit - 1
+    res = query.order("created_at", desc=True).range(start, end).execute()
+    offers = res.data or []
+    if not offers:
+        return {"status": "success", "data": [], "count": res.count or 0, "page": page, "limit": limit}
+
+    # Batch enrich
+    app_ids = list({o["application_id"] for o in offers if o.get("application_id")})
+    c_ids = list({o["client_id"] for o in offers if o.get("client_id")})
+    s_ids = list({o["site_id"] for o in offers if o.get("site_id")})
+    tpl_ids = list({o["template_id"] for o in offers if o.get("template_id")})
+    offer_ids = [o["id"] for o in offers]
+
+    apps_map: Dict[str, Dict[str, Any]] = {}
+    cand_ids: List[str] = []
+    if app_ids:
+        apps_data = supabase.table("applications").select("id, candidate_id, stage, status").in_("id", app_ids).execute().data or []
+        apps_map = {a["id"]: a for a in apps_data}
+        cand_ids = list({a["candidate_id"] for a in apps_data if a.get("candidate_id")})
+
+    cands_map: Dict[str, Dict[str, Any]] = {}
+    if cand_ids:
+        cands_data = supabase.table("candidates").select("id, first_name, last_name, email, phone").in_("id", cand_ids).execute().data or []
+        cands_map = {c["id"]: c for c in cands_data}
+
+    clients_map: Dict[str, str] = {}
+    if c_ids:
+        clients_data = supabase.table("clients").select("id, name").in_("id", c_ids).execute().data or []
+        clients_map = {c["id"]: c["name"] for c in clients_data}
+
+    sites_map: Dict[str, str] = {}
+    if s_ids:
+        sites_data = supabase.table("client_sites").select("id, site_name, state").in_("id", s_ids).execute().data or []
+        sites_map = {s["id"]: (s.get("site_name") or s.get("state") or "") for s in sites_data}
+
+    tpl_map: Dict[str, str] = {}
+    if tpl_ids:
+        tpl_data = supabase.table("offer_templates").select("id, template_name").in_("id", tpl_ids).execute().data or []
+        tpl_map = {t["id"]: t["template_name"] for t in tpl_data}
+
+    docs_by_offer: Dict[str, Dict[str, Any]] = {}
+    docs_data = supabase.table("offer_documents")\
+        .select("id, offer_id, file_type, storage_path, created_at")\
+        .eq("tenant_id", t_id)\
+        .in_("offer_id", offer_ids)\
+        .order("created_at", desc=True)\
+        .execute().data or []
+    for d in docs_data:
+        oid = d["offer_id"]
+        if oid not in docs_by_offer:
+            docs_by_offer[oid] = d
+
+    emails_by_offer: Dict[str, Dict[str, Any]] = {}
+    try:
+        email_data = supabase.table("offer_email_logs")\
+            .select("id, offer_id, recipient_email, delivery_status, created_at")\
+            .eq("tenant_id", t_id)\
+            .in_("offer_id", offer_ids)\
+            .order("created_at", desc=True)\
+            .execute().data or []
+        for em in email_data:
+            oid = em["offer_id"]
+            if oid not in emails_by_offer:
+                emails_by_offer[oid] = em
+    except Exception:
+        pass
+
+    enriched: List[Dict[str, Any]] = []
+    search_q = (search or "").strip().lower()
+    for o in offers:
+        app = apps_map.get(o["application_id"], {})
+        cand = cands_map.get(app.get("candidate_id"), {})
+        cand_name = f"{cand.get('first_name', '')} {cand.get('last_name') or ''}".strip() or "Candidate"
+        cand_email = cand.get("email") or ""
+        cand_phone = cand.get("phone") or ""
+        client_name = clients_map.get(o["client_id"], "Client")
+        site_name = sites_map.get(o["site_id"], "Site")
+
+        if search_q:
+            haystack = f"{cand_name} {cand_email} {cand_phone} {o.get('designation', '')} {client_name} {site_name}".lower()
+            if search_q not in haystack:
+                continue
+
+        enriched.append({
+            **o,
+            "candidate_id": app.get("candidate_id"),
+            "candidate_name": cand_name,
+            "candidate_email": cand_email,
+            "candidate_phone": cand_phone,
+            "client_name": client_name,
+            "site_name": site_name,
+            "template_name": tpl_map.get(o.get("template_id")) or "Standard Offer Template",
+            "latest_document": docs_by_offer.get(o["id"]),
+            "latest_email": emails_by_offer.get(o["id"]),
+            "is_expired": _is_offer_expired(o),
+        })
+
+    return {
+        "status": "success",
+        "data": enriched,
+        "count": len(enriched) if search_q else (res.count or len(enriched)),
+        "page": page,
+        "limit": limit,
+    }
+
+
+def _merge_offer_meta_into_breakup(
+    base_breakup: Optional[Dict[str, Any]],
+    salutation: Optional[str] = None,
+    candidate_location: Optional[str] = None,
+    site_address: Optional[str] = None,
+    offer_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    sb = dict(base_breakup or {})
+    if salutation is not None:
+        cleaned_sal = salutation.strip()
+        if cleaned_sal:
+            sb["_salutation"] = cleaned_sal
+    if candidate_location is not None:
+        cleaned_loc = candidate_location.strip()
+        if cleaned_loc:
+            sb["_candidate_location"] = cleaned_loc
+        else:
+            sb.pop("_candidate_location", None)
+    if site_address is not None:
+        cleaned_site = site_address.strip()
+        if cleaned_site:
+            sb["_site_address"] = cleaned_site
+        else:
+            sb.pop("_site_address", None)
+    if offer_date is not None:
+        cleaned_date = offer_date.strip()
+        if cleaned_date:
+            sb["_offer_date"] = _normalize_date(cleaned_date, "offer_date")
+        else:
+            sb.pop("_offer_date", None)
+    return sb
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create_offer(
+    req: OfferCreateRequest,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Creates an offer record from a candidate/application and optionally generates its PDF."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, req.tenant_id)
+    supabase = get_supabase()
+
+    # Verify candidate
+    cand_res = supabase.table("candidates")\
+        .select("id, first_name, last_name, email, phone")\
+        .eq("tenant_id", t_id)\
+        .eq("id", req.candidate_id)\
+        .execute()
+    if not cand_res.data:
+        raise HTTPException(status_code=404, detail="Candidate not found.")
+
+    # Resolve application
+    app_query = supabase.table("applications")\
+        .select("id, candidate_id, client_id, site_id, stage, status")\
+        .eq("tenant_id", t_id)\
+        .eq("candidate_id", req.candidate_id)
+    if req.application_id:
+        app_query = app_query.eq("id", req.application_id)
+    apps = app_query.execute().data or []
+    if not apps:
+        raise HTTPException(
+            status_code=400,
+            detail="No application found for this candidate. Candidate must belong to a client site.",
+        )
+
+    app_row = apps[0]
+    client_id = req.client_id or app_row["client_id"]
+    site_id = req.site_id or app_row["site_id"]
+
+    if not user.is_admin and not user.can_access_client(client_id):
+        raise HTTPException(status_code=403, detail="Access denied for this client.")
+
+    # Use explicit template_id if provided; otherwise default to built-in AT BiZ Offer Letter
+    template_id = req.template_id or None
+
+    joining_date_str = _normalize_date(req.joining_date, "joining_date")
+    valid_until_str = _normalize_timestamptz(req.valid_until, "valid_until")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    merged_breakup = _merge_offer_meta_into_breakup(
+        req.salary_breakup,
+        salutation=req.salutation,
+        candidate_location=req.candidate_location,
+        site_address=req.site_address,
+        offer_date=req.offer_date,
+    )
+
+    insert_payload = {
+        "tenant_id": t_id,
+        "application_id": app_row["id"],
+        "client_id": client_id,
+        "site_id": site_id,
+        "template_id": template_id,
+        "designation": req.designation.strip(),
+        "candidate_address": (req.candidate_address or "").strip() or None,
+        "gross_salary_monthly": req.gross_salary_monthly,
+        "ctc_annual": req.ctc_annual,
+        "salary_breakup": merged_breakup,
+        "joining_date": joining_date_str,
+        "valid_until": valid_until_str,
+        "offer_status": "draft",
+        "created_by": _changed_by_id(user),
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+    try:
+        offer_res = supabase.table("offers").insert(insert_payload).execute()
+    except Exception as ins_err:
+        if _is_missing_column_error(ins_err, "candidate_address"):
+            fallback_payload = {k: v for k, v in insert_payload.items() if k != "candidate_address"}
+            if insert_payload.get("candidate_address"):
+                sb = dict(fallback_payload.get("salary_breakup") or {})
+                sb["_candidate_address"] = insert_payload["candidate_address"]
+                fallback_payload["salary_breakup"] = sb
+            offer_res = supabase.table("offers").insert(fallback_payload).execute()
+        else:
+            raise
+    offer = (offer_res.data or [{}])[0]
+
+    _record_offer_status_history(
+        supabase,
+        t_id,
+        offer["id"],
+        None,
+        "draft",
+        f"Offer drafted for {req.designation.strip()}",
+        user,
+    )
+
+    document_meta = None
+    if req.generate_pdf:
+        pdf_result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
+        document_meta = pdf_result["document"]
+
+    return {
+        "status": "success",
+        "offer": offer,
+        "document": document_meta,
+    }
+
+
+@router.post("/expire-overdue")
+def expire_overdue_offers(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Marks all draft/generated/sent offers past their valid_until date as expired."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    open_offers = supabase.table("offers")\
+        .select("id, client_id, offer_status, valid_until")\
+        .eq("tenant_id", t_id)\
+        .in_("offer_status", ["draft", "generated", "sent"])\
+        .execute().data or []
+
+    expired_ids: List[str] = []
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for o in open_offers:
+        if not user.is_admin and not user.can_access_client(o["client_id"]):
+            continue
+        if _is_offer_expired(o):
+            old_status = o["offer_status"]
+            supabase.table("offers").update({
+                "offer_status": "expired",
+                "updated_at": now_iso,
+            }).eq("id", o["id"]).execute()
+            _record_offer_status_history(
+                supabase,
+                t_id,
+                o["id"],
+                old_status,
+                "expired",
+                "Offer validity deadline passed",
+                user,
+            )
+            expired_ids.append(o["id"])
+
+    return {"status": "success", "expired_count": len(expired_ids), "expired_ids": expired_ids}
+
+
+@router.get("/{offer_id}")
+def get_offer(
+    offer_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Returns full offer details including documents, status history, and email delivery logs."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offers").select("*").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+
+    offer = res.data[0]
+    if not user.is_admin and not user.can_access_client(offer["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+
+    ctx = _fetch_offer_context_record(supabase, t_id, offer)
+    rendered_preview = render_template_text(ctx["template_content"], build_offer_context(ctx))
+
+    docs = supabase.table("offer_documents")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("offer_id", offer_id)\
+        .order("created_at", desc=True)\
+        .execute().data or []
+
+    hist_rows = supabase.table("offer_status_history")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("offer_id", offer_id)\
+        .order("created_at", desc=True)\
+        .execute().data or []
+
+    email_rows: List[Dict[str, Any]] = []
+    try:
+        email_rows = supabase.table("offer_email_logs")\
+            .select("*")\
+            .eq("tenant_id", t_id)\
+            .eq("offer_id", offer_id)\
+            .order("created_at", desc=True)\
+            .execute().data or []
+    except Exception:
+        email_rows = []
+
+    user_ids = [h.get("changed_by") for h in hist_rows] + [e.get("sent_by") for e in email_rows]
+    prof_map = _batch_profiles_map(supabase, [u for u in user_ids if u])
+
+    for h in hist_rows:
+        prof = prof_map.get(h.get("changed_by"))
+        h["changed_by_name"] = prof.get("full_name") if prof else "System"
+        h["changed_by_email"] = prof.get("email") if prof else None
+
+    for em in email_rows:
+        prof = prof_map.get(em.get("sent_by"))
+        em["sent_by_name"] = prof.get("full_name") if prof else "System"
+        em["sent_by_email"] = prof.get("email") if prof else None
+
+    return {
+        "status": "success",
+        "offer": {
+            **offer,
+            "candidate_id": ctx["candidate_id"],
+            "candidate_name": ctx["candidate_name"],
+            "candidate_email": ctx["candidate_email"],
+            "candidate_phone": ctx["candidate_phone"],
+            "candidate_address": ctx["candidate_address"],
+            "client_name": ctx["client_name"],
+            "site_name": ctx["site_name"],
+            "organization_name": ctx["organization_name"],
+            "template_name": ctx["template_name"],
+            "is_expired": _is_offer_expired(offer),
+            "rendered_preview": rendered_preview,
+        },
+        "documents": docs,
+        "status_history": hist_rows,
+        "email_logs": email_rows,
+    }
+
+
+@router.patch("/{offer_id}")
+def update_offer(
+    offer_id: str,
+    req: OfferUpdateRequest,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Updates offer details while in draft or generated status."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offers").select("*").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+    offer = res.data[0]
+
+    if not user.is_admin and not user.can_access_client(offer["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+    if offer.get("offer_status") not in ("draft", "generated"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot edit offer fields when status is '{offer.get('offer_status')}'.",
+        )
+
+    updates: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
+    if req.template_id is not None:
+        updates["template_id"] = req.template_id or None
+    if req.designation is not None:
+        updates["designation"] = req.designation.strip()
+    if req.candidate_address is not None:
+        updates["candidate_address"] = req.candidate_address.strip() or None
+    if req.gross_salary_monthly is not None:
+        updates["gross_salary_monthly"] = req.gross_salary_monthly
+    if req.ctc_annual is not None:
+        updates["ctc_annual"] = req.ctc_annual
+    if req.salary_breakup is not None or any(
+        x is not None for x in (req.salutation, req.candidate_location, req.site_address, req.offer_date)
+    ):
+        base_sb = req.salary_breakup if req.salary_breakup is not None else offer.get("salary_breakup")
+        updates["salary_breakup"] = _merge_offer_meta_into_breakup(
+            base_sb,
+            salutation=req.salutation,
+            candidate_location=req.candidate_location,
+            site_address=req.site_address,
+            offer_date=req.offer_date,
+        )
+    if req.joining_date is not None:
+        updates["joining_date"] = _normalize_date(req.joining_date, "joining_date")
+    if req.valid_until is not None:
+        updates["valid_until"] = _normalize_timestamptz(req.valid_until, "valid_until")
+
+    try:
+        upd_res = supabase.table("offers").update(updates).eq("id", offer_id).eq("tenant_id", t_id).execute()
+    except Exception as upd_err:
+        if _is_missing_column_error(upd_err, "candidate_address"):
+            fallback_updates = {k: v for k, v in updates.items() if k != "candidate_address"}
+            if "candidate_address" in updates:
+                sb = dict(updates.get("salary_breakup") or offer.get("salary_breakup") or {})
+                if updates["candidate_address"]:
+                    sb["_candidate_address"] = updates["candidate_address"]
+                else:
+                    sb.pop("_candidate_address", None)
+                fallback_updates["salary_breakup"] = sb
+            upd_res = supabase.table("offers").update(fallback_updates).eq("id", offer_id).eq("tenant_id", t_id).execute()
+        else:
+            raise
+    return {"status": "success", "offer": (upd_res.data or [{}])[0]}
+
+
+@router.delete("/{offer_id}")
+def delete_offer(
+    offer_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Deletes an offer letter and cleans up its stored PDFs."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offers").select("id, client_id").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+    offer = res.data[0]
+
+    if not user.is_admin and not user.can_access_client(offer["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+
+    # Best-effort cleanup of stored PDFs in Supabase Storage
+    try:
+        docs_res = supabase.table("offer_documents")\
+            .select("storage_path")\
+            .eq("tenant_id", t_id)\
+            .eq("offer_id", offer_id)\
+            .execute()
+        paths = [d["storage_path"] for d in (docs_res.data or []) if d.get("storage_path")]
+        if paths:
+            supabase.storage.from_(OFFER_STORAGE_BUCKET).remove(paths)
+    except Exception as storage_err:
+        print(f"Warning: failed to remove offer storage objects for {offer_id}: {storage_err}")
+
+    supabase.table("offers").delete().eq("id", offer_id).eq("tenant_id", t_id).execute()
+    return {"status": "success", "deleted_id": offer_id}
+
+
+@router.post("/{offer_id}/generate-pdf")
+def generate_offer_pdf(
+    offer_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Generates and stores a fresh Offer Letter PDF in private Supabase Storage."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offers").select("*").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+    offer = res.data[0]
+    if not user.is_admin and not user.can_access_client(offer["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+
+    result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
+    return {
+        "status": "success",
+        "offer_status": offer["offer_status"],
+        "document": result["document"],
+        "filename": result["filename"],
+    }
+
+
+@router.get("/{offer_id}/document")
+def download_offer_document(
+    offer_id: str,
+    mode: str = "stream",
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Downloads or returns a signed URL for the latest generated offer letter PDF."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    offer_res = supabase.table("offers").select("id, client_id").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not offer_res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+    if not user.is_admin and not user.can_access_client(offer_res.data[0]["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+
+    doc_res = supabase.table("offer_documents")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("offer_id", offer_id)\
+        .order("created_at", desc=True)\
+        .limit(1)\
+        .execute()
+    if not doc_res.data:
+        raise HTTPException(status_code=404, detail="No generated PDF document found for this offer.")
+
+    doc = doc_res.data[0]
+    storage_path = doc["storage_path"]
+    filename = storage_path.split("/")[-1] or f"Offer_{offer_id[:8]}.pdf"
+
+    if mode == "url":
+        signed = supabase.storage.from_(OFFER_STORAGE_BUCKET).create_signed_url(storage_path, 300)
+        signed_url = signed.get("signedURL") or signed.get("signed_url") if isinstance(signed, dict) else None
+        return {"status": "success", "signed_url": signed_url, "filename": filename}
+
+    pdf_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(storage_path)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
+@router.post("/{offer_id}/send")
+def send_offer_letter_email(
+    offer_id: str,
+    req: SendOfferEmailRequest,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Generates PDF if needed, sends the offer letter via Resend with attachment, and logs history."""
+    _require_offers_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    offer_res = supabase.table("offers").select("*").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not offer_res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+    offer = offer_res.data[0]
+    if not user.is_admin and not user.can_access_client(offer["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+
+    if offer.get("offer_status") in ("rejected", "expired", "cancelled"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot send an offer with status '{offer.get('offer_status')}'.",
+        )
+
+    ctx = _fetch_offer_context_record(supabase, t_id, offer)
+    recipient = (req.recipient_email or ctx.get("candidate_email") or "").strip()
+    if not recipient or "@" not in recipient:
+        raise HTTPException(
+            status_code=400,
+            detail="A valid recipient email address is required to send the offer letter.",
+        )
+
+    # Ensure latest generated PDF exists and fetch bytes
+    doc_res = supabase.table("offer_documents")\
+        .select("*")\
+        .eq("tenant_id", t_id)\
+        .eq("offer_id", offer_id)\
+        .eq("file_type", "generated_pdf")\
+        .order("created_at", desc=True)\
+        .limit(1)\
+        .execute()
+
+    if doc_res.data:
+        storage_path = doc_res.data[0]["storage_path"]
+        filename = storage_path.split("/")[-1] or _safe_pdf_filename(ctx["candidate_name"], offer_id)
+        try:
+            pdf_bytes = supabase.storage.from_(OFFER_STORAGE_BUCKET).download(storage_path)
+        except Exception:
+            pdf_result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
+            pdf_bytes = pdf_result["pdf_bytes"]
+            filename = pdf_result["filename"]
+    else:
+        pdf_result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
+        pdf_bytes = pdf_result["pdf_bytes"]
+        filename = pdf_result["filename"]
+
+    fmt_ctx = build_offer_context(ctx)
+    email_result = EmailService.send_offer_email(
+        to_email=recipient,
+        candidate_name=ctx["candidate_name"],
+        designation=ctx["designation"],
+        client_name=ctx["client_name"],
+        site_name=ctx["site_name"],
+        organization_name=ctx["organization_name"],
+        joining_date=fmt_ctx["joining_date"],
+        valid_until=fmt_ctx["valid_until"],
+        gross_salary_monthly=fmt_ctx["gross_salary_monthly"],
+        ctc_annual=fmt_ctx["ctc_annual"],
+        pdf_bytes=pdf_bytes,
+        pdf_filename=filename,
+        custom_subject=req.subject,
+        custom_message=req.message,
+    )
+
+    try:
+        supabase.table("offer_email_logs").insert({
+            "tenant_id": t_id,
+            "offer_id": offer_id,
+            "recipient_email": recipient,
+            "subject": email_result["subject"],
+            "provider": "resend",
+            "provider_message_id": email_result.get("provider_message_id"),
+            "delivery_status": email_result["delivery_status"],
+            "error_message": email_result.get("error"),
+            "sent_by": _changed_by_id(user),
+        }).execute()
+    except Exception as log_err:
+        print(f"Warning: could not write to offer_email_logs (run Migration 07 if missing): {log_err}")
+
+    if not email_result["success"]:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=email_result.get("error") or "Failed to send offer email.",
+        )
+
+    old_status = offer.get("offer_status")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    supabase.table("offers").update({
+        "offer_status": "sent",
+        "updated_at": now_iso,
+    }).eq("id", offer_id).execute()
+
+    _record_offer_status_history(
+        supabase,
+        t_id,
+        offer_id,
+        old_status,
+        "sent",
+        f"Offer email dispatched to {recipient} ({email_result['delivery_status']})",
+        user,
+    )
+
+    _sync_application_stage(
+        supabase,
+        t_id,
+        offer["application_id"],
+        "offered",
+        "active",
+        f"Offer letter sent to {recipient}",
+        user,
+    )
+
+    return {
+        "status": "success",
+        "offer_status": "sent",
+        "delivery": email_result,
+    }
+
+
+@router.patch("/{offer_id}/status")
+def update_offer_status(
+    offer_id: str,
+    req: OfferStatusUpdateRequest,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Updates an offer status (accepted, rejected, expired, cancelled, etc.) and records audit history."""
+    _require_offers_access(user)
+    target_status = (req.offer_status or "").strip().lower()
+    if target_status not in VALID_OFFER_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid offer status '{req.offer_status}'. Allowed: {sorted(VALID_OFFER_STATUSES)}",
+        )
+
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    res = supabase.table("offers").select("*").eq("tenant_id", t_id).eq("id", offer_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Offer not found.")
+    offer = res.data[0]
+
+    if not user.is_admin and not user.can_access_client(offer["client_id"]):
+        raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
+
+    old_status = offer.get("offer_status")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    supabase.table("offers").update({
+        "offer_status": target_status,
+        "updated_at": now_iso,
+    }).eq("id", offer_id).execute()
+
+    reason = (req.reason or "").strip() or f"Status changed from '{old_status}' to '{target_status}'"
+    _record_offer_status_history(supabase, t_id, offer_id, old_status, target_status, reason, user)
+
+    if target_status == "accepted":
+        _sync_application_stage(
+            supabase,
+            t_id,
+            offer["application_id"],
+            "onboarding",
+            "active",
+            f"Offer accepted ({reason})",
+            user,
+        )
+    elif target_status == "rejected":
+        _sync_application_stage(
+            supabase,
+            t_id,
+            offer["application_id"],
+            "rejected",
+            "rejected",
+            f"Offer rejected ({reason})",
+            user,
+        )
+    elif target_status == "sent":
+        _sync_application_stage(
+            supabase,
+            t_id,
+            offer["application_id"],
+            "offered",
+            "active",
+            f"Offer marked sent ({reason})",
+            user,
+        )
+
+    return {
+        "status": "success",
+        "offer_id": offer_id,
+        "from_status": old_status,
+        "offer_status": target_status,
+    }

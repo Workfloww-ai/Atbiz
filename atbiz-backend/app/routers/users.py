@@ -16,12 +16,61 @@ from app.services.email_service import EmailService
 router = APIRouter(prefix="/api/users", tags=["User Management & Auth"])
 
 
+TIER_TO_ROLE_NAME = {
+    "developer": "Developer",
+    "tenant_super_admin": "Tenant Super Admin",
+    "tenant_admin": "Tenant Admin",
+    "tenant_user": "User",
+}
+
+
+def _validate_tier_assignment(caller: AuthUser, target_tier: str) -> None:
+    """Enforces the 4-tier hierarchy for user creation and permission updates."""
+    if target_tier not in TIER_TO_ROLE_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid account_tier '{target_tier}'."
+        )
+    if target_tier == "developer" and not caller.is_developer:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Developers can assign the Developer role."
+        )
+    if not caller.is_super_admin and target_tier != "tenant_user":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admins can only add or manage standard Team Members."
+        )
+
+
+def _resolve_canonical_role_id(
+    supabase: Any,
+    account_tier: str,
+    tenant_id: Optional[str]
+) -> Optional[str]:
+    """Looks up one of the 4 canonical roles in public.roles without creating custom role rows."""
+    canonical_name = TIER_TO_ROLE_NAME.get(account_tier, "User")
+    try:
+        query = supabase.table("roles").select("id").eq("name", canonical_name)
+        if account_tier == "developer" or not tenant_id:
+            query = query.is_("tenant_id", "null")
+        else:
+            query = query.eq("tenant_id", tenant_id)
+        res = query.limit(1).execute()
+        if res.data:
+            return res.data[0]["id"]
+    except Exception as e:
+        print(f"Canonical role lookup warning: {e}")
+    return None
+
+
 class InviteUserRequest(BaseModel):
     email: str
     full_name: str
     phone: Optional[str] = None
-    account_tier: str = "tenant_user"  # 'tenant_admin' or 'tenant_user'
+    account_tier: str = "tenant_user"  # 'developer', 'tenant_super_admin', 'tenant_admin', 'tenant_user'
     role_name: Optional[str] = "Team Member"
+    designation: Optional[str] = None
     client_ids: List[str] = []
     site_ids: List[str] = []
     modules: List[str] = ["resume_desk"]
@@ -35,9 +84,16 @@ class ChangePasswordRequest(BaseModel):
 class UpdateUserPermissionsRequest(BaseModel):
     account_tier: Optional[str] = None
     role_name: Optional[str] = None
+    designation: Optional[str] = None
     client_ids: Optional[List[str]] = None
     site_ids: Optional[List[str]] = None
     modules: Optional[List[str]] = None
+
+
+class CreateTenantRequest(BaseModel):
+    name: str
+    slug: str
+    billing_tier: str = "standard"
 
 
 def generate_temp_password(length: int = 12) -> str:
@@ -78,7 +134,7 @@ def list_tenant_users(
         target_tenant = tenant_id
 
     query = supabase.table("profiles").select(
-        "id, email, full_name, phone, account_tier, tenant_id, primary_role_id, status, must_change_password, created_at, roles(name), tenants(name)"
+        "id, email, full_name, phone, account_tier, tenant_id, primary_role_id, designation, status, must_change_password, created_at, roles(name), tenants(name)"
     )
     if target_tenant:
         query = query.eq("tenant_id", target_tenant)
@@ -112,7 +168,9 @@ def list_tenant_users(
         uid = p["id"]
         role_obj = p.get("roles") or {}
         tenant_obj = p.get("tenants") or {}
-        p["role_name"] = role_obj.get("name") or None
+        designation = p.get("designation") or role_obj.get("name") or None
+        p["designation"] = designation
+        p["role_name"] = designation
         p["tenant_name"] = tenant_obj.get("name") or None
         p["assigned_clients"] = client_assigns.get(uid, [])
         p["assigned_modules"] = module_assigns.get(uid, [])
@@ -152,12 +210,11 @@ def invite_user(
             detail="A valid tenant_id is required to provision a user."
         )
 
-    # Permission check: Tenant Admins cannot create Super Admins or Developers
-    if not user.is_super_admin and req.account_tier in ("tenant_super_admin", "developer"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Tenant Admins can only invite Standard Users or fellow Admins."
-        )
+    # Permission check: enforce 4-tier hierarchy
+    _validate_tier_assignment(user, req.account_tier)
+
+    # Determine designation (stored on profiles.designation)
+    designation = (req.designation or req.role_name or "").strip() or None
 
     # 1. Generate secure temporary password
     temp_password = generate_temp_password(12)
@@ -189,25 +246,10 @@ def invite_user(
             detail=f"Failed to create user account: {err_msg}"
         )
 
-    # 3. Lookup or create primary_role_id if role_name provided
-    role_id = None
-    if req.role_name and target_tenant_id:
-        try:
-            r_res = supabase.table("roles").select("id").eq("tenant_id", target_tenant_id).eq("name", req.role_name).execute()
-            if r_res.data:
-                role_id = r_res.data[0]["id"]
-            else:
-                ins = supabase.table("roles").insert({
-                    "tenant_id": target_tenant_id,
-                    "name": req.role_name,
-                    "description": f"Role for {req.role_name}"
-                }).execute()
-                if ins.data:
-                    role_id = ins.data[0]["id"]
-        except Exception as e:
-            print(f"Role lookup warning: {e}")
+    # 3. Resolve canonical primary_role_id (one of the 4 fixed roles)
+    role_id = _resolve_canonical_role_id(supabase, req.account_tier, target_tenant_id)
 
-    # 4. Ensure profile in public.profiles with must_change_password = True
+    # 4. Ensure profile in public.profiles with designation & must_change_password = True
     try:
         supabase.table("profiles").upsert({
             "id": new_user_id,
@@ -217,6 +259,7 @@ def invite_user(
             "phone": req.phone or "",
             "account_tier": req.account_tier,
             "primary_role_id": role_id,
+            "designation": designation,
             "must_change_password": True,
             "status": "active"
         }).execute()
@@ -388,6 +431,48 @@ def list_all_tenants(user: AuthUser = Depends(get_current_user)):
         }
 
 
+@router.post("/tenants")
+def create_tenant(
+    req: CreateTenantRequest,
+    user: AuthUser = Depends(require_developer)
+):
+    """Creates a new tenant organization and seeds its 3 tenant-level canonical roles. Developer only."""
+    supabase = get_supabase()
+    clean_slug = req.slug.strip().lower()
+    if not clean_slug or not req.name.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tenant name and slug are required."
+        )
+
+    try:
+        res = supabase.rpc("create_tenant_with_roles", {
+            "p_name": req.name.strip(),
+            "p_slug": clean_slug,
+            "p_billing_tier": req.billing_tier,
+        }).execute()
+    except Exception as e:
+        err_msg = str(e)
+        if "unique" in err_msg.lower() or "duplicate" in err_msg.lower():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A tenant with slug '{clean_slug}' already exists."
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create tenant: {err_msg}"
+        )
+
+    if not res.data:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create tenant."
+        )
+
+    tenant = res.data[0] if isinstance(res.data, list) else res.data
+    return {"status": "success", "tenant": tenant}
+
+
 @router.patch("/{target_user_id}/permissions")
 def update_user_permissions(
     target_user_id: str,
@@ -417,33 +502,23 @@ def update_user_permissions(
             detail="Cannot modify users from another tenant."
         )
 
-    # Permission check: Tenant Admins cannot grant developer or super_admin tiers
-    if req.account_tier in ("developer", "tenant_super_admin") and not user.is_super_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only Super Admins or Developers can grant privileged administrative tiers."
-        )
+    # Permission check: enforce 4-tier hierarchy against both existing and requested tiers
+    existing_tier = target_prof.get("account_tier") or "tenant_user"
+    _validate_tier_assignment(user, existing_tier)
+    if req.account_tier:
+        _validate_tier_assignment(user, req.account_tier)
 
     # 2. Update profiles table
-    profile_updates = {}
+    profile_updates: Dict[str, Any] = {}
     if req.account_tier:
         profile_updates["account_tier"] = req.account_tier
-    if req.role_name is not None:
-        if req.role_name and target_tenant_id:
-            try:
-                r_res = supabase.table("roles").select("id").eq("tenant_id", target_tenant_id).eq("name", req.role_name).execute()
-                if r_res.data:
-                    profile_updates["primary_role_id"] = r_res.data[0]["id"]
-                else:
-                    ins = supabase.table("roles").insert({
-                        "tenant_id": target_tenant_id,
-                        "name": req.role_name,
-                        "description": f"Role for {req.role_name}"
-                    }).execute()
-                    if ins.data:
-                        profile_updates["primary_role_id"] = ins.data[0]["id"]
-            except Exception as e:
-                print(f"Role update warning: {e}")
+        canonical_role_id = _resolve_canonical_role_id(supabase, req.account_tier, target_tenant_id)
+        if canonical_role_id:
+            profile_updates["primary_role_id"] = canonical_role_id
+
+    designation_input = req.designation if req.designation is not None else req.role_name
+    if designation_input is not None:
+        profile_updates["designation"] = designation_input.strip() or None
 
     if profile_updates:
         supabase.table("profiles").update(profile_updates).eq("id", target_user_id).execute()
