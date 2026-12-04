@@ -268,7 +268,14 @@ def invite_user(
             "status": "active"
         }).execute()
     except Exception as e:
-        print(f"Warning: Failed to update profile attributes: {e}")
+        try:
+            supabase.auth.admin.delete_user(new_user_id)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to provision user profile: {str(e)}"
+        )
 
     # 4. Save Client Assignments
     if req.client_ids:
