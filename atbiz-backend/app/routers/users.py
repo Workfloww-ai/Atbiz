@@ -502,7 +502,9 @@ def update_user_permissions(
             detail="Cannot modify users from another tenant."
         )
 
-    # Permission check: enforce 4-tier hierarchy
+    # Permission check: enforce 4-tier hierarchy against both existing and requested tiers
+    existing_tier = target_prof.get("account_tier") or "tenant_user"
+    _validate_tier_assignment(user, existing_tier)
     if req.account_tier:
         _validate_tier_assignment(user, req.account_tier)
 

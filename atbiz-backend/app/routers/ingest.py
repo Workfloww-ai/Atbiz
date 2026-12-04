@@ -12,18 +12,40 @@ from app.dependencies.auth import AuthUser, get_current_user, require_admin, req
 router = APIRouter(prefix="/api/ingest", tags=["Ingest"])
 
 
-def _resolve_authorized_drive_root(user: AuthUser, requested_root_folder_id: Optional[str]) -> Optional[str]:
-    """Allow root_folder_id overrides only for platform developers; tenant admins use the configured root."""
-    configured_root = (settings.GOOGLE_DRIVE_ROOT_FOLDER_ID or "").strip() or None
+def _resolve_authorized_drive_root(
+    supabase,
+    t_id: str,
+    user: AuthUser,
+    requested_root_folder_id: Optional[str],
+) -> str:
+    """Resolve the destination tenant's configured Drive root and reject unauthorized or unconfigured roots."""
+    tenant_settings: dict = {}
+    try:
+        t_res = supabase.table("tenants").select("settings").eq("id", t_id).execute()
+        if t_res.data:
+            tenant_settings = t_res.data[0].get("settings") or {}
+    except Exception:
+        tenant_settings = {}
+
+    configured_root = (tenant_settings.get("drive_root_folder_id") or "").strip() or None
+    if not configured_root and t_id == settings.DEFAULT_TENANT_ID:
+        configured_root = (settings.GOOGLE_DRIVE_ROOT_FOLDER_ID or "").strip() or None
+
     requested = (requested_root_folder_id or "").strip() or None
-    if not requested:
-        return configured_root
-    if user.is_developer or (configured_root and requested == configured_root):
-        return requested
-    raise HTTPException(
-        status_code=403,
-        detail="Access denied: root_folder_id override requires developer privileges.",
-    )
+    if requested:
+        if user.is_developer or (configured_root and requested == configured_root):
+            return requested
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: root_folder_id override requires developer privileges.",
+        )
+
+    if not configured_root:
+        raise HTTPException(
+            status_code=400,
+            detail="No Google Drive root folder is configured for this tenant.",
+        )
+    return configured_root
 
 @router.get("/status")
 def get_sync_status(
@@ -145,7 +167,7 @@ def trigger_sync(
     Pass force=True to unlock/expire any stuck sync run.
     """
     t_id = resolve_tenant_id(user, tenant_id)
-    effective_root_folder_id = _resolve_authorized_drive_root(user, root_folder_id)
+    effective_root_folder_id = _resolve_authorized_drive_root(get_supabase(), t_id, user, root_folder_id)
     stale_mins = 0 if force else 10
     run_id = scheduler._acquire_db_lock(triggered_by="manual", stale_minutes=stale_mins)
     if not run_id:
@@ -274,7 +296,7 @@ def initialize_drive_folders(
     (Client -> Site -> Role) for all records in the database if they don't already exist.
     """
     t_id = resolve_tenant_id(user, tenant_id)
-    effective_root_folder_id = _resolve_authorized_drive_root(user, root_folder_id)
+    effective_root_folder_id = _resolve_authorized_drive_root(get_supabase(), t_id, user, root_folder_id)
     service = IngestionService(tenant_id=t_id)
     try:
         result = service.provision_drive_folders(effective_root_folder_id)

@@ -679,9 +679,13 @@ def update_candidate_status(
     if not app_res.data:
         raise HTTPException(status_code=404, detail="Application not found for candidate")
 
-    app = app_res.data[0]
-    if not user.is_admin and not user.can_access_site(app.get("site_id"), app.get("client_id")):
-        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
+    authorized_apps = _filter_authorized_applications(app_res.data, user)
+    if len(authorized_apps) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Multiple applications found for candidate; application_id is required.",
+        )
+    app = authorized_apps[0]
 
     old_stage = app["stage"]
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -733,13 +737,20 @@ def _fetch_enriched_history_for_apps(supabase, t_id: str, app_ids: List[str]) ->
     """Fetch and enrich all status history entries for the given application IDs."""
     if not app_ids:
         return []
-    hist_res = supabase.table("application_status_history")\
-        .select("id, application_id, from_stage, to_stage, changed_by, remarks, created_at")\
-        .eq("tenant_id", t_id)\
-        .in_("application_id", app_ids)\
-        .order("created_at", desc=True)\
-        .execute()
-    return _enrich_status_history(supabase, hist_res.data or [])
+    all_rows: List[Dict[str, Any]] = []
+    for i in range(0, len(app_ids), _IN_FILTER_CHUNK_SIZE):
+        chunk = app_ids[i : i + _IN_FILTER_CHUNK_SIZE]
+        rows = _fetch_all_rows(
+            lambda c=chunk: supabase.table("application_status_history")
+                .select("id, application_id, from_stage, to_stage, changed_by, remarks, created_at")
+                .eq("tenant_id", t_id)
+                .in_("application_id", c)
+                .order("created_at", desc=True)
+                .order("id", desc=True)
+        )
+        all_rows.extend(rows)
+    all_rows.sort(key=lambda r: (r.get("created_at") or "", r.get("id") or ""), reverse=True)
+    return _enrich_status_history(supabase, all_rows)
 
 
 @router.get("/{candidate_id}/status-history")

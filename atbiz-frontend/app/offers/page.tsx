@@ -1671,7 +1671,7 @@ export default function OffersPage() {
                               type="checkbox"
                               checked={isSelected}
                               onChange={() => toggleSelectOffer(o.id)}
-                              aria-label={`Select offer for ${o.candidate_name}`}
+                              aria-label={["Select offer for", o.candidate_name].join(" ")}
                               className="w-3.5 h-3.5 rounded border-slate-300 accent-slate-900 cursor-pointer align-middle"
                             />
                           </td>
