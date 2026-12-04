@@ -1276,7 +1276,7 @@ export default function ResumeDeskDashboard() {
   }
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 w-full bg-[#f8fafc] text-slate-800 font-sans overflow-hidden">
+    <div className="flex flex-col h-[calc(100vh-33px)] w-full bg-[#f8fafc] text-slate-800 font-sans overflow-hidden">
       <AppHeader
         activeNav={activeTab === "Pipeline" ? "pipeline" : "resume_desk"}
         onSelectResumeDeskTab={(tab) => setActiveTab(tab)}

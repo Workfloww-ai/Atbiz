@@ -131,10 +131,12 @@ def list_tenant_users(
     Developer accounts can query any tenant; Tenant Admins can only query their own.
     """
     supabase = get_supabase()
-    target_tenant = user.tenant_id
-
-    if user.is_developer and tenant_id:
+    # Developers see all users across all tenants (and developer accounts with tenant_id IS NULL)
+    # unless they explicitly filter by ?tenant_id=...
+    if user.is_developer:
         target_tenant = tenant_id
+    else:
+        target_tenant = user.tenant_id
 
     query = supabase.table("profiles").select(
         "id, email, full_name, phone, account_tier, tenant_id, primary_role_id, designation, status, must_change_password, created_at, roles(name), tenants(name)"
