@@ -1,10 +1,12 @@
+import os
+from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form
 from typing import Optional
 from datetime import datetime
 from app.services.ingestion_service import IngestionService
 from app.services.scheduler import scheduler
 from app.database import get_supabase
-from app.dependencies.auth import AuthUser, get_current_user, require_admin, resolve_tenant_id
+from app.dependencies.auth import AuthUser, get_current_user, require_admin, require_developer, resolve_tenant_id
 
 router = APIRouter(prefix="/api/ingest", tags=["Ingest"])
 
@@ -172,16 +174,29 @@ def list_sync_runs(
 def trigger_local_sync(
     local_path: str,
     tenant_id: Optional[str] = None,
-    user: AuthUser = Depends(require_admin),
+    user: AuthUser = Depends(require_developer),
 ):
     """
     Test resume ingestion from a local folder structured as:
     local_path / Client / Site / Role / resume.pdf
     """
+    if os.getenv("ENVIRONMENT", "").strip().lower() != "local":
+        raise HTTPException(status_code=404, detail="Not found")
+
+    import_root = os.getenv("LOCAL_IMPORT_DIR", "").strip()
+    if not import_root:
+        raise HTTPException(status_code=403, detail="LOCAL_IMPORT_DIR is not configured")
+
+    base_dir = Path(import_root).resolve()
+    candidate_path = Path(local_path)
+    target_dir = (base_dir / candidate_path).resolve() if not candidate_path.is_absolute() else candidate_path.resolve()
+    if not target_dir.is_relative_to(base_dir):
+        raise HTTPException(status_code=400, detail="local_path must be inside LOCAL_IMPORT_DIR")
+
     t_id = resolve_tenant_id(user, tenant_id)
     service = IngestionService(tenant_id=t_id)
     try:
-        stats = service.run_local_sync(local_path)
+        stats = service.run_local_sync(str(target_dir))
         return {
             "status": "completed",
             "stats": stats
@@ -247,13 +262,15 @@ def list_drive_change_events(
     limit: int = 20,
     only_unacked: bool = True,
     tenant_id: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
+    user: AuthUser = Depends(require_admin),
 ):
     """Returns recent Drive change events (added, edited, deleted) for dashboard flagging."""
     t_id = resolve_tenant_id(user, tenant_id)
     sb = get_supabase()
     try:
-        q = sb.table("drive_change_events").select("*").eq("tenant_id", t_id)
+        q = sb.table("drive_change_events").select(
+            "id, event_type, candidate_id, drive_file_id, file_name, folder_path, previous_path, client_name, site_name, role_name, acknowledged, created_at"
+        ).eq("tenant_id", t_id)
         if only_unacked:
             q = q.eq("acknowledged", False)
         res = q.order("created_at", desc=True).limit(limit).execute()
@@ -265,7 +282,7 @@ def list_drive_change_events(
 @router.post("/changes/ack")
 def acknowledge_drive_change_events(
     tenant_id: Optional[str] = None,
-    user: AuthUser = Depends(get_current_user),
+    user: AuthUser = Depends(require_admin),
 ):
     """Marks unacknowledged Drive change events as acknowledged."""
     t_id = resolve_tenant_id(user, tenant_id)
