@@ -26,10 +26,7 @@ BEGIN
     IF v_tier = 'developer' THEN
         v_tenant_id := NULL;
     ELSE
-        v_tenant_id := NULLIF(
-            BTRIM(COALESCE(new.raw_app_meta_data->>'tenant_id', new.raw_user_meta_data->>'tenant_id')),
-            ''
-        )::UUID;
+        v_tenant_id := NULLIF(BTRIM(new.raw_app_meta_data->>'tenant_id'), '')::UUID;
         IF v_tenant_id IS NULL THEN
             RAISE EXCEPTION 'A valid tenant_id is required to register a non-developer user account.';
         END IF;
