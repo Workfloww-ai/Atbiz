@@ -446,11 +446,10 @@ def create_tenant(
         )
 
     try:
-        res = supabase.table("tenants").insert({
-            "name": req.name.strip(),
-            "slug": clean_slug,
-            "billing_tier": req.billing_tier,
-            "status": "active"
+        res = supabase.rpc("create_tenant_with_roles", {
+            "p_name": req.name.strip(),
+            "p_slug": clean_slug,
+            "p_billing_tier": req.billing_tier,
         }).execute()
     except Exception as e:
         err_msg = str(e)
@@ -470,17 +469,7 @@ def create_tenant(
             detail="Failed to create tenant."
         )
 
-    tenant = res.data[0]
-    role_rows = [
-        {"tenant_id": tenant["id"], "name": "Tenant Super Admin", "description": "Full control over the tenant organization and its members", "is_system_default": True},
-        {"tenant_id": tenant["id"], "name": "Tenant Admin", "description": "Operational management of team users within the tenant", "is_system_default": True},
-        {"tenant_id": tenant["id"], "name": "User", "description": "Standard team member with access only to allotted tabs and clients", "is_system_default": True},
-    ]
-    try:
-        supabase.table("roles").upsert(role_rows, on_conflict="tenant_id, name").execute()
-    except Exception as e:
-        print(f"Warning seeding canonical roles for tenant {tenant['id']}: {e}")
-
+    tenant = res.data[0] if isinstance(res.data, list) else res.data
     return {"status": "success", "tenant": tenant}
 
 

@@ -5,10 +5,25 @@ from typing import Optional
 from datetime import datetime
 from app.services.ingestion_service import IngestionService
 from app.services.scheduler import scheduler
+from app.config import settings
 from app.database import get_supabase
 from app.dependencies.auth import AuthUser, get_current_user, require_admin, require_developer, resolve_tenant_id
 
 router = APIRouter(prefix="/api/ingest", tags=["Ingest"])
+
+
+def _resolve_authorized_drive_root(user: AuthUser, requested_root_folder_id: Optional[str]) -> Optional[str]:
+    """Allow root_folder_id overrides only for platform developers; tenant admins use the configured root."""
+    configured_root = (settings.GOOGLE_DRIVE_ROOT_FOLDER_ID or "").strip() or None
+    requested = (requested_root_folder_id or "").strip() or None
+    if not requested:
+        return configured_root
+    if user.is_developer or (configured_root and requested == configured_root):
+        return requested
+    raise HTTPException(
+        status_code=403,
+        detail="Access denied: root_folder_id override requires developer privileges.",
+    )
 
 @router.get("/status")
 def get_sync_status(
@@ -20,9 +35,17 @@ def get_sync_status(
     and total candidates in database.
     """
     t_id = resolve_tenant_id(user, tenant_id)
-    status = scheduler.get_status()
+    status = {
+        "is_scheduler_active": scheduler.is_running,
+        "sync_interval_hours": 6,
+        "last_synced_at": None,
+        "next_scheduled_sync": None,
+        "seconds_until_next_sync": None,
+        "last_sync_stats": {},
+        "is_syncing": False,
+    }
 
-    # Query live candidate count, duplicates count, and latest ingestion time
+    # Query live candidate count, duplicates count, and tenant-scoped sync_runs
     try:
         sb = get_supabase()
         res = sb.table("candidates").select("id, created_at, extracted_attributes", count="exact").eq("tenant_id", t_id).order("created_at", desc=True).execute()
@@ -43,7 +66,34 @@ def get_sync_status(
                 duplicate_files_count += 1
                 candidates_with_duplicates += 1
 
-        total_scanned = scheduler.last_stats.get("total_scanned") or (total_unique + duplicate_files_count)
+        latest_completed = None
+        try:
+            runs_res = sb.table("sync_runs")\
+                .select("status, completed_at, started_at, total_scanned, newly_ingested, skipped_duplicates, renamed_in_drive, unchanged_files, errors")\
+                .eq("tenant_id", t_id)\
+                .order("started_at", desc=True)\
+                .limit(5)\
+                .execute()
+            runs_data = runs_res.data or []
+            status["is_syncing"] = any(r.get("status") == "running" for r in runs_data)
+            latest_completed = next((r for r in runs_data if r.get("status") == "completed" and r.get("completed_at")), None)
+            if latest_completed:
+                status["last_synced_at"] = latest_completed["completed_at"]
+                status["last_sync_stats"] = {
+                    "total_scanned": latest_completed.get("total_scanned") or 0,
+                    "newly_ingested": latest_completed.get("newly_ingested") or 0,
+                    "skipped_duplicates": latest_completed.get("skipped_duplicates") or 0,
+                    "renamed_in_drive": latest_completed.get("renamed_in_drive") or 0,
+                    "unchanged_files": latest_completed.get("unchanged_files") or 0,
+                }
+        except Exception:
+            pass
+
+        total_scanned = (
+            latest_completed.get("total_scanned")
+            if latest_completed and latest_completed.get("total_scanned")
+            else (total_unique + duplicate_files_count)
+        )
         # Duplicate resumes are the extra copies uploaded beyond unique candidate identities
         duplicates_count = duplicate_files_count if duplicate_files_count > 0 else max(0, total_scanned - total_unique)
 
@@ -53,38 +103,12 @@ def get_sync_status(
         status["candidates_with_duplicates"] = candidates_with_duplicates
         status["last_synced_resumes_count"] = total_scanned
 
-        if not status["last_synced_at"]:
-            try:
-                runs_res = sb.table("sync_runs")\
-                    .select("status, completed_at, started_at, total_scanned, newly_ingested, skipped_duplicates, renamed_in_drive, unchanged_files, errors")\
-                    .eq("tenant_id", t_id)\
-                    .order("started_at", desc=True)\
-                    .limit(5)\
-                    .execute()
-                runs_data = runs_res.data or []
-                latest_completed = next((r for r in runs_data if r.get("status") == "completed" and r.get("completed_at")), None)
-                if latest_completed:
-                    status["last_synced_at"] = latest_completed["completed_at"]
-                    if not status["last_sync_stats"]:
-                        status["last_sync_stats"] = {
-                            "total_scanned": latest_completed.get("total_scanned") or 0,
-                            "newly_ingested": latest_completed.get("newly_ingested") or 0,
-                            "skipped_duplicates": latest_completed.get("skipped_duplicates") or 0,
-                            "renamed_in_drive": latest_completed.get("renamed_in_drive") or 0,
-                            "unchanged_files": latest_completed.get("unchanged_files") or 0,
-                        }
-                    if latest_completed.get("total_scanned"):
-                        status["total_scanned"] = latest_completed["total_scanned"]
-                        status["last_synced_resumes_count"] = latest_completed["total_scanned"]
-            except Exception:
-                pass
-
         if not status["last_synced_at"] and cands_data:
             latest_cand_time = cands_data[0].get("created_at")
             if latest_cand_time:
                 status["last_synced_at"] = latest_cand_time
 
-        if status["last_synced_at"] and not status.get("next_scheduled_sync"):
+        if status["last_synced_at"]:
             try:
                 from datetime import timedelta
                 dt = datetime.fromisoformat(str(status["last_synced_at"]).replace("Z", "+00:00"))
@@ -121,6 +145,7 @@ def trigger_sync(
     Pass force=True to unlock/expire any stuck sync run.
     """
     t_id = resolve_tenant_id(user, tenant_id)
+    effective_root_folder_id = _resolve_authorized_drive_root(user, root_folder_id)
     stale_mins = 0 if force else 10
     run_id = scheduler._acquire_db_lock(triggered_by="manual", stale_minutes=stale_mins)
     if not run_id:
@@ -136,7 +161,7 @@ def trigger_sync(
         sync_status = "completed"
         try:
             stats = service.run_gdrive_sync_delta_first(
-                root_folder_id=root_folder_id,
+                root_folder_id=effective_root_folder_id,
                 force_full=force_full,
             )
             scheduler.last_synced_at = datetime.utcnow()
@@ -249,9 +274,10 @@ def initialize_drive_folders(
     (Client -> Site -> Role) for all records in the database if they don't already exist.
     """
     t_id = resolve_tenant_id(user, tenant_id)
+    effective_root_folder_id = _resolve_authorized_drive_root(user, root_folder_id)
     service = IngestionService(tenant_id=t_id)
     try:
-        result = service.provision_drive_folders(root_folder_id)
+        result = service.provision_drive_folders(effective_root_folder_id)
         return result
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))

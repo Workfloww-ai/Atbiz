@@ -73,23 +73,59 @@ def _format_stage_display(stage: Optional[str]) -> Optional[str]:
     return STAGE_TO_DISPLAY.get(stage, stage)
 
 
+_SUPABASE_BATCH_SIZE = 1000
+_IN_FILTER_CHUNK_SIZE = 200
+
+
+def _fetch_all_rows(build_query, batch_size: int = _SUPABASE_BATCH_SIZE) -> List[Dict[str, Any]]:
+    """Fetch all rows across Supabase/PostgREST row-cap pages using deterministic range pagination."""
+    all_rows: List[Dict[str, Any]] = []
+    offset = 0
+    while True:
+        res = build_query().range(offset, offset + batch_size - 1).execute()
+        batch = res.data or []
+        all_rows.extend(batch)
+        if len(batch) < batch_size:
+            break
+        offset += batch_size
+    return all_rows
+
+
+def _apply_user_scope_to_app_query(app_query, user: AuthUser):
+    """Push non-admin client/site assignment filters to the database query."""
+    if user.is_admin:
+        return app_query
+    if user.assigned_client_ids and user.assigned_site_ids:
+        c_list = ",".join(user.assigned_client_ids)
+        s_list = ",".join(user.assigned_site_ids)
+        return app_query.or_(f"client_id.in.({c_list}),site_id.in.({s_list})")
+    if user.assigned_client_ids:
+        return app_query.in_("client_id", user.assigned_client_ids)
+    if user.assigned_site_ids:
+        return app_query.in_("site_id", user.assigned_site_ids)
+    return app_query
+
+
 def _fetch_latest_screening_cycles(supabase, t_id: str, app_ids: List[str]) -> Dict[str, Dict[str, Any]]:
     """Fetch the latest non-deleted screening cycle per application ID."""
     cycles_map: Dict[str, Dict[str, Any]] = {}
     if not app_ids:
         return cycles_map
     try:
-        cycles_res = supabase.table("screening_cycles")\
-            .select("id, application_id, status, cycle_number, created_at")\
-            .eq("tenant_id", t_id)\
-            .in_("application_id", app_ids)\
-            .is_("deleted_at", "null")\
-            .order("created_at", desc=True)\
-            .execute()
-        for cy in (cycles_res.data or []):
-            aid = cy.get("application_id")
-            if aid and aid not in cycles_map:
-                cycles_map[aid] = cy
+        for i in range(0, len(app_ids), _IN_FILTER_CHUNK_SIZE):
+            chunk = app_ids[i : i + _IN_FILTER_CHUNK_SIZE]
+            rows = _fetch_all_rows(
+                lambda c=chunk: supabase.table("screening_cycles")
+                    .select("id, application_id, status, cycle_number, created_at")
+                    .eq("tenant_id", t_id)
+                    .in_("application_id", c)
+                    .is_("deleted_at", "null")
+                    .order("created_at", desc=True)
+            )
+            for cy in rows:
+                aid = cy.get("application_id")
+                if aid and aid not in cycles_map:
+                    cycles_map[aid] = cy
     except Exception:
         pass
     return cycles_map
@@ -126,8 +162,10 @@ def _application_matches_status(
     stage = app.get("stage") or "applied"
     cycle_status = cycle.get("status") if cycle else None
     display_status, _ = _compute_display_status_and_badge(stage, cycle_status)
+    stage_display = STAGE_TO_DISPLAY.get(stage, "")
     return (
         display_status.lower() == req
+        or stage_display.lower() == req
         or stage.lower() == req
         or (app.get("status") or "").lower() == req
     )
@@ -397,14 +435,18 @@ def list_candidates(
 
     # If site_id, client_id, status, or non-admin scoping is active, join through applications
     if site_id or client_id or has_status_filter or not user.is_admin:
-        app_query = supabase.table("applications").select("id, candidate_id, client_id, site_id, stage, status").eq("tenant_id", t_id)
-        if site_id:
-            app_query = app_query.eq("site_id", site_id)
-        if client_id:
-            app_query = app_query.eq("client_id", client_id)
+        def _build_elig_app_query():
+            q = supabase.table("applications")\
+                .select("id, candidate_id, client_id, site_id, stage, status")\
+                .eq("tenant_id", t_id)\
+                .order("id")
+            if site_id:
+                q = q.eq("site_id", site_id)
+            if client_id:
+                q = q.eq("client_id", client_id)
+            return _apply_user_scope_to_app_query(q, user)
 
-        app_res = app_query.execute()
-        app_rows = app_res.data or []
+        app_rows = _fetch_all_rows(_build_elig_app_query)
         if not user.is_admin:
             app_rows = [
                 row for row in app_rows
