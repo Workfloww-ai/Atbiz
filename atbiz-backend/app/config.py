@@ -53,6 +53,7 @@ class Settings:
     MAX_SCREENING_ATTEMPTS = int(os.getenv("MAX_SCREENING_ATTEMPTS", "3"))
 
     # Analytics Sync & Screening Report Configuration
+    ANALYTICS_SYNC_ENABLED = os.getenv("ANALYTICS_SYNC_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
     ANALYTICS_SYNC_INTERVAL_MINUTES = int(os.getenv("ANALYTICS_SYNC_INTERVAL_MINUTES", "10"))
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")

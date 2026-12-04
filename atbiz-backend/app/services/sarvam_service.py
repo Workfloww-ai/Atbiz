@@ -61,8 +61,8 @@ class SarvamService:
         self.webhook_secret = webhook_secret if webhook_secret is not None else getattr(settings, "SARVAM_WEBHOOK_SECRET", "")
         self.signing_secret = signing_secret if signing_secret is not None else getattr(settings, "SARVAM_SIGNING_SECRET", "")
         self.webhook_token = webhook_token if webhook_token is not None else getattr(settings, "SARVAM_WEBHOOK_TOKEN", "")
-        raw_mode = webhook_auth_mode if webhook_auth_mode is not None else getattr(settings, "SARVAM_WEBHOOK_AUTH_MODE", "signed")
-        self.webhook_auth_mode = (raw_mode or "signed").strip().lower()
+        raw_mode = webhook_auth_mode if webhook_auth_mode is not None else getattr(settings, "SARVAM_WEBHOOK_AUTH_MODE", "inline_token")
+        self.webhook_auth_mode = (raw_mode or "inline_token").strip().lower()
         self.base_url = (base_url or getattr(settings, "SARVAM_BASE_URL", "https://apps.sarvam.ai")).rstrip("/")
         self.app_id = getattr(settings, "SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
 
@@ -628,24 +628,30 @@ class SarvamService:
         now: Optional[float] = None
     ) -> bool:
         """
-        Enforces strict signed webhook verification (Sarvam-Signature + Sarvam-Timestamp).
-        Unsigned deliveries (including inline ?token= URLs without HMAC signatures)
-        are rejected unconditionally.
+        Dispatches webhook authentication strictly according to SARVAM_WEBHOOK_AUTH_MODE:
+        - 'signed': enforces Sarvam-Signature + Sarvam-Timestamp HMAC-SHA256 verification.
+        - 'inline_token': enforces ?token= against SARVAM_WEBHOOK_TOKEN (plus optional X-Webhook-Secret).
+        Always fails closed for unknown modes or missing credentials.
         """
-        if self.webhook_auth_mode != "signed":
-            logger.warning(
-                f"Webhook authentication rejected: unsigned/unsupported mode '{self.webhook_auth_mode}' is disabled."
+        if self.webhook_auth_mode == "signed":
+            return self.verify_signed_webhook(
+                raw_body=raw_body,
+                signature=signature,
+                timestamp=timestamp,
+                webhook_secret_header=webhook_secret_header,
+                tolerance_seconds=tolerance_seconds,
+                now=now
             )
-            return False
 
-        return self.verify_signed_webhook(
-            raw_body=raw_body,
-            signature=signature,
-            timestamp=timestamp,
-            webhook_secret_header=webhook_secret_header,
-            tolerance_seconds=tolerance_seconds,
-            now=now
-        )
+        if self.webhook_auth_mode == "inline_token":
+            if not self.verify_inline_webhook_token(inline_token):
+                return False
+            if (self.webhook_secret or "").strip():
+                return self.verify_webhook_secret(webhook_secret_header)
+            return True
+
+        logger.warning(f"Webhook authentication failed: Unsupported SARVAM_WEBHOOK_AUTH_MODE '{self.webhook_auth_mode}'.")
+        return False
 
     def verify_webhook_authenticity(
         self,

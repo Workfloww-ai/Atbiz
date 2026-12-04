@@ -173,10 +173,13 @@ class SyncScheduler:
             await asyncio.sleep(self.INTERVAL_SECONDS)
 
     async def _analytics_loop(self):
+        if not getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
+            return
+
         from app.services.analytics_sync_service import analytics_sync_service
 
         await asyncio.sleep(15)
-        while self.is_running:
+        while self.is_running and getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
             try:
                 await analytics_sync_service.sync_window(
                     tenant_id=settings.DEFAULT_TENANT_ID,
@@ -190,8 +193,9 @@ class SyncScheduler:
     def start(self):
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
-        if self._analytics_task is None or self._analytics_task.done():
-            self._analytics_task = asyncio.create_task(self._analytics_loop())
+        if getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
+            if self._analytics_task is None or self._analytics_task.done():
+                self._analytics_task = asyncio.create_task(self._analytics_loop())
 
     def stop(self):
         self.is_running = False

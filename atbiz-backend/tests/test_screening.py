@@ -1278,25 +1278,40 @@ def test_api_screening_webhook_auth_matrix(route):
 
 
 @pytest.mark.parametrize("route", ["/api/screening/webhooks/sarvam", "/api/webhooks/sarvam"])
-def test_api_screening_webhook_rejects_unsigned_inline_token(route):
-    """Verify unsigned/inline_token deliveries are unconditionally rejected with 401."""
+def test_api_screening_webhook_inline_token_mode(route):
+    """Verify inline_token auth mode across both webhook routes and strict mode isolation."""
     client = TestClient(test_app)
     test_token = "inline_test_token_0123456789abcdef0123456789abcdef"
 
-    # 1. Even if webhook_auth_mode is set to 'inline_token' with a matching token, reject (401)
+    # 1. Missing configured SARVAM_WEBHOOK_TOKEN -> 401 (fails closed)
+    with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
+         patch.object(screening.screening_service.sarvam, "webhook_token", ""), \
+         patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
+        res = client.post(f"{route}?token={test_token}", json={})
+        assert res.status_code == 401
+
+    # 2. Configured inline_token mode: missing/invalid token -> 401, valid token -> 200 (no signature needed)
     with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "inline_token"), \
          patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
          patch.object(screening.screening_service.sarvam, "webhook_secret", ""):
         assert client.post(route, json={}).status_code == 401
-        assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
+        assert client.post(f"{route}?token=wrong_token", json={}).status_code == 401
 
-    # 2. In 'signed' mode, inline ?token= alone is rejected (401)
+        res_ok = client.post(f"{route}?token={test_token}", json={})
+        assert res_ok.status_code == 200
+        assert res_ok.json() == {"status": "ignored", "reason": "missing_user_identifier"}
+
+        # Malformed JSON with valid token -> 400 (passed auth); invalid token -> 401
+        assert client.post(f"{route}?token={test_token}", content=b"{bad-json").status_code == 400
+        assert client.post(f"{route}?token=wrong_token", content=b"{bad-json").status_code == 401
+
+    # 3. Cross-mode isolation: in 'signed' mode, inline ?token= alone is rejected (401)
     with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "signed"), \
          patch.object(screening.screening_service.sarvam, "webhook_token", test_token), \
          patch.object(screening.screening_service.sarvam, "signing_secret", TEST_SIGNING_SECRET):
         assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
 
-    # 3. Unsupported auth mode -> 401 (fails closed)
+    # 4. Unsupported auth mode -> 401 (fails closed)
     with patch.object(screening.screening_service.sarvam, "webhook_auth_mode", "unsigned"), \
          patch.object(screening.screening_service.sarvam, "webhook_token", test_token):
         assert client.post(f"{route}?token={test_token}", json={}).status_code == 401
@@ -2785,6 +2800,40 @@ async def test_webhook_next_action_status_null_marks_failed_and_output_vars_take
     )
     assert res["status"] == "success"
     assert any(u.get("status") == "FAILED" for u in cycle_updates)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_analytics_sync_flag():
+    """Verify Analytics scheduler does not start or run when ANALYTICS_SYNC_ENABLED is false."""
+    from unittest.mock import AsyncMock
+    from app.services.scheduler import SyncScheduler
+
+    sched = SyncScheduler()
+    created_coros = []
+
+    def fake_create_task(coro):
+        created_coros.append(coro)
+        coro.close()
+        task = MagicMock()
+        task.done.return_value = False
+        return task
+
+    with patch("app.services.scheduler.settings.ANALYTICS_SYNC_ENABLED", False), \
+         patch("app.services.scheduler.asyncio.create_task", side_effect=fake_create_task), \
+         patch("app.services.analytics_sync_service.analytics_sync_service.sync_window", new_callable=AsyncMock) as mock_sync:
+        sched.start()
+        assert len(created_coros) == 1
+        assert sched._analytics_task is None
+        await sched._analytics_loop()
+        mock_sync.assert_not_awaited()
+
+    created_coros.clear()
+    sched2 = SyncScheduler()
+    with patch("app.services.scheduler.settings.ANALYTICS_SYNC_ENABLED", True), \
+         patch("app.services.scheduler.asyncio.create_task", side_effect=fake_create_task):
+        sched2.start()
+        assert len(created_coros) == 2
+        assert sched2._analytics_task is not None
 
 
 
