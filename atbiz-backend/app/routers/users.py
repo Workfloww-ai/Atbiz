@@ -1,6 +1,8 @@
+import base64
 import secrets
 import string
-from fastapi import APIRouter, Depends, HTTPException, status, Body
+import uuid
+from fastapi import APIRouter, Depends, HTTPException, status, Body, UploadFile, File
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
 from app.dependencies.auth import (
@@ -94,6 +96,7 @@ class CreateTenantRequest(BaseModel):
     name: str
     slug: str
     billing_tier: str = "standard"
+    logo_url: Optional[str] = None
 
 
 def generate_temp_password(length: int = 12) -> str:
@@ -268,7 +271,14 @@ def invite_user(
             "status": "active"
         }).execute()
     except Exception as e:
-        print(f"Warning: Failed to update profile attributes: {e}")
+        try:
+            supabase.auth.admin.delete_user(new_user_id)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to provision user profile: {str(e)}"
+        )
 
     # 4. Save Client Assignments
     if req.client_ids:
@@ -331,14 +341,17 @@ def invite_user(
         except Exception as e:
             print(f"Warning: Failed to insert module assignments: {e}")
 
-    # 7. Fetch tenant organization name for the welcome email
-    tenant_name = "AT BiZ Workforce Solutions"
-    try:
-        t_resp = supabase.table("tenants").select("name").eq("id", target_tenant_id).execute()
-        if t_resp.data:
-            tenant_name = t_resp.data[0].get("name", tenant_name)
-    except Exception:
-        pass
+    # 7. Fetch tenant organization name only when provisioned under a tenant
+    tenant_name: Optional[str] = None
+    if target_tenant_id:
+        try:
+            t_resp = supabase.table("tenants").select("name").eq("id", target_tenant_id).execute()
+            if t_resp.data:
+                tenant_name = t_resp.data[0].get("name") or None
+        except Exception:
+            pass
+
+    effective_role_name = (req.role_name or "").strip() or TIER_TO_ROLE_NAME.get(req.account_tier, "Team Member")
 
     # 8. Send Welcome Email
     EmailService.send_welcome_email(
@@ -346,7 +359,7 @@ def invite_user(
         full_name=req.full_name,
         temporary_password=temp_password,
         organization_name=tenant_name,
-        role_name=req.role_name or ("Admin" if req.account_tier == "tenant_admin" else "Team Member"),
+        role_name=effective_role_name,
         assigned_modules=req.modules
     )
 
@@ -409,7 +422,18 @@ def list_all_tenants(user: AuthUser = Depends(get_current_user)):
     supabase = get_supabase()
     if user.is_developer:
         try:
-            tenants = supabase.table("tenants").select("id, name, slug, billing_tier, status").execute().data or []
+            raw_tenants = supabase.table("tenants").select("id, name, slug, billing_tier, status, settings").order("created_at").execute().data or []
+            tenants = [
+                {
+                    "id": t["id"],
+                    "name": t["name"],
+                    "slug": t.get("slug"),
+                    "billing_tier": t.get("billing_tier", "standard"),
+                    "status": t.get("status", "active"),
+                    "logo_url": (t.get("settings") or {}).get("logo_url"),
+                }
+                for t in raw_tenants
+            ]
         except Exception:
             tenants = []
         if not tenants:
@@ -419,7 +443,8 @@ def list_all_tenants(user: AuthUser = Depends(get_current_user)):
                     "name": "AT BiZ Workforce Solutions Ltd.",
                     "slug": "atbiz-workforce",
                     "billing_tier": "enterprise",
-                    "status": "active"
+                    "status": "active",
+                    "logo_url": None,
                 }
             ]
         return {"status": "success", "tenants": tenants}
@@ -429,7 +454,8 @@ def list_all_tenants(user: AuthUser = Depends(get_current_user)):
             "tenants": [
                 {
                     "id": user.tenant_id or settings.DEFAULT_TENANT_ID,
-                    "name": user.tenant_name or "AT BiZ Workforce Solutions Ltd."
+                    "name": user.tenant_name or "AT BiZ Workforce Solutions Ltd.",
+                    "logo_url": user.tenant_logo_url,
                 }
             ]
         }
@@ -443,18 +469,22 @@ def create_tenant(
     """Creates a new tenant organization and seeds its 3 tenant-level canonical roles. Developer only."""
     supabase = get_supabase()
     clean_slug = req.slug.strip().lower()
-    if not clean_slug or not req.name.strip():
+    clean_name = req.name.strip()
+    if not clean_slug or not clean_name:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Tenant name and slug are required."
         )
 
+    tenant = None
     try:
         res = supabase.rpc("create_tenant_with_roles", {
-            "p_name": req.name.strip(),
+            "p_name": clean_name,
             "p_slug": clean_slug,
             "p_billing_tier": req.billing_tier,
         }).execute()
+        if res.data:
+            tenant = res.data[0] if isinstance(res.data, list) else res.data
     except Exception as e:
         err_msg = str(e)
         if "unique" in err_msg.lower() or "duplicate" in err_msg.lower():
@@ -462,19 +492,114 @@ def create_tenant(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"A tenant with slug '{clean_slug}' already exists."
             )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create tenant: {err_msg}"
-        )
+        # Fallback if create_tenant_with_roles RPC is not deployed
+        try:
+            t_insert = supabase.table("tenants").insert({
+                "name": clean_name,
+                "slug": clean_slug,
+                "billing_tier": req.billing_tier,
+                "status": "active",
+                "settings": {"logo_url": req.logo_url} if req.logo_url else {},
+            }).execute()
+            if t_insert.data:
+                tenant = t_insert.data[0]
+                t_id = tenant["id"]
+                supabase.table("roles").insert([
+                    {"tenant_id": t_id, "name": "Tenant Super Admin", "description": "Full tenant control", "is_system_default": True},
+                    {"tenant_id": t_id, "name": "Tenant Admin", "description": "Operational management", "is_system_default": True},
+                    {"tenant_id": t_id, "name": "User", "description": "Standard user", "is_system_default": True},
+                ]).execute()
+        except Exception as fallback_err:
+            fb_msg = str(fallback_err)
+            if "unique" in fb_msg.lower() or "duplicate" in fb_msg.lower():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A tenant with slug '{clean_slug}' already exists."
+                )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to create tenant: {fb_msg}"
+            )
 
-    if not res.data:
+    if not tenant:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create tenant."
         )
 
-    tenant = res.data[0] if isinstance(res.data, list) else res.data
+    if req.logo_url and not (tenant.get("settings") or {}).get("logo_url"):
+        try:
+            new_settings = dict(tenant.get("settings") or {})
+            new_settings["logo_url"] = req.logo_url
+            supabase.table("tenants").update({"settings": new_settings}).eq("id", tenant["id"]).execute()
+            tenant["settings"] = new_settings
+        except Exception:
+            pass
+
+    tenant["logo_url"] = (tenant.get("settings") or {}).get("logo_url")
     return {"status": "success", "tenant": tenant}
+
+
+@router.post("/tenants/{tenant_id}/logo")
+async def upload_tenant_logo(
+    tenant_id: str,
+    file: UploadFile = File(...),
+    user: AuthUser = Depends(require_developer),
+):
+    """Uploads or updates a tenant's logo image in tenants.settings.logo_url. Developer only."""
+    supabase = get_supabase()
+
+    t_res = supabase.table("tenants").select("id, settings").eq("id", tenant_id).execute()
+    if not t_res.data:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+
+    content_type = (file.content_type or "").lower()
+    allowed = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/svg+xml"}
+    if content_type not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported image format. Please upload PNG, JPG, WEBP, or SVG."
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes or len(raw_bytes) > 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Logo file must be non-empty and under 1MB."
+        )
+
+    logo_url: Optional[str] = None
+    ext = "png"
+    if "jpeg" in content_type or "jpg" in content_type:
+        ext = "jpg"
+    elif "webp" in content_type:
+        ext = "webp"
+    elif "svg" in content_type:
+        ext = "svg"
+
+    storage_path = f"{tenant_id}/logo_{uuid.uuid4().hex[:8]}.{ext}"
+    bucket_name = "tenant-logos"
+    try:
+        try:
+            supabase.storage.create_bucket(bucket_name, options={"public": True})
+        except Exception:
+            pass
+        supabase.storage.from_(bucket_name).upload(
+            path=storage_path,
+            file=raw_bytes,
+            file_options={"content-type": content_type, "upsert": "true"},
+        )
+        logo_url = supabase.storage.from_(bucket_name).get_public_url(storage_path)
+    except Exception as storage_err:
+        print(f"[Tenant Logo] Storage upload fallback to data URL: {storage_err}")
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        logo_url = f"data:{content_type};base64,{b64}"
+
+    existing_settings = dict(t_res.data[0].get("settings") or {})
+    existing_settings["logo_url"] = logo_url
+    supabase.table("tenants").update({"settings": existing_settings}).eq("id", tenant_id).execute()
+
+    return {"status": "success", "tenant_id": tenant_id, "logo_url": logo_url}
 
 
 @router.patch("/{target_user_id}/permissions")

@@ -28,7 +28,12 @@ BEGIN
     ELSE
         v_tenant_id := NULLIF(BTRIM(new.raw_app_meta_data->>'tenant_id'), '')::UUID;
         IF v_tenant_id IS NULL THEN
-            RAISE EXCEPTION 'A valid tenant_id is required to register a non-developer user account.';
+            -- GoTrue's admin/users endpoint may fire AFTER INSERT before custom
+            -- app_metadata is persisted, and /api/users/invite immediately upserts
+            -- public.profiles with server-validated tenant_id and account_tier.
+            -- Public signups without trusted app_metadata receive no profile row
+            -- and are blocked by get_current_user (403) and RLS.
+            RETURN new;
         END IF;
     END IF;
 

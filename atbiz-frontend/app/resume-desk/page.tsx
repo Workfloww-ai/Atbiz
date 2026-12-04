@@ -8,6 +8,7 @@ import { supabase } from "@/src/lib/supabase";
 import TeamManagementModal from "@/src/components/TeamManagementModal";
 import AiScreeningModal from "@/src/components/AiScreeningModal";
 import ScreeningReportModal, { ScreeningReportData } from "@/src/components/ScreeningReportModal";
+import AppHeader from "@/src/components/AppHeader";
 import {
   Search,
   RefreshCw,
@@ -245,6 +246,14 @@ export default function ResumeDeskDashboard() {
 
   // Navigation & View state
   const [activeTab, setActiveTab] = useState("Resume Desk");
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("tab") === "pipeline") {
+        setActiveTab("Pipeline");
+      }
+    }
+  }, []);
   const [moduleDropdownOpen, setModuleDropdownOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
@@ -291,6 +300,68 @@ export default function ResumeDeskDashboard() {
 
   // Selection state
   const [selectedCandidates, setSelectedCandidates] = useState<Record<string, boolean>>({});
+
+  // Resizable Sidebar & Excel-style Resizable Table Columns state
+  const [sidebarWidth, setSidebarWidth] = useState(280);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [colWidths, setColWidths] = useState<Record<string, number>>({
+    checkbox: 40,
+    name: 300,
+    phone: 190,
+    location: 120,
+    email: 200,
+    status: 195,
+    comments: 110,
+  });
+
+  const startSidebarResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizingSidebar(true);
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const nextWidth = Math.min(520, Math.max(180, startWidth + (moveEvent.clientX - startX)));
+      setSidebarWidth(nextWidth);
+    };
+
+    const onMouseUp = () => {
+      setIsResizingSidebar(false);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
+
+  const startColResize = (colKey: string, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startWidth = colWidths[colKey] || 150;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const nextWidth = Math.min(700, Math.max(70, startWidth + (moveEvent.clientX - startX)));
+      setColWidths((prev) => ({ ...prev, [colKey]: nextWidth }));
+    };
+
+    const onMouseUp = () => {
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
 
   // Data state
   const [clientTree, setClientTree] = useState<ClientItem[]>(() => {
@@ -471,9 +542,10 @@ export default function ResumeDeskDashboard() {
       if (session?.access_token) {
         headers["Authorization"] = `Bearer ${session.access_token}`;
       }
+      const tenantQuery = isDeveloper && profile?.tenant_id ? `?tenant_id=${encodeURIComponent(profile.tenant_id)}` : "";
       const [treeRes, statusRes] = await Promise.all([
-        fetch(`${API_BASE}/api/candidates/meta/tree`, { headers }),
-        fetch(`${API_BASE}/api/ingest/status`, { headers }),
+        fetch(`${API_BASE}/api/candidates/meta/tree${tenantQuery}`, { headers }),
+        fetch(`${API_BASE}/api/ingest/status${tenantQuery}`, { headers }),
       ]);
       if (treeRes.ok) {
         const treeData = await treeRes.json();
@@ -559,6 +631,7 @@ export default function ResumeDeskDashboard() {
       if (selectedRole) params.append("role", selectedRole);
       if (statusFilter && statusFilter !== "All") params.append("status", statusFilter);
       if (searchQuery.trim()) params.append("search", searchQuery.trim());
+      if (isDeveloper && profile?.tenant_id) params.append("tenant_id", profile.tenant_id);
 
       const headers: Record<string, string> = {};
       if (session?.access_token) {
@@ -1203,13 +1276,20 @@ export default function ResumeDeskDashboard() {
   }
 
   return (
-    <div className="flex h-screen w-full bg-[#f8fafc] text-slate-800 font-sans overflow-hidden">
+    <div className="flex flex-col flex-1 min-h-0 w-full bg-[#f8fafc] text-slate-800 font-sans overflow-hidden">
+      <AppHeader
+        activeNav={activeTab === "Pipeline" ? "pipeline" : "resume_desk"}
+        onSelectResumeDeskTab={(tab) => setActiveTab(tab)}
+        fullWidth
+      />
+      <div className="flex flex-1 min-h-0 w-full overflow-hidden">
       {/* =========================================================================
           LEFT SIDEBAR: RESUME DESK HIERARCHY (Exact as Mockup)
       ========================================================================== */}
       <aside
-        className={`${sidebarOpen ? "w-[280px]" : "w-0 -translate-x-full"
-          } transition-all duration-300 ease-in-out border-r border-slate-200 bg-white flex flex-col flex-shrink-0 z-20 overflow-hidden shadow-xs`}
+        style={{ width: sidebarOpen ? `${sidebarWidth}px` : "0px" }}
+        className={`${sidebarOpen ? "" : "-translate-x-full"
+          } ${isResizingSidebar ? "" : "transition-all duration-300 ease-in-out"} border-r border-slate-200 bg-white flex flex-col flex-shrink-0 z-20 overflow-hidden shadow-xs`}
       >
         {/* Sidebar Header */}
         <div className="p-4 border-b border-slate-100 flex items-start justify-between">
@@ -1408,290 +1488,70 @@ export default function ResumeDeskDashboard() {
         </div>
       </aside>
 
+      {/* Draggable Sidebar Resize Handle */}
+      {sidebarOpen && (
+        <div
+          onMouseDown={startSidebarResize}
+          title="Drag to resize sidebar"
+          className="w-1.5 -ml-0.5 cursor-col-resize hover:bg-rose-400/70 active:bg-rose-500 transition-colors z-30 flex-shrink-0 select-none"
+        />
+      )}
+
       {/* =========================================================================
           MAIN APPLICATION AREA
       ========================================================================== */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-white">
-        {/* TOP NAVBAR & TABS (Exact as Mockup) */}
-        <header className="border-b border-slate-200 bg-white">
-          {/* Row 1: Left Scope/Status & Right Navigation Tabs */}
-          <div className="px-6 py-2.5 flex items-center justify-between border-b border-slate-100 text-xs">
-            {/* Left: Last updated & Sync stats (All companies dropdown removed per request) */}
-            <div className="flex items-center gap-3">
+        {/* RESUME DESK TOOLBAR */}
+        <div className="border-b border-slate-200 bg-white">
+          <div className="px-6 py-2.5 bg-white flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
               {!sidebarOpen && (
                 <button
                   onClick={() => setSidebarOpen(true)}
-                  className="px-2.5 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-medium flex items-center gap-1.5 transition-colors"
+                  className="px-2.5 py-1.5 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-medium flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
                 >
                   <SlidersHorizontal className="w-3.5 h-3.5" />
-                  <span>Resume Desk</span>
+                  <span>Filters</span>
                 </button>
               )}
 
-              {/* Live Status Indicator & Resumes Synced + Duplicates Count */}
-              <div className="flex items-center gap-2.5 text-xs text-slate-600 flex-wrap">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span>
-                <span>
-                  {syncStatus?.last_synced_at
-                    ? `Last updated ${formatTime(syncStatus.last_synced_at)}`
-                    : "Not synced yet"}
-                </span>
-                <span className="text-slate-300 font-normal">•</span>
-
-                {/* Badge 1: Total Resumes Synced */}
-                <span className="inline-flex items-center gap-1.5 text-slate-800 font-medium bg-slate-100 px-2.5 py-0.5 rounded-full text-[11px] border border-slate-200">
-                  <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
-                  <span className="font-semibold text-slate-900">{syncStatus?.total_scanned ?? syncStatus?.last_synced_resumes_count ?? 0}</span>
-                  <span>resumes synced</span>
-                  <span className="text-slate-400 font-normal">({syncStatus?.total_candidates ?? 0} unique)</span>
-                </span>
-
-                {/* Badge 2: Duplicates Count */}
-                <span
-                  className="inline-flex items-center gap-1 text-amber-900 font-medium bg-amber-50 px-2.5 py-0.5 rounded-full text-[11px] border border-amber-200 shadow-2xs"
-                  title={`${syncStatus?.total_duplicates ?? 0} duplicate resumes blocked across ${syncStatus?.candidates_with_duplicates ?? 0} candidates`}
-                >
-                  <span className="text-amber-500 font-bold">⚠️</span>
-                  <span className="font-semibold text-amber-950">{syncStatus?.total_duplicates ?? 0}</span>
-                  <span>duplicates</span>
-                </span>
-
-                {/* Manual Sync Button */}
-                <button
-                  onClick={(e) => handleTriggerSync(e.shiftKey)}
-                  disabled={syncing}
-                  className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded transition-colors disabled:opacity-50 ml-0.5 cursor-pointer"
-                  title="Sync Google Drive Now (Shift+Click to force-unlock if stuck)"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin text-rose-500" : ""}`} />
-                </button>
-
-                {syncNotice && (
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full animate-pulse">
-                    <span>{syncNotice}</span>
-                  </span>
-                )}
-
-                {driveChanges.length > 0 && (() => {
-                  const added = driveChanges.filter((e) => e.event_type === "added").length;
-                  const edited = driveChanges.filter((e) => e.event_type === "edited").length;
-                  const deleted = driveChanges.filter((e) => e.event_type === "deleted").length;
-                  const parts: string[] = [];
-                  if (added) parts.push(`${added} added`);
-                  if (edited) parts.push(`${edited} moved/edited`);
-                  if (deleted) parts.push(`${deleted} deleted`);
-                  return (
-                    <span className="inline-flex items-center gap-2 text-[11px] font-medium text-rose-800 bg-rose-50 border border-rose-200 px-2.5 py-0.5 rounded-full">
-                      <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
-                      <span>Drive update: {parts.join(" • ")}</span>
-                      <button
-                        type="button"
-                        onClick={() => handleAcknowledgeChanges(true)}
-                        className="font-semibold underline hover:text-rose-950 cursor-pointer"
-                      >
-                        Refresh
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleAcknowledgeChanges(false)}
-                        className="text-rose-500 hover:text-rose-800 cursor-pointer"
-                        title="Dismiss"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </span>
-                  );
-                })()}
-              </div>
-            </div>
-
-            {/* Right: Actions, Module Switcher & User Profile */}
-            <div className="flex items-center gap-2">
-              {/* Manage Team Button (For Admins / Super Admins / Developers) */}
-              {isAdmin && (
-                <Link
-                  href="/team"
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white text-slate-700 hover:text-slate-900 hover:bg-slate-50 rounded-md border border-slate-200 shadow-2xs transition cursor-pointer"
-                >
-                  <Users className="w-3.5 h-3.5 text-slate-500" />
-                  <span>Team</span>
-                </Link>
-              )}
-
-              {/* Module Switcher Dropdown */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setModuleDropdownOpen((prev) => !prev)}
-                  className="flex items-center gap-2 px-3 py-1.5 text-xs font-semibold bg-black text-white rounded-md shadow-xs hover:bg-slate-800 transition-all cursor-pointer"
-                >
-                  <span>{activeTab}</span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform duration-200 ${moduleDropdownOpen ? "rotate-180" : ""
-                      }`}
-                  />
-                </button>
-
-                {moduleDropdownOpen && (
-                  <>
-                    {/* Backdrop for click outside */}
-                    <div
-                      className="fixed inset-0 z-30"
-                      onClick={() => setModuleDropdownOpen(false)}
-                    />
-                    <div className="absolute right-0 mt-1.5 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-40 text-xs">
-                      <div className="px-3 py-1.5 text-[10px] font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-100">
-                        Modules
-                      </div>
-                      {MODULE_OPTIONS.map((mod) => {
-                        const isSelected = activeTab === mod.name;
-                        const isAllowed = canAccessModule(mod.name);
-                        const canClick = mod.active && isAllowed;
-
-                        return (
-                          <button
-                            key={mod.name}
-                            type="button"
-                            disabled={!canClick}
-                            onClick={() => {
-                              if (canClick) {
-                                if (mod.href) {
-                                  router.push(mod.href);
-                                } else {
-                                  setActiveTab(mod.name);
-                                }
-                              }
-                              setModuleDropdownOpen(false);
-                            }}
-                            className={`w-full text-left px-3 py-2 flex items-center justify-between transition-colors ${isSelected
-                              ? "bg-slate-100 text-slate-900 font-semibold"
-                              : canClick
-                                ? "text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
-                                : "text-slate-400 hover:bg-slate-50 cursor-not-allowed opacity-60"
-                              }`}
-                          >
-                            <span>{mod.name}</span>
-                            {isSelected ? (
-                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                            ) : !isAllowed ? (
-                              <span className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-normal">
-                                Restricted
-                              </span>
-                            ) : !mod.active ? (
-                              <span className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-normal">
-                                Soon
-                              </span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
+              {/* Search Input */}
+              <div className="relative flex-1 max-w-sm">
+                <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Search name, phone, city"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setPage(1);
+                  }}
+                  className="w-full pl-9 pr-8 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-800 placeholder-slate-400 focus:outline-none focus:border-slate-400"
+                />
+                {searchQuery && (
+                  <button
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 )}
               </div>
 
-              {/* User Avatar & Menu */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setUserDropdownOpen((prev) => !prev)}
-                  className="flex items-center gap-2 px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 transition cursor-pointer"
-                >
-                  <div className="w-5 h-5 rounded-full bg-slate-900 text-white flex items-center justify-center font-medium text-[10px]">
-                    {profile?.full_name?.charAt(0).toUpperCase() || user?.email?.charAt(0).toUpperCase() || "U"}
-                  </div>
-                  <span className="font-medium text-slate-700 text-xs hidden sm:inline max-w-[120px] truncate">
-                    {profile?.full_name || user?.email?.split("@")[0] || "User"}
-                  </span>
-                  <ChevronDown className="w-3 h-3 text-slate-400" />
-                </button>
+              {/* Manual Sync Button */}
+              <button
+                onClick={(e) => handleTriggerSync(e.shiftKey)}
+                disabled={syncing}
+                className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 border border-slate-200 rounded transition-colors disabled:opacity-50 cursor-pointer shrink-0"
+                title="Sync Google Drive Now (Shift+Click to force-unlock if stuck)"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin text-rose-500" : ""}`} />
+              </button>
 
-                {userDropdownOpen && (
-                  <>
-                    <div className="fixed inset-0 z-30" onClick={() => setUserDropdownOpen(false)} />
-                    <div className="absolute right-0 mt-1.5 w-56 bg-white border border-slate-200 rounded-md shadow-lg py-1.5 z-40 text-xs">
-                      <div className="px-3 py-2 border-b border-slate-100">
-                        <div className="font-semibold text-slate-900 truncate">
-                          {profile?.full_name || "User"}
-                        </div>
-                        <div className="text-[11px] text-slate-400 truncate">{user?.email}</div>
-                        <div className="mt-1 flex items-center gap-1">
-                          <span className="text-[10px] font-medium px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 border border-slate-200">
-                            {profile?.account_tier === "developer"
-                              ? "Developer"
-                              : profile?.account_tier === "tenant_super_admin"
-                                ? "Super Admin"
-                                : profile?.account_tier === "tenant_admin"
-                                  ? "Admin (HR Ops)"
-                                  : "Team Member"}
-                          </span>
-                        </div>
-                        {profile?.tenant_name && (
-                          <div className="mt-1 text-[10px] text-slate-400 truncate">
-                            {profile.tenant_name}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="pt-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setUserDropdownOpen(false);
-                            setPwdError(null);
-                            setPwdSuccess(false);
-                            setNewPassword("");
-                            setConfirmPassword("");
-                            setChangePasswordModalOpen(true);
-                          }}
-                          className="w-full text-left px-3 py-1.5 text-slate-700 hover:text-slate-900 hover:bg-slate-50 flex items-center gap-2 font-medium transition cursor-pointer"
-                        >
-                          <KeyRound className="w-3.5 h-3.5 text-slate-400" />
-                          <span>Change Password</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setUserDropdownOpen(false);
-                            await logout();
-                            router.push("/login");
-                          }}
-                          className="w-full text-left px-3 py-1.5 text-slate-600 hover:text-rose-600 hover:bg-slate-50 flex items-center gap-2 font-medium transition cursor-pointer border-t border-slate-100 mt-0.5"
-                        >
-                          <LogOut className="w-3.5 h-3.5" />
-                          <span>Sign Out</span>
-                        </button>
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Row 2: Search Bar & Action Buttons */}
-          <div className="px-6 py-2.5 bg-white flex items-center justify-between gap-4">
-            {/* Search Input */}
-            <div className="relative flex-1 max-w-sm">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search name, phone, city"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setPage(1);
-                }}
-                className="w-full pl-9 pr-8 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-800 placeholder-slate-400 focus:outline-none focus:border-slate-400"
-              />
-              {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+              {syncNotice && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full animate-pulse">
+                  <span>{syncNotice}</span>
+                </span>
               )}
             </div>
 
@@ -1700,7 +1560,11 @@ export default function ResumeDeskDashboard() {
               <button
                 type="button"
                 onClick={() => router.push("/offers?tab=templates")}
-                className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 rounded shadow-2xs transition-colors cursor-pointer"
+                className={`px-3 py-1.5 text-xs font-medium border rounded shadow-2xs transition-colors cursor-pointer ${
+                  selectedCount > 0
+                    ? "bg-rose-600 hover:bg-rose-700 text-white border-rose-600"
+                    : "border-slate-200 text-slate-700 bg-white hover:bg-slate-50"
+                }`}
               >
                 Offer template
               </button>
@@ -1715,20 +1579,28 @@ export default function ResumeDeskDashboard() {
                     router.push("/offers?action=create");
                   }
                 }}
-                className="px-3.5 py-1.5 text-xs font-medium bg-[#fca5a5] hover:bg-[#f87171] text-white rounded shadow-2xs transition-colors cursor-pointer"
+                className={`px-3.5 py-1.5 text-xs font-medium rounded shadow-2xs transition-colors cursor-pointer ${
+                  selectedCount > 0
+                    ? "bg-rose-600 hover:bg-rose-700 text-white ring-2 ring-rose-200"
+                    : "bg-[#fca5a5] hover:bg-[#f87171] text-white"
+                }`}
               >
-                Send offer letters
+                {selectedCount > 0 ? `Send offer letters (${selectedCount})` : "Send offer letters"}
               </button>
 
               <button
                 onClick={handleExportCSV}
-                className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 rounded shadow-2xs transition-colors flex items-center gap-1.5"
+                className={`px-3 py-1.5 text-xs font-medium border rounded shadow-2xs transition-colors flex items-center gap-1.5 cursor-pointer ${
+                  selectedCount > 0
+                    ? "bg-rose-600 hover:bg-rose-700 text-white border-rose-600"
+                    : "border-slate-200 text-slate-700 bg-white hover:bg-slate-50"
+                }`}
               >
                 <span>Export to Excel</span>
               </button>
             </div>
           </div>
-        </header>
+        </div>
 
         {/* CANDIDATES MAIN AREA (TABLE OR PIPELINE VIEW) */}
         <main className="flex-1 overflow-auto px-6 py-3 bg-white">
@@ -2063,7 +1935,7 @@ export default function ResumeDeskDashboard() {
 
                   {selectedCount > 0 && (
                     <div className="flex items-center gap-2">
-                      <span className="text-[11px] bg-rose-50 text-rose-700 font-medium px-2 py-0.5 rounded-full border border-rose-100">
+                      <span className="text-[11px] bg-rose-50 text-rose-700 font-semibold px-2.5 py-0.5 rounded-full border border-rose-200">
                         {selectedCount} selected
                       </span>
                       <button
@@ -2073,7 +1945,7 @@ export default function ResumeDeskDashboard() {
                             candidates.filter((c) => selectedCandidates[c.id])
                           )
                         }
-                        className="px-2.5 py-1 text-[11px] font-semibold bg-slate-900 hover:bg-black text-white rounded transition cursor-pointer flex items-center gap-1"
+                        className="px-2.5 py-1 text-[11px] font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded shadow-2xs transition cursor-pointer flex items-center gap-1"
                       >
                         <Phone className="w-3 h-3" />
                         <span>AI Call ({selectedCount})</span>
@@ -2082,19 +1954,90 @@ export default function ResumeDeskDashboard() {
                   )}
                 </div>
 
-                {/* Active sync or background status */}
-                <div className="text-[11px] text-slate-400">
-                  6-hr auto refresh active • Sub-50ms query cache
+                {/* Live Sync Details */}
+                <div className="flex items-center gap-2 text-[11px] text-slate-600 flex-wrap">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
+                  <span>
+                    {syncStatus?.last_synced_at
+                      ? `Last updated ${formatTime(syncStatus.last_synced_at)}`
+                      : "Not synced yet"}
+                  </span>
+                  <span className="text-slate-300">•</span>
+                  <span className="inline-flex items-center gap-1 text-slate-800 font-medium bg-slate-100 px-2 py-0.5 rounded-full border border-slate-200">
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-500" />
+                    <span className="font-semibold text-slate-900">
+                      {syncStatus?.total_scanned ?? syncStatus?.last_synced_resumes_count ?? 0}
+                    </span>
+                    <span>resumes synced</span>
+                    <span className="text-slate-400 font-normal">
+                      ({syncStatus?.total_candidates ?? 0} unique)
+                    </span>
+                  </span>
+                  <span
+                    className="inline-flex items-center gap-1 text-amber-900 font-medium bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200"
+                    title={`${syncStatus?.total_duplicates ?? 0} duplicate resumes blocked across ${syncStatus?.candidates_with_duplicates ?? 0} candidates`}
+                  >
+                    <span className="text-amber-500 font-bold">⚠️</span>
+                    <span className="font-semibold text-amber-950">
+                      {syncStatus?.total_duplicates ?? 0}
+                    </span>
+                    <span>duplicates</span>
+                  </span>
+                  {driveChanges.length > 0 && (() => {
+                    const added = driveChanges.filter((e) => e.event_type === "added").length;
+                    const edited = driveChanges.filter((e) => e.event_type === "edited").length;
+                    const deleted = driveChanges.filter((e) => e.event_type === "deleted").length;
+                    const parts: string[] = [];
+                    if (added) parts.push(`${added} added`);
+                    if (edited) parts.push(`${edited} moved/edited`);
+                    if (deleted) parts.push(`${deleted} deleted`);
+                    return (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-rose-800 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
+                        <span>Drive: {parts.join(" • ")}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleAcknowledgeChanges(true)}
+                          className="font-semibold underline hover:text-rose-950 cursor-pointer"
+                        >
+                          Refresh
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAcknowledgeChanges(false)}
+                          className="text-rose-500 hover:text-rose-800 cursor-pointer"
+                          title="Dismiss"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
 
               {/* Table Container */}
               <div className="border border-slate-200 rounded">
                 <div className="overflow-x-auto overflow-y-visible">
-                  <table className="w-full text-left text-xs border-collapse">
+                  <table
+                    className="table-fixed text-left text-xs border-collapse"
+                    style={{
+                      width: `${Object.values(colWidths).reduce((sum, w) => sum + w, 0)}px`,
+                      minWidth: "100%",
+                    }}
+                  >
+                    <colgroup>
+                      <col style={{ width: `${colWidths.checkbox}px` }} />
+                      <col style={{ width: `${colWidths.name}px` }} />
+                      <col style={{ width: `${colWidths.phone}px` }} />
+                      <col style={{ width: `${colWidths.location}px` }} />
+                      <col style={{ width: `${colWidths.email}px` }} />
+                      <col style={{ width: `${colWidths.status}px` }} />
+                      <col style={{ width: `${colWidths.comments}px` }} />
+                    </colgroup>
                     <thead className="bg-[#f8fafc] border-b border-slate-200 text-slate-600 font-medium">
                       <tr>
-                        <th className="p-2.5 w-8 text-center">
+                        <th className="p-2.5 text-center border-r border-slate-200/70">
                           <input
                             type="checkbox"
                             checked={candidates.length > 0 && selectedCount === candidates.length}
@@ -2103,15 +2046,15 @@ export default function ResumeDeskDashboard() {
                           />
                         </th>
 
-                        {/* Name Header (Sortable) */}
+                        {/* Name Header (Sortable & Resizable) */}
                         <th
                           onClick={() => handleSort("name")}
-                          className="py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group"
-                          title="Click to sort by Name"
+                          className="relative py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group border-r border-slate-200/70"
+                          title="Click to sort by Name • Drag right edge to resize"
                         >
-                          <div className="flex items-center gap-1.5">
-                            <span className={sortBy === "name" ? "text-slate-900 font-semibold" : ""}>Name</span>
-                            <span className="text-[10px]">
+                          <div className="flex items-center gap-1.5 overflow-hidden">
+                            <span className={`truncate ${sortBy === "name" ? "text-slate-900 font-semibold" : ""}`}>Name</span>
+                            <span className="text-[10px] shrink-0">
                               {sortBy === "name" ? (
                                 sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
                               ) : (
@@ -2119,17 +2062,23 @@ export default function ResumeDeskDashboard() {
                               )}
                             </span>
                           </div>
+                          <div
+                            onMouseDown={(e) => startColResize("name", e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to resize column"
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
+                          />
                         </th>
 
-                        {/* Phone Header (Sortable) */}
+                        {/* Phone Header (Sortable & Resizable) */}
                         <th
                           onClick={() => handleSort("phone")}
-                          className="py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group"
-                          title="Click to sort by Phone"
+                          className="relative py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group border-r border-slate-200/70"
+                          title="Click to sort by Phone • Drag right edge to resize"
                         >
-                          <div className="flex items-center gap-1.5">
-                            <span className={sortBy === "phone" ? "text-slate-900 font-semibold" : ""}>Phone</span>
-                            <span className="text-[10px]">
+                          <div className="flex items-center gap-1.5 overflow-hidden">
+                            <span className={`truncate ${sortBy === "phone" ? "text-slate-900 font-semibold" : ""}`}>Phone</span>
+                            <span className="text-[10px] shrink-0">
                               {sortBy === "phone" ? (
                                 sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
                               ) : (
@@ -2137,17 +2086,23 @@ export default function ResumeDeskDashboard() {
                               )}
                             </span>
                           </div>
+                          <div
+                            onMouseDown={(e) => startColResize("phone", e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to resize column"
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
+                          />
                         </th>
 
-                        {/* Location Header (Sortable) */}
+                        {/* Location Header (Sortable & Resizable) */}
                         <th
                           onClick={() => handleSort("location")}
-                          className="py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group"
-                          title="Click to sort by Location"
+                          className="relative py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group border-r border-slate-200/70"
+                          title="Click to sort by Location • Drag right edge to resize"
                         >
-                          <div className="flex items-center gap-1.5">
-                            <span className={sortBy === "location" ? "text-slate-900 font-semibold" : ""}>Location</span>
-                            <span className="text-[10px]">
+                          <div className="flex items-center gap-1.5 overflow-hidden">
+                            <span className={`truncate ${sortBy === "location" ? "text-slate-900 font-semibold" : ""}`}>Location</span>
+                            <span className="text-[10px] shrink-0">
                               {sortBy === "location" ? (
                                 sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
                               ) : (
@@ -2155,17 +2110,23 @@ export default function ResumeDeskDashboard() {
                               )}
                             </span>
                           </div>
+                          <div
+                            onMouseDown={(e) => startColResize("location", e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to resize column"
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
+                          />
                         </th>
 
-                        {/* Email Header (Sortable) */}
+                        {/* Email Header (Sortable & Resizable) */}
                         <th
                           onClick={() => handleSort("email")}
-                          className="py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group"
-                          title="Click to sort by Email"
+                          className="relative py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group border-r border-slate-200/70"
+                          title="Click to sort by Email • Drag right edge to resize"
                         >
-                          <div className="flex items-center gap-1.5">
-                            <span className={sortBy === "email" ? "text-slate-900 font-semibold" : ""}>Email</span>
-                            <span className="text-[10px]">
+                          <div className="flex items-center gap-1.5 overflow-hidden">
+                            <span className={`truncate ${sortBy === "email" ? "text-slate-900 font-semibold" : ""}`}>Email</span>
+                            <span className="text-[10px] shrink-0">
                               {sortBy === "email" ? (
                                 sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
                               ) : (
@@ -2173,29 +2134,35 @@ export default function ResumeDeskDashboard() {
                               )}
                             </span>
                           </div>
+                          <div
+                            onMouseDown={(e) => startColResize("email", e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to resize column"
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
+                          />
                         </th>
 
-                        {/* Status Header (Filterable & Sortable) */}
-                        <th className="py-2 px-3 font-medium select-none relative" onClick={(e) => e.stopPropagation()}>
-                          <div className="flex items-center gap-1.5">
+                        {/* Status Header (Filterable, Sortable & Resizable) */}
+                        <th className="py-2 px-3 font-medium select-none relative border-r border-slate-200/70" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center gap-1.5 overflow-hidden">
                             <button
                               type="button"
                               aria-label="Filter by Status"
                               onClick={() => setStatusMenuLocation((prev) => (prev === "header" ? null : "header"))}
-                              className={`text-xs font-medium border rounded px-2 py-1 cursor-pointer flex items-center gap-1.5 transition-colors ${
+                              className={`text-xs font-medium border rounded px-2 py-1 cursor-pointer flex items-center gap-1.5 transition-colors truncate ${
                                 statusFilter !== "All"
                                   ? "text-rose-700 font-semibold bg-rose-50 border-rose-300"
                                   : "text-slate-700 bg-white border-slate-300 hover:border-slate-400"
                               }`}
                             >
-                              <span>Status: {statusFilter}</span>
-                              <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                              <span className="truncate">Status: {statusFilter}</span>
+                              <ChevronDown className="w-3.5 h-3.5 opacity-70 shrink-0" />
                             </button>
                             <button
                               type="button"
                               onClick={() => handleSort("status")}
                               title="Click to sort by Status"
-                              className="text-[10px] px-1 py-0.5 rounded hover:bg-slate-100 cursor-pointer"
+                              className="text-[10px] px-1 py-0.5 rounded hover:bg-slate-100 cursor-pointer shrink-0"
                             >
                               {sortBy === "status" ? (
                                 sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
@@ -2204,6 +2171,12 @@ export default function ResumeDeskDashboard() {
                               )}
                             </button>
                           </div>
+                          <div
+                            onMouseDown={(e) => startColResize("status", e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to resize column"
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
+                          />
                           {statusMenuLocation === "header" && (
                             <div className="absolute left-3 top-full mt-1 z-50 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 font-normal">
                               <button
@@ -2241,15 +2214,15 @@ export default function ResumeDeskDashboard() {
                           )}
                         </th>
 
-                        {/* Comments Header (Sortable) */}
+                        {/* Comments Header (Sortable & Resizable) */}
                         <th
                           onClick={() => handleSort("comments")}
-                          className="py-2.5 px-3 font-medium text-center cursor-pointer hover:bg-slate-100/80 transition-colors select-none group"
-                          title="Click to sort by Comments count"
+                          className="relative py-2.5 px-3 font-medium text-center cursor-pointer hover:bg-slate-100/80 transition-colors select-none group"
+                          title="Click to sort by Comments count • Drag right edge to resize"
                         >
-                          <div className="flex items-center justify-center gap-1.5">
-                            <span className={sortBy === "comments" ? "text-slate-900 font-semibold" : ""}>Comments</span>
-                            <span className="text-[10px]">
+                          <div className="flex items-center justify-center gap-1.5 overflow-hidden">
+                            <span className={`truncate ${sortBy === "comments" ? "text-slate-900 font-semibold" : ""}`}>Comments</span>
+                            <span className="text-[10px] shrink-0">
                               {sortBy === "comments" ? (
                                 sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
                               ) : (
@@ -2257,6 +2230,12 @@ export default function ResumeDeskDashboard() {
                               )}
                             </span>
                           </div>
+                          <div
+                            onMouseDown={(e) => startColResize("comments", e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to resize column"
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
+                          />
                         </th>
                       </tr>
                     </thead>
@@ -2377,8 +2356,8 @@ export default function ResumeDeskDashboard() {
                                   </div>
 
                                   {displayPath && (
-                                    <div className="flex items-center gap-2 mt-0.5">
-                                      <span className="text-[10px] text-slate-400 truncate max-w-xs">
+                                    <div className="flex items-center gap-2 mt-0.5 min-w-0">
+                                      <span className="text-[10px] text-slate-400 truncate min-w-0">
                                         {displayPath}
                                       </span>
                                       {c.drive_file_id && (
@@ -2400,13 +2379,13 @@ export default function ResumeDeskDashboard() {
                               </td>
 
                               {/* Phone & AI Call Badge */}
-                              <td className="py-2 px-3 whitespace-nowrap">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-slate-800">{c.phone}</span>
+                              <td className="py-2 px-3 whitespace-nowrap overflow-hidden">
+                                <div className="flex items-center gap-2 overflow-hidden">
+                                  <span className="font-mono text-slate-800 truncate">{c.phone}</span>
                                   <button
                                     type="button"
                                     onClick={() => setAiScreeningCandidates([c])}
-                                    className="px-2 py-0.5 text-[10px] font-medium bg-white hover:bg-slate-50 text-slate-700 rounded border border-slate-200 flex items-center gap-1 cursor-pointer"
+                                    className="px-2 py-0.5 text-[10px] font-medium bg-white hover:bg-slate-50 text-slate-700 rounded border border-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
                                   >
                                     <span>AI Call</span>
                                     {c.ai_call_badge && c.ai_call_badge.includes("/") && (
@@ -2419,24 +2398,24 @@ export default function ResumeDeskDashboard() {
                               </td>
 
                               {/* Location */}
-                              <td className="py-2 px-3 whitespace-nowrap text-slate-600">
+                              <td className="py-2 px-3 whitespace-nowrap text-slate-600 truncate overflow-hidden">
                                 {c.location || "—"}
                               </td>
 
                               {/* Email */}
-                              <td className="py-2 px-3 text-slate-600 truncate max-w-[200px]">
+                              <td className="py-2 px-3 text-slate-600 truncate overflow-hidden">
                                 {c.email || "—"}
                               </td>
 
                               {/* Status Dropdown with Dot (Interactive) */}
-                              <td className="py-2 px-3 whitespace-nowrap">
-                                <div className="flex flex-col">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className={`w-2 h-2 rounded-full ${statusConfig.color}`}></span>
+                              <td className="py-2 px-3 whitespace-nowrap overflow-hidden">
+                                <div className="flex flex-col overflow-hidden">
+                                  <div className="flex items-center gap-1.5 overflow-hidden">
+                                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusConfig.color}`}></span>
                                     <select
                                       value={displayStatus}
                                       onChange={(e) => handleUpdateStatus(c.id, e.target.value)}
-                                      className="text-xs text-slate-700 bg-transparent border-none hover:bg-slate-100 rounded px-1 py-0.5 cursor-pointer focus:outline-none"
+                                      className="text-xs text-slate-700 bg-transparent border-none hover:bg-slate-100 rounded px-1 py-0.5 cursor-pointer focus:outline-none truncate max-w-full"
                                     >
                                       {STATUS_OPTIONS.map((opt) => (
                                         <option key={opt.label} value={opt.label}>
@@ -2447,7 +2426,7 @@ export default function ResumeDeskDashboard() {
                                   </div>
                                   {c.last_status_change && (
                                     <span
-                                      className="text-[10px] text-slate-400 pl-3.5 truncate max-w-[200px]"
+                                      className="text-[10px] text-slate-400 pl-3.5 truncate"
                                       title={`Changed from ${c.last_status_change.from_status || "Initial"} to ${c.last_status_change.to_status} by ${c.last_status_change.changed_by_name || "System"}${c.last_status_change.changed_by_email ? ` (${c.last_status_change.changed_by_email})` : ""} on ${formatTime(c.last_status_change.changed_at)}`}
                                     >
                                       by {c.last_status_change.changed_by_name || "System"} • {formatTime(c.last_status_change.changed_at)}
@@ -2564,6 +2543,7 @@ export default function ResumeDeskDashboard() {
             </>
           )}
         </main>
+      </div>
       </div>
 
       {/* =========================================================================
