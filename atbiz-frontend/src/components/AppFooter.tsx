@@ -16,7 +16,7 @@ export default function AppFooter() {
           rel="noopener noreferrer"
           className="text-[11px] font-medium text-white/80 hover:text-white transition-colors"
         >
-           Powered by sparq.workfloww.ai
+          Powered by workfloww.ai
         </a>
       </footer>
     );
