@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import AppHeader from "@/src/components/AppHeader";
 import {
   Users,
   UserPlus,
@@ -27,6 +28,8 @@ import {
   Layers,
   X,
   Filter,
+  Upload,
+  Plus,
 } from "lucide-react";
 
 interface TeamMember {
@@ -74,7 +77,7 @@ export default function TeamPage() {
   } = useAuth();
 
   // Navigation & UI State
-  const [activeTab, setActiveTab] = useState<"roster" | "invite">("roster");
+  const [activeTab, setActiveTab] = useState<"roster" | "invite" | "tenants">("roster");
   const [searchQuery, setSearchQuery] = useState("");
   const [tierFilter, setTierFilter] = useState<string>("all");
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
@@ -83,7 +86,17 @@ export default function TeamPage() {
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(true);
   const [clients, setClients] = useState<ClientOption[]>([]);
-  const [tenants, setTenants] = useState<{ id: string; name: string }[]>([]);
+  const [tenants, setTenants] = useState<{ id: string; name: string; slug?: string; billing_tier?: string; status?: string; logo_url?: string | null }[]>([]);
+
+  // Developer: Tenant Creation & Logo Management State
+  const [newTenantName, setNewTenantName] = useState("");
+  const [newTenantSlug, setNewTenantSlug] = useState("");
+  const [newTenantTier, setNewTenantTier] = useState("standard");
+  const [newTenantLogoFile, setNewTenantLogoFile] = useState<File | null>(null);
+  const [creatingTenant, setCreatingTenant] = useState(false);
+  const [uploadingLogoTenantId, setUploadingLogoTenantId] = useState<string | null>(null);
+  const [showInlineNewTenant, setShowInlineNewTenant] = useState(false);
+  const [tenantBannerMsg, setTenantBannerMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // Invite Form State
   const [fullName, setFullName] = useState("");
@@ -175,6 +188,91 @@ export default function TeamPage() {
       }
     } catch (e) {
       console.error("Failed to fetch tenants:", e);
+    }
+  };
+
+  const handleUploadTenantLogo = async (tenantId: string, file: File) => {
+    if (!session?.access_token || !isDeveloper) return;
+    setUploadingLogoTenantId(tenantId);
+    setTenantBannerMsg(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch(`/api/users/tenants/${tenantId}/logo`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTenantBannerMsg({ type: "error", text: data.detail || "Failed to upload logo." });
+      } else {
+        setTenantBannerMsg({ type: "success", text: "Tenant logo saved and updated in header." });
+        await fetchTenants();
+        await refreshProfile();
+      }
+    } catch (err: any) {
+      setTenantBannerMsg({ type: "error", text: err.message || "Error uploading logo." });
+    } finally {
+      setUploadingLogoTenantId(null);
+    }
+  };
+
+  const handleCreateTenant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!session?.access_token || !isDeveloper) return;
+    const cleanName = newTenantName.trim();
+    const cleanSlug = (newTenantSlug.trim() || cleanName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!cleanName || !cleanSlug) {
+      setTenantBannerMsg({ type: "error", text: "Tenant name and slug are required." });
+      return;
+    }
+
+    setCreatingTenant(true);
+    setTenantBannerMsg(null);
+    try {
+      const res = await fetch("/api/users/tenants", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          name: cleanName,
+          slug: cleanSlug,
+          billing_tier: newTenantTier,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTenantBannerMsg({ type: "error", text: data.detail || "Failed to create tenant." });
+        setCreatingTenant(false);
+        return;
+      }
+
+      const createdTenantId = data.tenant?.id;
+      if (createdTenantId && newTenantLogoFile) {
+        await handleUploadTenantLogo(createdTenantId, newTenantLogoFile);
+      } else {
+        setTenantBannerMsg({ type: "success", text: `Tenant "${cleanName}" created and saved.` });
+        await fetchTenants();
+      }
+      if (createdTenantId) {
+        setSelectedTenantId(createdTenantId);
+      }
+
+      setNewTenantName("");
+      setNewTenantSlug("");
+      setNewTenantTier("standard");
+      setNewTenantLogoFile(null);
+      setShowInlineNewTenant(false);
+    } catch (err: any) {
+      setTenantBannerMsg({ type: "error", text: err.message || "Network error creating tenant." });
+    } finally {
+      setCreatingTenant(false);
     }
   };
 
@@ -434,88 +532,7 @@ export default function TeamPage() {
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-800 flex flex-col font-sans selection:bg-slate-900 selection:text-white">
       {/* Top Header */}
-      <header className="w-full bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
-          {/* Brand & Breadcrumbs */}
-          <div className="flex items-center gap-4">
-            <Link href="/" className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-slate-900 flex items-center justify-center text-white shadow-xs">
-                <Building2 className="w-4 h-4 text-white" />
-              </div>
-              <div className="hidden sm:block">
-                <span className="font-bold text-sm text-slate-900 tracking-tight">Sparq</span>
-              </div>
-            </Link>
-
-            <span className="text-slate-300">/</span>
-
-            {/* Quick Links */}
-            <nav className="flex items-center gap-1">
-              <Link
-                href="/resume-desk"
-                className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
-              >
-                Resume Desk
-              </Link>
-              <Link
-                href="/offers"
-                className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
-              >
-                Offers
-              </Link>
-              <span className="px-2.5 py-1 text-xs font-semibold text-slate-900 bg-slate-100 rounded-md">
-                Team Management
-              </span>
-            </nav>
-          </div>
-
-          {/* User Profile / Menu */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setUserDropdownOpen((prev) => !prev)}
-              className="flex items-center gap-2 px-2.5 py-1 rounded-md border border-slate-200 hover:bg-slate-50 transition cursor-pointer"
-            >
-              <div className="w-5 h-5 rounded-full bg-slate-900 text-white flex items-center justify-center font-medium text-[10px]">
-                {profile?.full_name?.charAt(0).toUpperCase() || user.email?.charAt(0).toUpperCase() || "U"}
-              </div>
-              <span className="font-medium text-slate-700 text-xs hidden sm:inline max-w-[130px] truncate">
-                {profile?.full_name || user.email?.split("@")[0]}
-              </span>
-              <ChevronDown className="w-3 h-3 text-slate-400" />
-            </button>
-
-            {userDropdownOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setUserDropdownOpen(false)} />
-                <div className="absolute right-0 mt-1.5 w-56 bg-white border border-slate-200 rounded-md shadow-lg py-1.5 z-40 text-xs animate-in fade-in zoom-in-95">
-                  <div className="px-3 py-2 border-b border-slate-100">
-                    <div className="font-semibold text-slate-900 truncate">{profile?.full_name || "User"}</div>
-                    <div className="text-[11px] text-slate-400 truncate">{user.email}</div>
-                    <div className="mt-1">
-                      {formatTierBadge(profile?.account_tier || "tenant_user")}
-                    </div>
-                  </div>
-                  <div className="pt-1">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        setUserDropdownOpen(false);
-                        await logout();
-                        router.push("/login");
-                      }}
-                      className="w-full text-left px-3 py-1.5 text-rose-600 hover:bg-rose-50 flex items-center gap-2 font-medium transition cursor-pointer"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      <span>Sign Out</span>
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      </header>
+      <AppHeader activeNav="team" />
 
       {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -533,7 +550,24 @@ export default function TeamPage() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {isDeveloper && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab(activeTab === "tenants" ? "roster" : "tenants");
+                  setTenantBannerMsg(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition shadow-xs cursor-pointer border ${
+                  activeTab === "tenants"
+                    ? "bg-rose-600 text-white border-rose-600"
+                    : "bg-white hover:bg-slate-50 text-slate-700 border-slate-200"
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                <span>Tenants & Logos</span>
+              </button>
+            )}
             <button
               onClick={() => {
                 setActiveTab(activeTab === "roster" ? "invite" : "roster");
@@ -780,7 +814,7 @@ export default function TeamPage() {
 
         {/* TAB 2: INVITE MEMBER FORM */}
         {activeTab === "invite" && (
-          <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-6 max-w-3xl mx-auto">
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-6 w-full">
             <div className="border-b border-slate-100 pb-4 mb-6">
               <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <UserPlus className="w-4 h-4 text-slate-800" />
@@ -855,25 +889,185 @@ export default function TeamPage() {
                   </div>
                 )}
 
-                {/* Developer Tenant Picker */}
-                {isDeveloper && tenants.length > 0 && (
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Organization Tenant (Developer Mode)
-                    </label>
-                    <select
-                      value={selectedTenantId}
-                      onChange={(e) => setSelectedTenantId(e.target.value)}
-                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400"
-                    >
-                      {tenants.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name} ({t.id.slice(0, 8)}...)
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+                {/* Developer Tenant Picker + Inline Logo Edit & Add New Tenant */}
+                {isDeveloper && (() => {
+                  const activeTenant = tenants.find((t) => t.id === selectedTenantId) || tenants[0];
+                  return (
+                    <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <label className="block text-xs font-semibold text-slate-700">
+                          Organization Tenant (Developer Mode)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowInlineNewTenant((prev) => !prev);
+                            setTenantBannerMsg(null);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-md transition cursor-pointer shadow-2xs"
+                        >
+                          {showInlineNewTenant ? (
+                            <>
+                              <X className="w-3 h-3" />
+                              <span>Close New Tenant</span>
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="w-3 h-3 text-rose-600" />
+                              <span>Add New Tenant</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-3 flex-wrap">
+                        {/* Selected Tenant Logo Preview */}
+                        {activeTenant?.logo_url ? (
+                          <img
+                            src={activeTenant.logo_url}
+                            alt={activeTenant.name}
+                            className="w-9 h-9 rounded-lg object-contain bg-white border border-slate-200 p-0.5 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-9 h-9 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
+                            <Building2 className="w-4 h-4" />
+                          </div>
+                        )}
+
+                        <select
+                          value={selectedTenantId}
+                          onChange={(e) => setSelectedTenantId(e.target.value)}
+                          className="flex-1 min-w-[220px] px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400"
+                        >
+                          {tenants.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name} ({t.id.slice(0, 8)}...)
+                            </option>
+                          ))}
+                        </select>
+
+                        {activeTenant && (
+                          <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-200 rounded-lg bg-white hover:bg-slate-100 text-slate-700 cursor-pointer transition shadow-2xs shrink-0">
+                            {uploadingLogoTenantId === activeTenant.id ? (
+                              <>
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin text-rose-500" />
+                                <span>Uploading...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Upload className="w-3.5 h-3.5 text-slate-500" />
+                                <span>{activeTenant.logo_url ? "Change Tenant Logo" : "Upload Tenant Logo"}</span>
+                              </>
+                            )}
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                              className="hidden"
+                              disabled={uploadingLogoTenantId === activeTenant.id}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) handleUploadTenantLogo(activeTenant.id, file);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
+                        )}
+                      </div>
+
+                      {tenantBannerMsg && (
+                        <div
+                          className={`p-2.5 rounded-lg text-xs flex items-center justify-between gap-2 border ${
+                            tenantBannerMsg.type === "success"
+                              ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                              : "bg-rose-50 border-rose-200 text-rose-800"
+                          }`}
+                        >
+                          <span>{tenantBannerMsg.text}</span>
+                          <button
+                            type="button"
+                            onClick={() => setTenantBannerMsg(null)}
+                            className="opacity-70 hover:opacity-100 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+
+                      {showInlineNewTenant && (
+                        <div className="pt-3 mt-1 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              New Tenant Name *
+                            </label>
+                            <input
+                              type="text"
+                              value={newTenantName}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setNewTenantName(val);
+                                setNewTenantSlug(
+                                  val
+                                    .toLowerCase()
+                                    .replace(/[^a-z0-9]+/g, "-")
+                                    .replace(/^-+|-+$/g, "")
+                                );
+                              }}
+                              placeholder="e.g. Acme Staffing"
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              Slug *
+                            </label>
+                            <input
+                              type="text"
+                              value={newTenantSlug}
+                              onChange={(e) => setNewTenantSlug(e.target.value)}
+                              placeholder="acme-staffing"
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg font-mono focus:outline-none focus:border-slate-400"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              Logo (Optional)
+                            </label>
+                            <label className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-white border border-dashed border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer text-slate-600 truncate">
+                              <Upload className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">
+                                {newTenantLogoFile ? newTenantLogoFile.name : "Choose Logo"}
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                                className="hidden"
+                                onChange={(e) => setNewTenantLogoFile(e.target.files?.[0] || null)}
+                              />
+                            </label>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={creatingTenant}
+                            onClick={(e) => handleCreateTenant(e as unknown as React.FormEvent)}
+                            className="px-3 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-black text-white rounded-lg transition shadow-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            {creatingTenant ? (
+                              <>
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                <span>Saving...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Save Tenant</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Personal Information */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -924,7 +1118,14 @@ export default function TeamPage() {
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Account Tier</label>
                     <select
                       value={accountTier}
-                      onChange={(e) => setAccountTier(e.target.value)}
+                      onChange={(e) => {
+                        const tier = e.target.value;
+                        setAccountTier(tier);
+                        if (tier === "developer" || tier === "tenant_super_admin") {
+                          setSelectedModules(AVAILABLE_MODULES.map((m) => m.id));
+                          setSelectedClients(clients.map((c) => c.id));
+                        }
+                      }}
                       className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400"
                     >
                       <option value="tenant_user">Standard User (Recruiter/Staff)</option>
@@ -1044,6 +1245,207 @@ export default function TeamPage() {
                 </div>
               </form>
             )}
+          </div>
+        )}
+
+        {/* TAB 3: DEVELOPER TENANTS & BRANDING */}
+        {activeTab === "tenants" && isDeveloper && (
+          <div className="space-y-5">
+            {tenantBannerMsg && (
+              <div
+                className={`p-3 rounded-xl text-xs flex items-center justify-between gap-2 border ${
+                  tenantBannerMsg.type === "success"
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    : "bg-rose-50 border-rose-200 text-rose-800"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {tenantBannerMsg.type === "success" ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{tenantBannerMsg.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTenantBannerMsg(null)}
+                  className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              {/* Create New Tenant Form */}
+              <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-5">
+                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2 pb-3 border-b border-slate-100">
+                  <Plus className="w-4 h-4 text-rose-600" />
+                  <span>Add New Tenant</span>
+                </h2>
+                <form onSubmit={handleCreateTenant} className="mt-4 space-y-3.5 text-xs">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Tenant Organization Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={newTenantName}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewTenantName(val);
+                        setNewTenantSlug(
+                          val
+                            .toLowerCase()
+                            .replace(/[^a-z0-9]+/g, "-")
+                            .replace(/^-+|-+$/g, "")
+                        );
+                      }}
+                      placeholder="e.g. Acme Staffing Pvt Ltd"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Slug *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={newTenantSlug}
+                      onChange={(e) => setNewTenantSlug(e.target.value)}
+                      placeholder="e.g. acme-staffing"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono text-[11px] focus:outline-none focus:border-slate-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Billing Tier
+                    </label>
+                    <select
+                      value={newTenantTier}
+                      onChange={(e) => setNewTenantTier(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-slate-400"
+                    >
+                      <option value="standard">Standard</option>
+                      <option value="enterprise">Enterprise</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Tenant Logo (Optional)
+                    </label>
+                    <label className="flex items-center justify-center gap-2 px-3 py-2.5 border border-dashed border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer text-slate-600">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span className="truncate">
+                        {newTenantLogoFile ? newTenantLogoFile.name : "Choose PNG / JPG / SVG (max 1MB)"}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        className="hidden"
+                        onChange={(e) => setNewTenantLogoFile(e.target.files?.[0] || null)}
+                      />
+                    </label>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={creatingTenant}
+                    className="w-full py-2.5 bg-slate-900 hover:bg-black text-white font-semibold rounded-lg transition shadow-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {creatingTenant ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Creating Tenant...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Building2 className="w-3.5 h-3.5" />
+                        <span>Save New Tenant</span>
+                      </>
+                    )}
+                  </button>
+                </form>
+              </div>
+
+              {/* Existing Tenants & Logo Upload */}
+              <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl shadow-xs p-5">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Registered Tenants ({tenants.length})
+                    </h2>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Upload or update a tenant&apos;s logo to display it in the top navigation header.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-4 divide-y divide-slate-100">
+                  {tenants.map((t) => (
+                    <div
+                      key={t.id}
+                      className="py-3.5 flex items-center justify-between gap-4 flex-wrap"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        {t.logo_url ? (
+                          <img
+                            src={t.logo_url}
+                            alt={t.name}
+                            className="w-10 h-10 rounded-lg object-contain bg-white border border-slate-200 p-1 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-500 shrink-0">
+                            <Building2 className="w-4 h-4" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-semibold text-xs text-slate-900 truncate">
+                            {t.name}
+                          </div>
+                          <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5">
+                            <span className="font-mono">{t.slug || t.id.slice(0, 8)}</span>
+                            <span>•</span>
+                            <span className="capitalize">{t.billing_tier || "standard"}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white hover:bg-slate-50 text-slate-700 cursor-pointer transition shadow-2xs shrink-0">
+                        {uploadingLogoTenantId === t.id ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin text-rose-500" />
+                            <span>Uploading...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Upload className="w-3.5 h-3.5 text-slate-500" />
+                            <span>{t.logo_url ? "Change Logo" : "Upload Logo"}</span>
+                          </>
+                        )}
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                          className="hidden"
+                          disabled={uploadingLogoTenantId === t.id}
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleUploadTenantLogo(t.id, file);
+                            e.target.value = "";
+                          }}
+                        />
+                      </label>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </main>

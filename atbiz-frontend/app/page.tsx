@@ -43,7 +43,7 @@ export default function WelcomePage() {
       </div>
 
       {/* Main Centered White Card */}
-      <div className="relative z-10 w-full max-w-[960px] min-h-[540px] rounded-[24px] bg-white shadow-[0_32px_90px_-18px_rgba(0,0,0,0.28)] overflow-hidden flex flex-col justify-between">
+      <div className="relative z-10 w-full max-w-[960px] min-h-[460px] rounded-[24px] bg-white shadow-[0_32px_90px_-18px_rgba(0,0,0,0.28)] overflow-hidden flex flex-col">
         {/* Full-Height Right Enterprise Fire/Ember Visual */}
         <div
           aria-hidden="true"
@@ -116,66 +116,50 @@ export default function WelcomePage() {
 
           <div className="absolute inset-0 z-10 flex flex-col justify-between p-8 sm:p-10 pointer-events-none">
             <div className="flex justify-end">
-              <span className="text-[10px] leading-[1.35] text-white/85 font-medium tracking-wide text-right">
-                Automated
-                <br />
-                screening
-              </span>
+
             </div>
             <div className="flex items-end justify-between pl-6">
-              <span className="text-[10px] leading-[1.35] text-black/55 font-medium tracking-wide">
-                Smart
-                <br />
-                parsing
-              </span>
-              <span className="text-[10px] leading-[1.35] text-white/90 font-medium tracking-wide text-right">
-                Seamless offer
-                <br />
-                &amp; onboarding
-              </span>
+
             </div>
           </div>
 
           <div className="absolute inset-0 z-20 flex items-center justify-center pl-20 pt-8">
             <span className="text-2xl sm:text-[32px] font-bold tracking-[0.28em] text-white drop-shadow-[0_2px_14px_rgba(127,29,29,0.55)]">
-              SPARq
+              sparq
             </span>
           </div>
         </div>
 
         {/* Left Content Column (overlaid cleanly on white left half) */}
-        <div className="relative z-20 w-full md:w-[50%] flex-1 px-8 sm:px-14 py-9 sm:py-11 flex flex-col justify-between">
+        <div className="relative z-20 w-full md:w-[50%] flex-1 px-8 sm:px-14 py-8 sm:py-10 flex flex-col gap-8 sm:gap-10">
           {/* Top-Left Brand */}
           <div>
             <Link
               href="/"
               className="text-xs sm:text-[13px] font-bold tracking-[0.18em] text-black"
             >
-              SPARq
+              sparq
             </Link>
           </div>
 
-          {/* Headline */}
-          <div className="my-10 md:my-0">
-            <h1 className="text-[28px] sm:text-[34px] font-bold tracking-[0.04em] text-black leading-[1.16] uppercase">
-              Welcome to our
+          {/* Headline + Description & Pill CTA */}
+          <div className="space-y-4">
+            <h1 className="text-[22px] sm:text-[27px] font-bold tracking-[0.03em] text-black leading-[1.18] uppercase">
+              <span className="whitespace-nowrap">TALENT ACQUISITION,</span>
               <br />
-              Hiring Studio
+              REFINED
             </h1>
-          </div>
 
-          {/* Description & Pill CTA */}
-          <div className="max-w-[300px] space-y-3.5">
-            <p className="text-[12px] sm:text-[13px] text-black/80 leading-relaxed">
-              We power clean, fast, and intelligent workforce operations for
-              your teams.
-            </p>
-            <p className="text-[12px] sm:text-[13px] text-black/75 leading-relaxed">
-              Resume ingestion, automated screening, and offer management —
-              everything you need to scale hiring effortlessly.
-            </p>
+            <div className="max-w-[340px] space-y-2.5">
+              <p className="text-[12px] sm:text-[13px] text-black/80 leading-relaxed">
+                A structured, dependable process that brings the right people to your organisation, from first application to final offer.
+              </p>
+              <p className="text-[12px] sm:text-[13px] text-black/75 leading-relaxed">
+                Resume ingestion, automated screening, and offer management —
+                everything you need to scale hiring effortlessly.
+              </p>
 
-            <div className="pt-3">
+              <div className="pt-2">
               {authLoading ? (
                 <span className="inline-block text-xs text-black/40">
                   Verifying session...
@@ -188,6 +172,7 @@ export default function WelcomePage() {
                   {user ? "enter portal" : "sign in"}
                 </Link>
               )}
+              </div>
             </div>
           </div>
         </div>
