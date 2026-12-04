@@ -680,7 +680,7 @@ async def test_webhook_successful_processing_complete_payload():
 
     assert result["status"] == "success"
     assert result["attempt_id"] == "att_001_prod"
-    assert result["user_identifier"] == cycle_id
+    assert result["cycle_id"] == cycle_id
     assert result["call_status"] == "COMPLETED"
 
 
@@ -2476,8 +2476,8 @@ async def test_webhook_coerces_float_duration_and_handles_missing_recording_url(
 
     mock_supabase = MagicMock()
     sarvam = SarvamService(
-        webhook_auth_mode="inline_token",
-        webhook_token="test-inline-token",
+        webhook_auth_mode="signed",
+        signing_secret=TEST_SIGNING_SECRET,
     )
     service = ScreeningService(db_client=mock_supabase)
     service.sarvam = sarvam
@@ -2536,9 +2536,12 @@ async def test_webhook_coerces_float_duration_and_handles_missing_recording_url(
         "final_variables": {"recommendation": "shortlist", "match_score": 82},
     }
 
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     res = await service.process_sarvam_webhook(
-        raw_body=json.dumps(payload).encode("utf-8"),
-        inline_token="test-inline-token",
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
     )
 
     assert res["status"] == "success"
@@ -2671,8 +2674,8 @@ async def test_webhook_supports_interaction_id_output_vars_and_schedules_recordi
 
     mock_supabase = MagicMock()
     sarvam = SarvamService(
-        webhook_auth_mode="inline_token",
-        webhook_token="test-inline-token",
+        webhook_auth_mode="signed",
+        signing_secret=TEST_SIGNING_SECRET,
     )
     service = ScreeningService(db_client=mock_supabase)
     service.sarvam = sarvam
@@ -2721,9 +2724,12 @@ async def test_webhook_supports_interaction_id_output_vars_and_schedules_recordi
         "output_agent_variables": {"screening_score": "88", "recommendation": "shortlist"},
     }
 
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig, ts = _make_sarvam_signature(raw_body)
     res = await service.process_sarvam_webhook(
-        raw_body=json.dumps(payload).encode("utf-8"),
-        inline_token="test-inline-token",
+        raw_body=raw_body,
+        sarvam_signature=sig,
+        sarvam_timestamp=ts,
         background_tasks=bg_tasks,
     )
 
@@ -2740,7 +2746,7 @@ async def test_webhook_next_action_status_null_marks_failed_and_output_vars_take
     from app.services.sarvam_service import SarvamService
 
     mock_supabase = MagicMock()
-    sarvam = SarvamService(webhook_auth_mode="inline_token", webhook_token="test-inline-token")
+    sarvam = SarvamService(webhook_auth_mode="signed", signing_secret=TEST_SIGNING_SECRET)
     service = ScreeningService(db_client=mock_supabase)
     service.sarvam = sarvam
 
@@ -2785,12 +2791,49 @@ async def test_webhook_next_action_status_null_marks_failed_and_output_vars_take
         "failure_reason": "No answer after 30s",
         "executed_at": "2026-12-02T06:00:00Z",
     }
+    raw_failed = json.dumps(failed_payload).encode("utf-8")
+    sig_f, ts_f = _make_sarvam_signature(raw_failed)
     res = await service.process_sarvam_webhook(
-        raw_body=json.dumps(failed_payload).encode("utf-8"),
-        inline_token="test-inline-token",
+        raw_body=raw_failed,
+        sarvam_signature=sig_f,
+        sarvam_timestamp=ts_f,
     )
     assert res["status"] == "success"
     assert any(u.get("status") == "FAILED" for u in cycle_updates)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_analytics_sync_flag():
+    """Verify Analytics scheduler does not start or run when ANALYTICS_SYNC_ENABLED is false."""
+    from unittest.mock import AsyncMock
+    from app.services.scheduler import SyncScheduler
+
+    sched = SyncScheduler()
+    created_coros = []
+
+    def fake_create_task(coro):
+        created_coros.append(coro)
+        coro.close()
+        task = MagicMock()
+        task.done.return_value = False
+        return task
+
+    with patch("app.services.scheduler.settings.ANALYTICS_SYNC_ENABLED", False), \
+         patch("app.services.scheduler.asyncio.create_task", side_effect=fake_create_task), \
+         patch("app.services.analytics_sync_service.analytics_sync_service.sync_window", new_callable=AsyncMock) as mock_sync:
+        sched.start()
+        assert len(created_coros) == 1
+        assert sched._analytics_task is None
+        await sched._analytics_loop()
+        mock_sync.assert_not_awaited()
+
+    created_coros.clear()
+    sched2 = SyncScheduler()
+    with patch("app.services.scheduler.settings.ANALYTICS_SYNC_ENABLED", True), \
+         patch("app.services.scheduler.asyncio.create_task", side_effect=fake_create_task):
+        sched2.start()
+        assert len(created_coros) == 2
+        assert sched2._analytics_task is not None
 
 
 

@@ -7,6 +7,7 @@ import { useAuth } from "@/src/context/AuthContext";
 import { supabase } from "@/src/lib/supabase";
 import TeamManagementModal from "@/src/components/TeamManagementModal";
 import AiScreeningModal from "@/src/components/AiScreeningModal";
+import ScreeningReportModal, { ScreeningReportData } from "@/src/components/ScreeningReportModal";
 import {
   Search,
   RefreshCw,
@@ -144,6 +145,8 @@ const API_BASE = "";
 const STATUS_OPTIONS = [
   { label: "New", color: "bg-slate-500", text: "text-slate-700" },
   { label: "AI Call Initiated", color: "bg-amber-500", text: "text-amber-700" },
+  { label: "AI Call Completed", color: "bg-emerald-500", text: "text-emerald-700" },
+  { label: "AI Calling Failed", color: "bg-red-500", text: "text-red-700" },
   { label: "Offer Sent", color: "bg-teal-500", text: "text-teal-700" },
   { label: "Accepted", color: "bg-indigo-600", text: "text-indigo-700" },
   { label: "Rejected", color: "bg-rose-500", text: "text-rose-700" },
@@ -253,6 +256,21 @@ export default function ResumeDeskDashboard() {
   const [expandedSites, setExpandedSites] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
+  const [statusMenuLocation, setStatusMenuLocation] = useState<"toolbar" | "header" | null>(null);
+
+  useEffect(() => {
+    if (!statusMenuLocation) return;
+    const close = () => setStatusMenuLocation(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [statusMenuLocation]);
 
   // Pagination & Sorting state
   const [page, setPage] = useState(1);
@@ -342,6 +360,16 @@ export default function ResumeDeskDashboard() {
   const [screeningReport, setScreeningReport] = useState<any | null>(null);
   const [screeningReportLoading, setScreeningReportLoading] = useState(false);
   const [screeningReportError, setScreeningReportError] = useState<string | null>(null);
+  const [generatedReport, setGeneratedReport] = useState<{
+    application_id?: string;
+    report_status: string;
+    report_generated_at?: string | null;
+    report_data?: ScreeningReportData | null;
+    report_error?: string | null;
+  } | null>(null);
+  const [generatedReportLoading, setGeneratedReportLoading] = useState(false);
+  const [showFullReportModal, setShowFullReportModal] = useState(false);
+  const [downloadingReportPdf, setDownloadingReportPdf] = useState(false);
   const [newNoteText, setNewNoteText] = useState("");
   const [isSubmittingNote, setIsSubmittingNote] = useState(false);
 
@@ -365,10 +393,59 @@ export default function ResumeDeskDashboard() {
       }
       const data = await res.json();
       setScreeningReport(data);
+
+      if (data?.application_id) {
+        setGeneratedReportLoading(true);
+        try {
+          const repRes = await fetch(`/api/screening/applications/${data.application_id}/report`, { headers });
+          if (repRes.ok) {
+            const repData = await repRes.json();
+            setGeneratedReport(repData);
+          } else {
+            setGeneratedReport(null);
+          }
+        } catch {
+          setGeneratedReport(null);
+        } finally {
+          setGeneratedReportLoading(false);
+        }
+      } else {
+        setGeneratedReport(null);
+      }
     } catch (err: any) {
       setScreeningReportError(err.message || "Failed to load AI screening report");
     } finally {
       setScreeningReportLoading(false);
+    }
+  };
+
+  const handleDownloadReportPdf = async () => {
+    const appId = generatedReport?.application_id || screeningReport?.application_id;
+    if (!appId) return;
+    setDownloadingReportPdf(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch(`/api/screening/applications/${appId}/report/pdf`, { headers });
+      if (!res.ok) throw new Error("Failed to download report PDF");
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const candidateFullName = [activeCandidate?.first_name, activeCandidate?.last_name].filter(Boolean).join("_");
+      const rawName = generatedReport?.report_data?.candidate?.name || candidateFullName || "Candidate";
+      const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, "_");
+      a.download = `${safeName}_Screening_Report.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setDownloadingReportPdf(false);
     }
   };
 
@@ -378,6 +455,8 @@ export default function ResumeDeskDashboard() {
     } else {
       setScreeningReport(null);
       setScreeningReportError(null);
+      setGeneratedReport(null);
+      setShowFullReportModal(false);
     }
   }, [activeCandidate?.id]);
 
@@ -1932,23 +2011,54 @@ export default function ResumeDeskDashboard() {
               {/* Status Filter Dropdown Bar */}
               <div className="mb-2 flex items-center justify-between text-xs">
                 <div className="flex items-center gap-2">
-                  <div className="relative inline-block text-left">
-                    <select
-                      value={statusFilter}
-                      onChange={(e) => {
-                        setStatusFilter(e.target.value);
-                        setPage(1);
-                      }}
-                      className="text-xs font-medium text-slate-700 bg-white border border-transparent hover:border-slate-200 rounded px-2 py-1 cursor-pointer focus:outline-none"
+                  <div className="relative inline-block text-left" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      onClick={() => setStatusMenuLocation((prev) => (prev === "toolbar" ? null : "toolbar"))}
+                      className={`text-xs font-medium border rounded-md px-2.5 py-1 shadow-xs cursor-pointer flex items-center gap-1.5 transition-colors ${
+                        statusFilter !== "All"
+                          ? "text-rose-700 font-semibold bg-rose-50 border-rose-300"
+                          : "text-slate-700 bg-white border-slate-300 hover:border-slate-400"
+                      }`}
                     >
-                      <option value="All">Status: All ▾</option>
-                      <option value="New">Status: New</option>
-
-                      <option value="AI Call Initiated">Status: AI Call Initiated</option>
-                      <option value="Offer Sent">Status: Offer Sent</option>
-                      <option value="Accepted">Status: Accepted</option>
-                      <option value="Rejected">Status: Rejected</option>
-                    </select>
+                      <span>Status: {statusFilter}</span>
+                      <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                    </button>
+                    {statusMenuLocation === "toolbar" && (
+                      <div className="absolute left-0 top-full mt-1 z-50 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStatusFilter("All");
+                            setPage(1);
+                            setStatusMenuLocation(null);
+                          }}
+                          className={`w-full text-left px-3 py-1.5 text-xs flex items-center gap-2 hover:bg-slate-50 cursor-pointer ${
+                            statusFilter === "All" ? "font-semibold text-rose-700 bg-rose-50/60" : "text-slate-700"
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full bg-slate-300" />
+                          <span>All</span>
+                        </button>
+                        {STATUS_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            onClick={() => {
+                              setStatusFilter(opt.label);
+                              setPage(1);
+                              setStatusMenuLocation(null);
+                            }}
+                            className={`w-full text-left px-3 py-1.5 text-xs flex items-center gap-2 hover:bg-slate-50 cursor-pointer ${
+                              statusFilter === opt.label ? "font-semibold text-rose-700 bg-rose-50/60" : "text-slate-700"
+                            }`}
+                          >
+                            <span className={`w-2 h-2 rounded-full ${opt.color}`} />
+                            <span>{opt.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   {selectedCount > 0 && (
@@ -1979,8 +2089,8 @@ export default function ResumeDeskDashboard() {
               </div>
 
               {/* Table Container */}
-              <div className="border border-slate-200 rounded overflow-hidden">
-                <div className="overflow-x-auto">
+              <div className="border border-slate-200 rounded">
+                <div className="overflow-x-auto overflow-y-visible">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead className="bg-[#f8fafc] border-b border-slate-200 text-slate-600 font-medium">
                       <tr>
@@ -2065,22 +2175,70 @@ export default function ResumeDeskDashboard() {
                           </div>
                         </th>
 
-                        {/* Status Header (Sortable) */}
-                        <th
-                          onClick={() => handleSort("status")}
-                          className="py-2.5 px-3 font-medium cursor-pointer hover:bg-slate-100/80 transition-colors select-none group"
-                          title="Click to sort by Status"
-                        >
+                        {/* Status Header (Filterable & Sortable) */}
+                        <th className="py-2 px-3 font-medium select-none relative" onClick={(e) => e.stopPropagation()}>
                           <div className="flex items-center gap-1.5">
-                            <span className={sortBy === "status" ? "text-slate-900 font-semibold" : ""}>Status</span>
-                            <span className="text-[10px]">
+                            <button
+                              type="button"
+                              aria-label="Filter by Status"
+                              onClick={() => setStatusMenuLocation((prev) => (prev === "header" ? null : "header"))}
+                              className={`text-xs font-medium border rounded px-2 py-1 cursor-pointer flex items-center gap-1.5 transition-colors ${
+                                statusFilter !== "All"
+                                  ? "text-rose-700 font-semibold bg-rose-50 border-rose-300"
+                                  : "text-slate-700 bg-white border-slate-300 hover:border-slate-400"
+                              }`}
+                            >
+                              <span>Status: {statusFilter}</span>
+                              <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSort("status")}
+                              title="Click to sort by Status"
+                              className="text-[10px] px-1 py-0.5 rounded hover:bg-slate-100 cursor-pointer"
+                            >
                               {sortBy === "status" ? (
                                 sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
                               ) : (
-                                <span className="text-slate-300 group-hover:text-slate-500">⇅</span>
+                                <span className="text-slate-400 hover:text-slate-600">⇅</span>
                               )}
-                            </span>
+                            </button>
                           </div>
+                          {statusMenuLocation === "header" && (
+                            <div className="absolute left-3 top-full mt-1 z-50 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 font-normal">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStatusFilter("All");
+                                  setPage(1);
+                                  setStatusMenuLocation(null);
+                                }}
+                                className={`w-full text-left px-3 py-1.5 text-xs flex items-center gap-2 hover:bg-slate-50 cursor-pointer ${
+                                  statusFilter === "All" ? "font-semibold text-rose-700 bg-rose-50/60" : "text-slate-700"
+                                }`}
+                              >
+                                <span className="w-2 h-2 rounded-full bg-slate-300" />
+                                <span>All</span>
+                              </button>
+                              {STATUS_OPTIONS.map((opt) => (
+                                <button
+                                  key={opt.label}
+                                  type="button"
+                                  onClick={() => {
+                                    setStatusFilter(opt.label);
+                                    setPage(1);
+                                    setStatusMenuLocation(null);
+                                  }}
+                                  className={`w-full text-left px-3 py-1.5 text-xs flex items-center gap-2 hover:bg-slate-50 cursor-pointer ${
+                                    statusFilter === opt.label ? "font-semibold text-rose-700 bg-rose-50/60" : "text-slate-700"
+                                  }`}
+                                >
+                                  <span className={`w-2 h-2 rounded-full ${opt.color}`} />
+                                  <span>{opt.label}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </th>
 
                         {/* Comments Header (Sortable) */}
@@ -2791,6 +2949,63 @@ export default function ResumeDeskDashboard() {
                       </div>
                     )}
 
+                    {/* Generated Screening Report */}
+                    <div className="p-3 bg-white border border-slate-200 rounded space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-700">
+                          Generated Screening Report
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full ${
+                            generatedReport?.report_status === "ready"
+                              ? "bg-emerald-100 text-emerald-700"
+                              : generatedReport?.report_status === "partial"
+                              ? "bg-amber-100 text-amber-700"
+                              : generatedReport?.report_status === "failed"
+                              ? "bg-rose-100 text-rose-700"
+                              : "bg-slate-100 text-slate-600"
+                          }`}
+                        >
+                          {generatedReportLoading
+                            ? "Loading..."
+                            : generatedReport?.report_status || "not_generated"}
+                        </span>
+                      </div>
+
+                      {generatedReport?.report_generated_at && (
+                        <div className="text-[10px] text-slate-500">
+                          Generated: {formatTime(generatedReport.report_generated_at)}
+                        </div>
+                      )}
+
+                      {generatedReport?.report_error && (
+                        <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                          {generatedReport.report_error}
+                        </p>
+                      )}
+
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowFullReportModal(true)}
+                          disabled={!generatedReport?.report_data}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>View Full Report</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadReportPdf}
+                          disabled={!generatedReport?.report_data || downloadingReportPdf}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>{downloadingReportPdf ? "Generating..." : "Download PDF"}</span>
+                        </button>
+                      </div>
+                    </div>
+
                     {/* Call Attempts / Interactions */}
                     {screeningReport.interactions && screeningReport.interactions.length > 0 && (
                       <div className="space-y-1.5">
@@ -3201,6 +3416,15 @@ export default function ResumeDeskDashboard() {
             fetchScreeningReport(activeCandidate.id);
           }
         }}
+      />
+
+      <ScreeningReportModal
+        isOpen={showFullReportModal}
+        onClose={() => setShowFullReportModal(false)}
+        reportData={generatedReport?.report_data || null}
+        reportStatus={generatedReport?.report_status || "not_generated"}
+        onDownloadPdf={handleDownloadReportPdf}
+        downloadingPdf={downloadingReportPdf}
       />
     </div>
   );

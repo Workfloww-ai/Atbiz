@@ -14,6 +14,9 @@ from app.config import settings
 from app.database import get_supabase
 from app.dependencies.auth import AuthUser
 from app.services.sarvam_service import sarvam_service, SarvamService
+from app.services.report_builder import redact_pii_text
+from app.utils.interaction_status import normalize_interaction_status
+from app.utils.pii_sanitizer import SanitizationError, sanitize_sarvam_payload, sanitize_text
 
 logger = logging.getLogger("screening_service")
 logger.setLevel(logging.INFO)
@@ -210,9 +213,12 @@ def format_transcript_turns(transcript_data: Any) -> Optional[str]:
             if isinstance(turn, dict):
                 speaker_raw = str(turn.get("speaker") or turn.get("role") or "Speaker").lower()
                 speaker = "Agent" if speaker_raw == "agent" else ("Candidate" if speaker_raw in ("user", "candidate") else speaker_raw.capitalize())
-                text = str(turn.get("text") or turn.get("en_text") or turn.get("indic_text") or turn.get("content") or "").strip()
-                if text:
-                    formatted_turns.append(f"{speaker}: {text}")
+                en_text = str(turn.get("en_text") or turn.get("text") or turn.get("content") or "").strip()
+                indic_text = str(turn.get("indic_text") or "").strip()
+                if en_text and indic_text and en_text != indic_text:
+                    formatted_turns.append(f"{speaker}: {en_text} ({indic_text})")
+                elif en_text or indic_text:
+                    formatted_turns.append(f"{speaker}: {en_text or indic_text}")
             elif isinstance(turn, str) and turn.strip():
                 formatted_turns.append(turn.strip())
         return "\n".join(formatted_turns) if formatted_turns else None
@@ -363,7 +369,15 @@ class ScreeningService:
         into campaigns via CSV upload or chat workflow; this method prepares the cohort records
         and returns the compliant CSV payload without claiming calls are dispatched automatically.
         """
-        tenant_id = auth_user.tenant_id or settings.DEFAULT_TENANT_ID
+        if auth_user.tenant_id:
+            tenant_id = auth_user.tenant_id
+        elif auth_user.is_developer:
+            tenant_id = settings.DEFAULT_TENANT_ID
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: User is not assigned to a tenant",
+            )
         accepted: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
 
@@ -856,7 +870,7 @@ class ScreeningService:
             or ""
         ).strip()
         user_phone_number = payload.get("user_phone_number") or payload.get("phone_number")
-        call_status = str(payload.get("status") or payload.get("completion_status") or payload.get("call_status") or "COMPLETED").upper()
+        raw_call_status = payload.get("status") or payload.get("completion_status") or payload.get("call_status")
         connectivity_status = payload.get("connectivity_status") or payload.get("telephony_status")
         raw_duration = payload.get("call_duration_seconds")
         if raw_duration is None:
@@ -874,8 +888,17 @@ class ScreeningService:
         transcript_raw = payload.get("transcript") or payload.get("interaction_transcript") or payload.get("transcript_turns")
 
         if not user_identifier and not user_phone_number:
-            logger.warning(f"Webhook received without user_identifier / cycle_id: {payload}")
+            logger.warning(
+                f"Webhook received without cycle identifier: attempt_id={attempt_id or None}, keys={sorted(payload.keys())}"
+            )
             return {"status": "ignored", "reason": "missing_user_identifier"}
+
+        try:
+            call_status = normalize_interaction_status(str(raw_call_status) if raw_call_status is not None else None)
+        except ValueError as exc:
+            safe_diag = redact_pii_text(str(exc))
+            logger.warning(f"Unsupported webhook interaction status for attempt_id={attempt_id or None}: {safe_diag}")
+            return {"status": "ignored", "reason": "unsupported_status"}
 
         # 4. Locate the screening cycle and verify tenant isolation
         cycle = None
@@ -889,8 +912,8 @@ class ScreeningService:
                     .execute()
                 )
                 cycle = cycle_res.data
-            except Exception as e:
-                logger.debug(f"Direct cycle lookup by user_identifier {user_identifier} did not match: {e}")
+            except Exception:
+                logger.debug("Direct cycle lookup by transient identifier did not match")
 
         # Fallback: lookup cycle by normalized phone number if user_identifier did not resolve directly
         if not cycle and user_phone_number:
@@ -909,19 +932,44 @@ class ScreeningService:
                 if phone_res.data:
                     cycle = phone_res.data[0]
                     user_identifier = cycle["id"]
-                    logger.info(f"Resolved screening cycle {user_identifier} via phone lookup: {norm_phone}")
+                    logger.info(f"Resolved screening cycle {cycle['id']} via transient phone fallback")
             except Exception as pe:
-                logger.warning(f"Phone fallback lookup error: {pe}")
+                logger.warning(f"Phone fallback lookup error: {type(pe).__name__}")
 
         if not cycle:
-            logger.warning(f"Webhook received for non-existent screening cycle: identifier={user_identifier}, phone={user_phone_number}")
+            logger.warning(f"Webhook received for non-existent screening cycle: attempt_id={attempt_id or None}")
             return {"status": "ignored", "reason": "cycle_not_found"}
 
         tenant_id = cycle["tenant_id"]
+        cycle_id = cycle["id"]
+
+        # Sanitize payload before any database write; never persist unsanitized PII
+        try:
+            sanitized_payload = sanitize_sarvam_payload(payload)
+        except SanitizationError as san_err:
+            logger.error(f"Webhook payload sanitization failed for cycle {cycle_id}: {san_err}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Webhook payload sanitization failed",
+            )
+
+        raw_failure_reason = sanitized_payload.get("failure_reason") or sanitized_payload.get("error")
+        sanitized_failure_reason = sanitize_text(str(raw_failure_reason)) if raw_failure_reason is not None else None
+        sanitized_base_vars = sanitized_payload.get("final_variables") or sanitized_payload.get("final_agent_variables") or {}
+        sanitized_output_vars = sanitized_payload.get("output_agent_variables") or {}
+        final_vars = {
+            **(sanitized_base_vars if isinstance(sanitized_base_vars, dict) else {}),
+            **(sanitized_output_vars if isinstance(sanitized_output_vars, dict) else {}),
+        }
+        transcript_raw = (
+            sanitized_payload.get("transcript")
+            or sanitized_payload.get("interaction_transcript")
+            or sanitized_payload.get("transcript_turns")
+        )
 
         # Ensure attempt_id is available
         if not attempt_id:
-            attempt_id = f"att_{user_identifier}_{int(datetime.now(timezone.utc).timestamp())}"
+            attempt_id = f"att_{cycle_id}_{int(datetime.now(timezone.utc).timestamp())}"
 
         # 5. Idempotent Attempt Handling in screening_call_interactions
         existing_attempt_res = (
@@ -942,9 +990,11 @@ class ScreeningService:
                 "status": new_status,
                 "connectivity_status": connectivity_status or existing_attempt.get("connectivity_status"),
                 "call_duration_seconds": call_duration if call_duration is not None else existing_attempt.get("call_duration_seconds"),
-                "raw_payload": payload,
+                "raw_payload": sanitized_payload,
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }
+            if sanitized_failure_reason is not None:
+                update_data["failure_reason"] = sanitized_failure_reason
             if completed_at:
                 update_data["completed_at"] = completed_at
             self.supabase.table("screening_call_interactions").update(update_data).eq("id", existing_attempt["id"]).execute()
@@ -955,21 +1005,21 @@ class ScreeningService:
                 self.supabase.table("screening_call_interactions")
                 .select("id")
                 .eq("tenant_id", tenant_id)
-                .eq("cycle_id", user_identifier)
+                .eq("cycle_id", cycle_id)
                 .execute()
             )
             interaction_num = len(existing_cycle_interactions.data or []) + 1
 
             new_interaction_record = {
                 "tenant_id": tenant_id,
-                "cycle_id": user_identifier,
+                "cycle_id": cycle_id,
                 "sarvam_interaction_id": attempt_id,
                 "interaction_number": interaction_num,
                 "status": call_status if call_status in ('INITIATED', 'RINGING', 'IN_PROGRESS', 'COMPLETED', 'BUSY', 'NO_ANSWER', 'FAILED') else 'IN_PROGRESS',
                 "connectivity_status": connectivity_status,
                 "call_duration_seconds": call_duration,
-                "failure_reason": payload.get("failure_reason") or payload.get("error"),
-                "raw_payload": payload,
+                "failure_reason": sanitized_failure_reason,
+                "raw_payload": sanitized_payload,
                 "initiated_at": started_at,
                 "completed_at": completed_at
             }
@@ -997,9 +1047,11 @@ class ScreeningService:
                             "status": new_race_status,
                             "connectivity_status": connectivity_status or existing_race.get("connectivity_status"),
                             "call_duration_seconds": call_duration if call_duration is not None else existing_race.get("call_duration_seconds"),
-                            "raw_payload": payload,
+                            "raw_payload": sanitized_payload,
                             "updated_at": datetime.now(timezone.utc).isoformat()
                         }
+                        if sanitized_failure_reason is not None:
+                            update_race_data["failure_reason"] = sanitized_failure_reason
                         if completed_at:
                             update_race_data["completed_at"] = completed_at
                         self.supabase.table("screening_call_interactions").update(update_race_data).eq("id", existing_race["id"]).execute()
@@ -1019,12 +1071,12 @@ class ScreeningService:
                 "event_type": "call_completed" if call_status == "COMPLETED" else "call_attempt",
                 "sarvam_timestamp": verified_ts,
                 "signature_header": auth_label,
-                "payload": payload,
+                "payload": sanitized_payload,
                 "processed": True
             }
             self.supabase.table("screening_webhook_events").insert(webhook_event_record).execute()
         except Exception as e:
-            logger.warning(f"Error logging webhook event record: {e}")
+            logger.warning(f"Error logging webhook event record: {type(e).__name__}")
 
         # 7. Evaluate Terminal State & Results Persistence
         has_next_action = payload.get("next_action_status") is not None
@@ -1052,13 +1104,23 @@ class ScreeningService:
                 self.supabase.table("screening_cycles").update({
                     "status": "COMPLETED",
                     "completed_at": now_iso
-                }).eq("id", user_identifier).execute()
+                }).eq("id", cycle_id).execute()
+
+            # Advance application stage to 'interviewed' ('AI Call Completed') if still pre-offer
+            try:
+                self.supabase.table("applications").update({
+                    "stage": "interviewed"
+                }).eq("id", cycle["application_id"]).eq("tenant_id", tenant_id).in_(
+                    "stage", ["applied", "screened", "interview_scheduled"]
+                ).execute()
+            except Exception as app_stage_err:
+                logger.warning(f"Could not update application stage to interviewed: {type(app_stage_err).__name__}")
 
             # Format human-readable dialogue transcript from turns
             readable_transcript = format_transcript_turns(transcript_raw)
 
-            # Extract evaluation from final_variables without hallucinating scores
-            call_summary = str(final_vars.get("call_summary") or "").strip()
+            # Extract evaluation from sanitized final_variables without hallucinating scores
+            call_summary = sanitize_text(str(final_vars.get("call_summary") or "").strip())
             recommendation = (final_vars.get("recommendation") or "hold").lower()
             if recommendation not in ("shortlist", "hold", "reject"):
                 recommendation = "hold"
@@ -1097,6 +1159,17 @@ class ScreeningService:
                     "recommendation": recommendation,
                     "notes": call_summary or "Screening completed by Sarvam Voice Agent"
                 }).eq("id", existing_result.data[0]["id"]).execute()
+
+            # Non-blocking report generation from stored webhook payload
+            try:
+                from app.services.analytics_sync_service import analytics_sync_service
+
+                analytics_sync_service.build_report_for_application(
+                    tenant_id=tenant_id,
+                    application_id=cycle["application_id"],
+                )
+            except Exception as rep_err:
+                logger.warning(f"Non-blocking report generation skipped: {redact_pii_text(str(rep_err))}")
 
             # Persist Voice Recording if recording_url or attempt_id present
             if recording_url or attempt_id:
@@ -1154,14 +1227,14 @@ class ScreeningService:
                 "completed_at": now_iso,
                 "error_details": {
                     "attempt_id": attempt_id,
-                    "failure_reason": payload.get("failure_reason") or call_status
+                    "failure_reason": sanitized_failure_reason or call_status
                 }
-            }).eq("id", user_identifier).execute()
+            }).eq("id", cycle_id).execute()
 
         return {
             "status": "success",
             "attempt_id": attempt_id,
-            "user_identifier": user_identifier,
+            "cycle_id": cycle_id,
             "call_status": call_status,
             "interaction_number": interaction_num
         }
@@ -1210,26 +1283,96 @@ class ScreeningService:
         except Exception as exc:
             logger.exception(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
 
+    SIGNED_URL_TTL_SECONDS = 900
+
     def _sign_recording_urls(self, recordings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Resolves canonical 'voice-recordings/<object>' paths into short-lived signed URLs on read."""
+        """Resolves canonical 'voice-recordings/<object>' paths into 900s signed URLs on read."""
         for rec in recordings:
             url = rec.get("storage_url")
             if isinstance(url, str) and url.startswith(("voice-recordings/", "screening-recordings/")):
                 bucket, object_path = url.split("/", 1)
+                signed_url = None
                 try:
-                    signed = self.supabase.storage.from_(bucket).create_signed_url(object_path, 3600)
+                    signed = self.supabase.storage.from_(bucket).create_signed_url(
+                        object_path,
+                        self.SIGNED_URL_TTL_SECONDS,
+                    )
                     signed_url = signed.get("signedURL") or signed.get("signedUrl") if isinstance(signed, dict) else None
-                    if signed_url:
-                        rec["storage_url"] = signed_url
                 except Exception as exc:
-                    logger.debug(f"Could not sign recording path '{url}': {exc}")
+                    logger.warning(f"Could not sign recording for record {rec.get('id')}: {type(exc).__name__}")
+                rec["storage_url"] = signed_url
         return recordings
 
-    def get_application_screening_summary(self, application_id: str, tenant_id: str) -> Dict[str, Any]:
+    def _check_site_or_client_access(
+        self,
+        site_id: Optional[str],
+        client_id: Optional[str],
+        auth_user: AuthUser,
+    ) -> None:
+        if auth_user.is_admin:
+            return
+        if site_id and site_id in auth_user.assigned_site_ids:
+            return
+        if client_id and client_id in auth_user.assigned_client_ids:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: You do not have permission for this application's site or client",
+        )
+
+    def _authorize_application_access(
+        self,
+        application_id: str,
+        tenant_id: str,
+        auth_user: Optional[AuthUser],
+    ) -> None:
+        if auth_user is None:
+            return
+        app_res = (
+            self.supabase.table("applications")
+            .select("id, tenant_id, site_id, client_id")
+            .eq("id", application_id)
+            .eq("tenant_id", tenant_id)
+            .limit(1)
+            .execute()
+        )
+        rows = app_res.data or []
+        if not rows:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Application {application_id} not found",
+            )
+        app_row = rows[0]
+        self._check_site_or_client_access(
+            app_row.get("site_id"),
+            app_row.get("client_id"),
+            auth_user,
+        )
+
+    def _authorize_cohort_access(
+        self,
+        cohort: Dict[str, Any],
+        auth_user: Optional[AuthUser],
+    ) -> None:
+        if auth_user is None or auth_user.is_admin:
+            return
+        if cohort.get("triggered_by_user_id") != auth_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: You do not have permission for this screening cohort",
+            )
+
+    def get_application_screening_summary(
+        self,
+        application_id: str,
+        tenant_id: str,
+        auth_user: Optional[AuthUser] = None,
+    ) -> Dict[str, Any]:
         """Returns the full screening lifecycle and history for an application."""
+        self._authorize_application_access(application_id, tenant_id, auth_user)
         cycles = (
             self.supabase.table("screening_cycles")
-            .select("id, cycle_number, status, normalized_phone, failure_reason, created_at, completed_at")
+            .select("id, cycle_number, status, failure_reason, created_at, completed_at")
             .eq("tenant_id", tenant_id)
             .eq("application_id", application_id)
             .is_("deleted_at", "null")
@@ -1246,6 +1389,7 @@ class ScreeningService:
         res = (
             self.supabase.table("screening_results")
             .select("id, cycle_id, match_score, recommendation, notes, created_at")
+            .eq("tenant_id", tenant_id)
             .eq("application_id", application_id)
             .order("created_at", desc=True)
             .execute()
@@ -1269,6 +1413,7 @@ class ScreeningService:
         app_recs = (
             self.supabase.table("voice_recordings")
             .select("id, cycle_id, candidate_id, application_id, storage_url, duration_seconds, transcription, sentiment, created_at")
+            .eq("tenant_id", tenant_id)
             .eq("application_id", application_id)
             .order("created_at", desc=True)
             .execute()
@@ -1295,7 +1440,7 @@ class ScreeningService:
             cycle_ids = [c["id"] for c in cycles]
             interactions_res = (
                 self.supabase.table("screening_call_interactions")
-                .select("id, cycle_id, sarvam_interaction_id, interaction_number, status, connectivity_status, call_duration_seconds, failure_reason, raw_payload, initiated_at, completed_at, created_at")
+                .select("id, cycle_id, sarvam_interaction_id, interaction_number, status, connectivity_status, call_duration_seconds, failure_reason, initiated_at, completed_at, created_at")
                 .eq("tenant_id", tenant_id)
                 .in_("cycle_id", cycle_ids)
                 .order("created_at", desc=True)
@@ -1316,11 +1461,16 @@ class ScreeningService:
             "history": cycles
         }
 
-    def get_candidate_screening_summary(self, candidate_id: str, tenant_id: str) -> Dict[str, Any]:
+    def get_candidate_screening_summary(
+        self,
+        candidate_id: str,
+        tenant_id: str,
+        auth_user: Optional[AuthUser] = None,
+    ) -> Dict[str, Any]:
         """Finds application for candidate and returns the full screening summary and reports."""
         app_res = (
             self.supabase.table("applications")
-            .select("id")
+            .select("id, site_id, client_id")
             .eq("tenant_id", tenant_id)
             .eq("candidate_id", candidate_id)
             .order("created_at", desc=True)
@@ -1328,9 +1478,15 @@ class ScreeningService:
             .execute()
         )
         if not app_res.data:
+            if auth_user is not None and not auth_user.is_admin:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: No accessible application found for this candidate",
+                )
             recs = (
                 self.supabase.table("voice_recordings")
                 .select("id, cycle_id, candidate_id, application_id, storage_url, duration_seconds, transcription, sentiment, created_at")
+                .eq("tenant_id", tenant_id)
                 .eq("candidate_id", candidate_id)
                 .order("created_at", desc=True)
                 .execute()
@@ -1346,11 +1502,24 @@ class ScreeningService:
                 "interactions": [],
                 "history": []
             }
-        app_id = app_res.data[0]["id"]
-        return self.get_application_screening_summary(app_id, tenant_id)
+        app_row = app_res.data[0]
+        if auth_user is not None:
+            self._check_site_or_client_access(
+                app_row.get("site_id"),
+                app_row.get("client_id"),
+                auth_user,
+            )
+        app_id = app_row["id"]
+        return self.get_application_screening_summary(app_id, tenant_id, auth_user=auth_user)
 
-    def get_application_call_interactions(self, application_id: str, tenant_id: str) -> List[Dict[str, Any]]:
+    def get_application_call_interactions(
+        self,
+        application_id: str,
+        tenant_id: str,
+        auth_user: Optional[AuthUser] = None,
+    ) -> List[Dict[str, Any]]:
         """Returns all individual telephony attempts and interactions for an application's screening cycles."""
+        self._authorize_application_access(application_id, tenant_id, auth_user)
         cycles = (
             self.supabase.table("screening_cycles")
             .select("id, cycle_number")
@@ -1376,13 +1545,18 @@ class ScreeningService:
 
         return interactions
 
-    def get_cohort_csv(self, cohort_id: str, tenant_id: str) -> Dict[str, Any]:
+    def get_cohort_csv(
+        self,
+        cohort_id: str,
+        tenant_id: str,
+        auth_user: Optional[AuthUser] = None,
+    ) -> Dict[str, Any]:
         """
         Retrieves the CSV content for an existing screening cohort.
         """
         cohort_res = (
             self.supabase.table("screening_cohorts")
-            .select("id, cohort_name, status, total_applications")
+            .select("id, cohort_name, status, total_applications, triggered_by_user_id")
             .eq("id", cohort_id)
             .eq("tenant_id", tenant_id)
             .single()
@@ -1394,6 +1568,7 @@ class ScreeningService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Screening cohort {cohort_id} not found"
             )
+        self._authorize_cohort_access(cohort, auth_user)
 
         cycles_res = (
             self.supabase.table("screening_cycles")
@@ -1428,7 +1603,8 @@ class ScreeningService:
         self,
         cohort_id: str,
         tenant_id: str,
-        reason: Optional[str] = "Abandoned before upload"
+        reason: Optional[str] = "Abandoned before upload",
+        auth_user: Optional[AuthUser] = None,
     ) -> Dict[str, Any]:
         """
         Safely cancels an un-uploaded screening cohort and its queued cycles.
@@ -1441,7 +1617,7 @@ class ScreeningService:
         """
         cohort_res = (
             self.supabase.table("screening_cohorts")
-            .select("id, cohort_name, status, metadata")
+            .select("id, cohort_name, status, metadata, triggered_by_user_id")
             .eq("id", cohort_id)
             .eq("tenant_id", tenant_id)
             .single()
@@ -1453,6 +1629,7 @@ class ScreeningService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Screening cohort {cohort_id} not found"
             )
+        self._authorize_cohort_access(cohort, auth_user)
 
         cohort_status = cohort.get("status")
         cohort_meta = cohort.get("metadata") if isinstance(cohort.get("metadata"), dict) else {}
@@ -1502,13 +1679,18 @@ class ScreeningService:
             "message": f"Successfully cancelled cohort and {len(cancelled_cycle_ids)} queued cycles."
         }
 
-    async def get_cohort_status(self, cohort_id: str, tenant_id: str) -> Dict[str, Any]:
+    async def get_cohort_status(
+        self,
+        cohort_id: str,
+        tenant_id: str,
+        auth_user: Optional[AuthUser] = None,
+    ) -> Dict[str, Any]:
         """
         Polls cohort status from Sarvam Campaign API and syncs with Supabase.
         """
         cohort_res = (
             self.supabase.table("screening_cohorts")
-            .select("id, sarvam_cohort_id, sarvam_campaign_id, status, metadata")
+            .select("id, sarvam_cohort_id, sarvam_campaign_id, status, metadata, triggered_by_user_id")
             .eq("id", cohort_id)
             .eq("tenant_id", tenant_id)
             .single()
@@ -1520,6 +1702,7 @@ class ScreeningService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Screening cohort {cohort_id} not found"
             )
+        self._authorize_cohort_access(cohort, auth_user)
 
         sarvam_cohort_id = cohort.get("sarvam_cohort_id")
         if not sarvam_cohort_id:
@@ -1551,11 +1734,12 @@ class ScreeningService:
                     logger.debug(f"Could not fetch rejected records file: {rej_exc}")
 
             if terminal_status in ("completed", "failed") and cohort.get("status") != terminal_status:
+                sanitized_sarvam_status = sanitize_sarvam_payload(sarvam_status) if isinstance(sarvam_status, dict) else sarvam_status
                 self.supabase.table("screening_cohorts").update({
                     "status": terminal_status,
                     "metadata": {
                         **(cohort.get("metadata") or {}),
-                        "sarvam_status": sarvam_status
+                        "sarvam_status": sanitized_sarvam_status
                     }
                 }).eq("id", cohort_id).execute()
 

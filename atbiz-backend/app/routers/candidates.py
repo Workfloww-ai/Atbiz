@@ -313,9 +313,6 @@ def list_candidates(
             app_query = app_query.eq("site_id", site_id)
         if client_id:
             app_query = app_query.eq("client_id", client_id)
-        if status and status.lower() != "all":
-            mapped_stage, _ = DISPLAY_TO_STAGE.get(status, (status.lower(), "active"))
-            app_query = app_query.eq("stage", mapped_stage)
 
         app_res = app_query.execute()
         app_rows = app_res.data or []
@@ -447,18 +444,22 @@ def list_candidates(
             cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
             c["screening_status"] = cycle.get("status") if cycle else None
             
-            if cycle and cycle.get("status") in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
-                c["display_status"] = "AI Call Initiated"
-                c["ai_call_badge"] = "In Progress"
-            elif cycle and cycle.get("status") == "COMPLETED":
-                c["display_status"] = "AI Call Completed"
-                c["ai_call_badge"] = "Completed"
-            elif cycle and cycle.get("status") == "FAILED":
-                c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                c["ai_call_badge"] = "Failed (Retry)"
+            if stage in ("applied", "screened", "interview_scheduled", "interviewed"):
+                if cycle and cycle.get("status") in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
+                    c["display_status"] = "AI Call Initiated"
+                    c["ai_call_badge"] = "In Progress"
+                elif cycle and cycle.get("status") == "COMPLETED":
+                    c["display_status"] = "AI Call Completed"
+                    c["ai_call_badge"] = "Completed"
+                elif cycle and cycle.get("status") == "FAILED":
+                    c["display_status"] = "AI Calling Failed"
+                    c["ai_call_badge"] = "Failed (Retry)"
+                else:
+                    c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
+                    c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
             else:
                 c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
+                c["ai_call_badge"] = "Completed" if (cycle and cycle.get("status") == "COMPLETED") else attrs.get("ai_call_badge", "AI Call")
             file_id = c.get("drive_file_id")
             c["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
             

@@ -231,7 +231,22 @@ than reaching into another domain's internals.
 Before applying a migration, explain its effect and verify it against
 the existing schema. Include rollback or forward-recovery guidance
 appropriate to the change.
+### Strict Database Execution Boundary — Mandatory
 
+- **Never execute SQL queries, SQL scripts, database migrations, schema changes, or any write operation directly against any database.**
+- The AI agent is authorized to make **code-level changes only**, including creating or modifying migration files (`.sql`), backend code, models, schemas, tests, and configuration.
+- The AI agent may inspect database schemas and existing migration history using read-only operations when necessary.
+- The AI agent must never independently apply, execute, deploy, or trigger migrations against Supabase, PostgreSQL, or any other connected database.
+- When a database change is required:
+  1. Create or update the appropriate migration file in the repository.
+  2. Review the SQL for correctness, safety, backward compatibility, and rollback considerations.
+  3. Clearly explain what the migration changes and any execution dependencies.
+  4. Stop and hand over the migration file to the user.
+  5. **The user alone is responsible for reviewing and executing the migration against the database.**
+- Never use Supabase SQL Editor, database RPCs, CLI migration commands, direct PostgreSQL connections, or other tools to bypass this restriction.
+- Do not assume migration execution permission from general task instructions. This restriction is permanent unless the user explicitly changes it.
+
+**Core principle: The agent writes the code and prepares migrations; the user executes all database changes. No exceptions by default.**
 ## 6. API and integration contracts
 
 -   Validate all external input at the API boundary using the project's
