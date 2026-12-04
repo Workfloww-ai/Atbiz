@@ -73,6 +73,66 @@ def _format_stage_display(stage: Optional[str]) -> Optional[str]:
     return STAGE_TO_DISPLAY.get(stage, stage)
 
 
+def _fetch_latest_screening_cycles(supabase, t_id: str, app_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Fetch the latest non-deleted screening cycle per application ID."""
+    cycles_map: Dict[str, Dict[str, Any]] = {}
+    if not app_ids:
+        return cycles_map
+    try:
+        cycles_res = supabase.table("screening_cycles")\
+            .select("id, application_id, status, cycle_number, created_at")\
+            .eq("tenant_id", t_id)\
+            .in_("application_id", app_ids)\
+            .is_("deleted_at", "null")\
+            .order("created_at", desc=True)\
+            .execute()
+        for cy in (cycles_res.data or []):
+            aid = cy.get("application_id")
+            if aid and aid not in cycles_map:
+                cycles_map[aid] = cy
+    except Exception:
+        pass
+    return cycles_map
+
+
+def _compute_display_status_and_badge(
+    stage: str,
+    cycle_status: Optional[str],
+    default_badge: str = "AI Call",
+) -> tuple[str, str]:
+    """Compute dashboard display status and AI call badge from application stage and screening cycle."""
+    if stage in ("applied", "screened", "interview_scheduled", "interviewed"):
+        if cycle_status in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
+            return "AI Call Initiated", "In Progress"
+        if cycle_status == "COMPLETED":
+            return "AI Call Completed", "Completed"
+        if cycle_status == "FAILED":
+            return "AI Calling Failed", "Failed (Retry)"
+        return STAGE_TO_DISPLAY.get(stage, "New"), default_badge
+
+    badge = "Completed" if cycle_status == "COMPLETED" else default_badge
+    return STAGE_TO_DISPLAY.get(stage, "New"), badge
+
+
+def _application_matches_status(
+    app: Dict[str, Any],
+    cycle: Optional[Dict[str, Any]],
+    requested_status: str,
+) -> bool:
+    """Return True if an application (with optional latest screening cycle) matches the requested status filter."""
+    req = requested_status.strip().lower()
+    if not req or req == "all":
+        return True
+    stage = app.get("stage") or "applied"
+    cycle_status = cycle.get("status") if cycle else None
+    display_status, _ = _compute_display_status_and_badge(stage, cycle_status)
+    return (
+        display_status.lower() == req
+        or stage.lower() == req
+        or (app.get("status") or "").lower() == req
+    )
+
+
 def _enrich_status_history(supabase, history_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Batch-resolve changer profile names/emails for application_status_history rows."""
     if not history_rows:
@@ -317,14 +377,27 @@ def list_candidates(
 
     # Enforce client/site scoping for non-admin users
     if not user.is_admin:
-        if site_id and not user.can_access_site(site_id, client_id):
-            raise HTTPException(status_code=403, detail="Access denied for this site")
         if not user.assigned_client_ids and not user.assigned_site_ids:
             return {"data": [], "count": 0, "page": page, "limit": limit}
+        if site_id:
+            effective_client_id = client_id
+            if not effective_client_id:
+                site_res = supabase.table("client_sites")\
+                    .select("client_id")\
+                    .eq("tenant_id", t_id)\
+                    .eq("id", site_id)\
+                    .execute()
+                if site_res.data:
+                    effective_client_id = site_res.data[0].get("client_id")
+            if not user.can_access_site(site_id, effective_client_id):
+                raise HTTPException(status_code=403, detail="Access denied for this site")
+
+    status_filter = (status or "").strip()
+    has_status_filter = bool(status_filter and status_filter.lower() != "all")
 
     # If site_id, client_id, status, or non-admin scoping is active, join through applications
-    if site_id or client_id or status or not user.is_admin:
-        app_query = supabase.table("applications").select("candidate_id, client_id, site_id, stage, status").eq("tenant_id", t_id)
+    if site_id or client_id or has_status_filter or not user.is_admin:
+        app_query = supabase.table("applications").select("id, candidate_id, client_id, site_id, stage, status").eq("tenant_id", t_id)
         if site_id:
             app_query = app_query.eq("site_id", site_id)
         if client_id:
@@ -336,6 +409,16 @@ def list_candidates(
             app_rows = [
                 row for row in app_rows
                 if user.can_access_site(row.get("site_id"), row.get("client_id"))
+            ]
+        if has_status_filter and app_rows:
+            elig_cycles = _fetch_latest_screening_cycles(
+                supabase,
+                t_id,
+                [row["id"] for row in app_rows if row.get("id")],
+            )
+            app_rows = [
+                row for row in app_rows
+                if _application_matches_status(row, elig_cycles.get(row.get("id")), status_filter)
             ]
         app_cand_ids = set(row["candidate_id"] for row in app_rows)
         if filtered_candidate_ids is not None:
@@ -408,6 +491,19 @@ def list_candidates(
                 a for a in apps_data
                 if user.can_access_site(a.get("site_id"), a.get("client_id"))
             ]
+
+        cycles_map: Dict[str, Dict[str, Any]] = {}
+        if has_status_filter and apps_data:
+            cycles_map = _fetch_latest_screening_cycles(
+                supabase,
+                t_id,
+                [a["id"] for a in apps_data if a.get("id")],
+            )
+            apps_data = [
+                a for a in apps_data
+                if _application_matches_status(a, cycles_map.get(a.get("id")), status_filter)
+            ]
+
         apps_map = {a["candidate_id"]: a for a in apps_data}
 
         app_ids = [a["id"] for a in apps_map.values() if a.get("id")]
@@ -431,23 +527,9 @@ def list_candidates(
                 if aid:
                     latest_history_by_app[aid] = enriched_row
 
-        # Fetch active or latest screening cycles for these applications
-        cycles_map = {}
-        if app_ids:
-            try:
-                cycles_res = supabase.table("screening_cycles")\
-                    .select("id, application_id, status, cycle_number, created_at")\
-                    .eq("tenant_id", t_id)\
-                    .in_("application_id", app_ids)\
-                    .is_("deleted_at", "null")\
-                    .order("created_at", desc=True)\
-                    .execute()
-                for cy in (cycles_res.data or []):
-                    aid = cy.get("application_id")
-                    if aid and aid not in cycles_map:
-                        cycles_map[aid] = cy
-            except Exception as e:
-                pass
+        # Fetch active or latest screening cycles for these applications (if not already fetched for status filter)
+        if not has_status_filter and app_ids:
+            cycles_map = _fetch_latest_screening_cycles(supabase, t_id, app_ids)
 
         for c in candidate_list:
             app = apps_map.get(c["id"])
@@ -456,34 +538,21 @@ def list_candidates(
             stage = app["stage"] if app else "applied"
             c["stage"] = stage
             c["app_status"] = app["status"] if app else "active"
-            c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
             c["last_status_change"] = latest_history_by_app.get(app["id"]) if app else None
             c["flags"] = attrs.get("flags", [])
             c["is_renamed"] = bool(attrs.get("is_renamed", False))
             c["notes"] = attrs.get("notes", [])
             c["comments_count"] = len(c["notes"])
-            c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
-            
+
             # Check screening cycle state to dynamically show AI Call In Progress / Completed
             cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
             c["screening_status"] = cycle.get("status") if cycle else None
-            
-            if stage in ("applied", "screened", "interview_scheduled", "interviewed"):
-                if cycle and cycle.get("status") in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
-                    c["display_status"] = "AI Call Initiated"
-                    c["ai_call_badge"] = "In Progress"
-                elif cycle and cycle.get("status") == "COMPLETED":
-                    c["display_status"] = "AI Call Completed"
-                    c["ai_call_badge"] = "Completed"
-                elif cycle and cycle.get("status") == "FAILED":
-                    c["display_status"] = "AI Calling Failed"
-                    c["ai_call_badge"] = "Failed (Retry)"
-                else:
-                    c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                    c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
-            else:
-                c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                c["ai_call_badge"] = "Completed" if (cycle and cycle.get("status") == "COMPLETED") else attrs.get("ai_call_badge", "AI Call")
+            default_badge = attrs.get("ai_call_badge", "AI Call")
+            c["display_status"], c["ai_call_badge"] = _compute_display_status_and_badge(
+                stage,
+                c["screening_status"],
+                default_badge=default_badge,
+            )
             file_id = c.get("drive_file_id")
             c["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
             
