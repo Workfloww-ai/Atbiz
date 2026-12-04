@@ -3,7 +3,7 @@ from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
 from app.database import get_supabase
 from app.config import settings
-from app.dependencies.auth import AuthUser, get_current_user
+from app.dependencies.auth import AuthUser, get_current_user, resolve_tenant_id
 
 router = APIRouter(prefix="/api/candidates", tags=["Candidates"])
 
@@ -34,9 +34,21 @@ DISPLAY_TO_STAGE = {
 
 def _resolve_tenant_id(user: AuthUser, tenant_id: Optional[str]) -> str:
     """Resolve the active tenant ID respecting developer cross-tenant overrides."""
-    if user.is_developer and tenant_id:
-        return tenant_id
-    return user.tenant_id or tenant_id or settings.DEFAULT_TENANT_ID
+    return resolve_tenant_id(user, tenant_id)
+
+
+def _require_candidate_access(supabase, t_id: str, candidate_id: str, user: AuthUser) -> None:
+    """Ensure non-admin users have client or site access to at least one application of the candidate."""
+    if user.is_admin:
+        return
+    apps_res = supabase.table("applications")\
+        .select("id, client_id, site_id")\
+        .eq("tenant_id", t_id)\
+        .eq("candidate_id", candidate_id)\
+        .execute()
+    apps_data = apps_res.data or []
+    if not apps_data or not any(user.can_access_site(a.get("site_id"), a.get("client_id")) for a in apps_data):
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
 
 
 def _format_stage_display(stage: Optional[str]) -> Optional[str]:
@@ -80,12 +92,15 @@ def _enrich_status_history(supabase, history_rows: List[Dict[str, Any]]) -> List
 
 
 @router.get("/meta/tree")
-def get_clients_and_sites_tree(tenant_id: Optional[str] = None):
+def get_clients_and_sites_tree(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
     """
     Returns the Clients -> Sites -> Roles/Positions hierarchy with real-time candidate counts
     for the Resume Desk sidebar.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
     # 1. Fetch clients
@@ -98,6 +113,12 @@ def get_clients_and_sites_tree(tenant_id: Optional[str] = None):
     apps = supabase.table("applications").select("client_id, site_id, candidate_id").eq("tenant_id", t_id).execute().data or []
     cands = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").eq("tenant_id", t_id).execute().data or []
     cands_map = {c["id"]: c for c in cands}
+
+    if not user.is_admin:
+        sites = [s for s in sites if user.can_access_site(s.get("id"), s.get("client_id"))]
+        accessible_client_ids = {s["client_id"] for s in sites if s.get("client_id")} | set(user.assigned_client_ids)
+        clients = [c for c in clients if c["id"] in accessible_client_ids]
+        apps = [a for a in apps if user.can_access_site(a.get("site_id"), a.get("client_id"))]
 
     site_counts = {}
     client_counts = {}
@@ -206,8 +227,13 @@ def get_clients_and_sites_tree(tenant_id: Optional[str] = None):
             "sites": site_items
         })
 
+    total_count = (
+        len(cands)
+        if user.is_admin
+        else len({a["candidate_id"] for a in apps if a.get("candidate_id") in cands_map})
+    )
     return {
-        "total_count": len(cands),
+        "total_count": total_count,
         "tree": tree
     }
 
@@ -273,9 +299,16 @@ def list_candidates(
             ).execute().data or []
             filtered_candidate_ids = set([c["id"] for c in m1] + [c["id"] for c in m2])
 
-    # If site_id, client_id, or status is filtered, join through applications
-    if site_id or client_id or status:
-        app_query = supabase.table("applications").select("candidate_id, stage, status").eq("tenant_id", t_id)
+    # Enforce client/site scoping for non-admin users
+    if not user.is_admin:
+        if site_id and not user.can_access_site(site_id, client_id):
+            raise HTTPException(status_code=403, detail="Access denied for this site")
+        if not user.assigned_client_ids and not user.assigned_site_ids:
+            return {"data": [], "count": 0, "page": page, "limit": limit}
+
+    # If site_id, client_id, status, or non-admin scoping is active, join through applications
+    if site_id or client_id or status or not user.is_admin:
+        app_query = supabase.table("applications").select("candidate_id, client_id, site_id, stage, status").eq("tenant_id", t_id)
         if site_id:
             app_query = app_query.eq("site_id", site_id)
         if client_id:
@@ -285,7 +318,13 @@ def list_candidates(
             app_query = app_query.eq("stage", mapped_stage)
 
         app_res = app_query.execute()
-        app_cand_ids = set(row["candidate_id"] for row in (app_res.data or []))
+        app_rows = app_res.data or []
+        if not user.is_admin:
+            app_rows = [
+                row for row in app_rows
+                if user.can_access_site(row.get("site_id"), row.get("client_id"))
+            ]
+        app_cand_ids = set(row["candidate_id"] for row in app_rows)
         if filtered_candidate_ids is not None:
             filtered_candidate_ids = filtered_candidate_ids.intersection(app_cand_ids)
         else:
@@ -496,8 +535,8 @@ def update_candidate_status(
         raise HTTPException(status_code=404, detail="Application not found for candidate")
 
     app = app_res.data[0]
-    if not user.is_admin and not user.can_access_client(app["client_id"]):
-        raise HTTPException(status_code=403, detail="Access denied for this candidate's client")
+    if not user.is_admin and not user.can_access_site(app.get("site_id"), app.get("client_id")):
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
 
     old_stage = app["stage"]
     old_status = app["status"]
@@ -577,7 +616,7 @@ def get_candidate_status_history(
     supabase = get_supabase()
 
     apps_res = supabase.table("applications")\
-        .select("id, client_id")\
+        .select("id, client_id, site_id")\
         .eq("tenant_id", t_id)\
         .eq("candidate_id", candidate_id)\
         .execute()
@@ -585,8 +624,8 @@ def get_candidate_status_history(
     if not apps_data:
         return {"status": "success", "history": []}
 
-    if not user.is_admin and not any(user.can_access_client(a["client_id"]) for a in apps_data):
-        raise HTTPException(status_code=403, detail="Access denied for this candidate's client")
+    if not user.is_admin and not any(user.can_access_site(a.get("site_id"), a.get("client_id")) for a in apps_data):
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
 
     app_ids = [a["id"] for a in apps_data]
     return {
@@ -599,17 +638,20 @@ def get_candidate_status_history(
 def add_candidate_note(
     candidate_id: str,
     payload: Dict[str, Any] = Body(...),
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
 ):
     """
     Add an audio or text comment/note to a candidate profile.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
     note_text = payload.get("note") or payload.get("text")
     if not note_text:
         raise HTTPException(status_code=400, detail="Note text is required")
+
+    _require_candidate_access(supabase, t_id, candidate_id, user)
 
     cand_res = supabase.table("candidates")\
         .select("id, extracted_attributes")\
@@ -627,7 +669,7 @@ def add_candidate_note(
     new_note = {
         "id": len(notes) + 1,
         "text": note_text,
-        "author": payload.get("author", "Recruiter"),
+        "author": user.full_name or payload.get("author", "Recruiter"),
         "created_at": datetime.utcnow().isoformat() + "Z"
     }
     notes.append(new_note)
@@ -672,8 +714,8 @@ def get_candidate(
         .eq("candidate_id", candidate_id)\
         .execute()
     apps_data = apps_res.data or []
-    if not user.is_admin and apps_data and not any(user.can_access_client(a["client_id"]) for a in apps_data):
-        raise HTTPException(status_code=403, detail="Access denied for this candidate's client")
+    if not user.is_admin and (not apps_data or not any(user.can_access_site(a.get("site_id"), a.get("client_id")) for a in apps_data)):
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
     candidate["applications"] = apps_data
 
     app_ids = [a["id"] for a in apps_data if a.get("id")]
@@ -692,12 +734,18 @@ def get_candidate(
 
 
 @router.get("/{candidate_id}/resume")
-def open_candidate_resume(candidate_id: str, tenant_id: Optional[str] = None):
+def open_candidate_resume(
+    candidate_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
     """
     Returns the direct Google Drive URL and metadata for opening the candidate resume.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
+
+    _require_candidate_access(supabase, t_id, candidate_id, user)
 
     res = supabase.table("candidates")\
         .select("id, first_name, last_name, drive_file_id, drive_folder_path")\

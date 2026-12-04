@@ -372,6 +372,29 @@ export default function OffersPage() {
   const [creatingOffer, setCreatingOffer] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
+  const handleAnnexureMonthlyChange = (key: string, val: string) => {
+    const trimmed = val.trim();
+    let annual = "";
+    if (trimmed !== "") {
+      const parsed = parseFloat(trimmed);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        const rounded = Math.round(parsed * 12 * 100) / 100;
+        annual = String(rounded);
+      }
+    }
+    setAnnexureValues((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], monthly: val, annual },
+    }));
+  };
+
+  const handleAnnexureAnnualChange = (key: string, val: string) => {
+    setAnnexureValues((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], annual: val },
+    }));
+  };
+
   const annexureTotals = useMemo(() => {
     const num = (v: string) => {
       const parsed = parseFloat(v);
@@ -535,7 +558,7 @@ export default function OffersPage() {
   const fetchClientsAndCandidates = async () => {
     try {
       const [treeRes, candRes] = await Promise.all([
-        fetch("/api/candidates/meta/tree"),
+        fetch("/api/candidates/meta/tree", { headers: authHeaders() }),
         fetch("/api/candidates?limit=200", { headers: authHeaders() }),
       ]);
       if (treeRes.ok) {
@@ -2033,7 +2056,7 @@ export default function OffersPage() {
                     Annexure – A : Salary Package (INR)
                   </label>
                   <span className="text-[11px] text-slate-500">
-                    Enter Monthly &amp; Annually amounts; totals A–E calculate automatically
+                    Enter Monthly (auto-calculates Annually) or Annually amounts; totals A–E calculate automatically
                   </span>
                 </div>
                 <div className="border border-slate-300 rounded-lg overflow-hidden">
@@ -2058,13 +2081,7 @@ export default function OffersPage() {
                               step="0.01"
                               placeholder="0.00"
                               value={annexureValues[item.key]?.monthly || ""}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setAnnexureValues((prev) => ({
-                                  ...prev,
-                                  [item.key]: { ...prev[item.key], monthly: val },
-                                }));
-                              }}
+                              onChange={(e) => handleAnnexureMonthlyChange(item.key, e.target.value)}
                               className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
                             />
                           </td>
@@ -2075,13 +2092,7 @@ export default function OffersPage() {
                               step="0.01"
                               placeholder="0.00"
                               value={annexureValues[item.key]?.annual || ""}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setAnnexureValues((prev) => ({
-                                  ...prev,
-                                  [item.key]: { ...prev[item.key], annual: val },
-                                }));
-                              }}
+                              onChange={(e) => handleAnnexureAnnualChange(item.key, e.target.value)}
                               className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
                             />
                           </td>
@@ -2105,13 +2116,7 @@ export default function OffersPage() {
                               step="0.01"
                               placeholder="0.00"
                               value={annexureValues[item.key]?.monthly || ""}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setAnnexureValues((prev) => ({
-                                  ...prev,
-                                  [item.key]: { ...prev[item.key], monthly: val },
-                                }));
-                              }}
+                              onChange={(e) => handleAnnexureMonthlyChange(item.key, e.target.value)}
                               className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
                             />
                           </td>
@@ -2122,13 +2127,7 @@ export default function OffersPage() {
                               step="0.01"
                               placeholder="0.00"
                               value={annexureValues[item.key]?.annual || ""}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setAnnexureValues((prev) => ({
-                                  ...prev,
-                                  [item.key]: { ...prev[item.key], annual: val },
-                                }));
-                              }}
+                              onChange={(e) => handleAnnexureAnnualChange(item.key, e.target.value)}
                               className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
                             />
                           </td>
@@ -2158,13 +2157,7 @@ export default function OffersPage() {
                               step="0.01"
                               placeholder="0.00"
                               value={annexureValues[item.key]?.monthly || ""}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setAnnexureValues((prev) => ({
-                                  ...prev,
-                                  [item.key]: { ...prev[item.key], monthly: val },
-                                }));
-                              }}
+                              onChange={(e) => handleAnnexureMonthlyChange(item.key, e.target.value)}
                               className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
                             />
                           </td>
@@ -2175,13 +2168,7 @@ export default function OffersPage() {
                               step="0.01"
                               placeholder="0.00"
                               value={annexureValues[item.key]?.annual || ""}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setAnnexureValues((prev) => ({
-                                  ...prev,
-                                  [item.key]: { ...prev[item.key], annual: val },
-                                }));
-                              }}
+                              onChange={(e) => handleAnnexureAnnualChange(item.key, e.target.value)}
                               className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
                             />
                           </td>

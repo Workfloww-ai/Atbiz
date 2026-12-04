@@ -992,6 +992,82 @@ class IngestionService:
 
         return {"stats": stats, "new_start_page_token": new_token}
 
+    def _save_drive_page_token(self, page_token: str) -> None:
+        """Persists the latest Drive page_token for this tenant in gdrive_watch_state."""
+        from datetime import datetime, timezone
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            existing = (
+                self.supabase.table("gdrive_watch_state")
+                .select("tenant_id")
+                .eq("tenant_id", self.tenant_id)
+                .execute()
+            )
+            if existing.data:
+                self.supabase.table("gdrive_watch_state").update(
+                    {"page_token": page_token, "updated_at": now_iso}
+                ).eq("tenant_id", self.tenant_id).execute()
+            else:
+                self.supabase.table("gdrive_watch_state").insert(
+                    {"tenant_id": self.tenant_id, "page_token": page_token, "updated_at": now_iso}
+                ).execute()
+        except Exception:
+            pass
+
+    def run_gdrive_sync_delta_first(
+        self,
+        root_folder_id: Optional[str] = None,
+        force_full: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Runs delta sync using the saved Drive page_token from the last sync so only
+        changes after the last sync are processed. Falls back to a full crawl on the
+        first run, when force_full=True, or if the saved page_token is rejected.
+        """
+        page_token: Optional[str] = None
+        if not force_full:
+            try:
+                res = (
+                    self.supabase.table("gdrive_watch_state")
+                    .select("page_token")
+                    .eq("tenant_id", self.tenant_id)
+                    .execute()
+                )
+                page_token = ((res.data or [None])[0] or {}).get("page_token")
+            except Exception:
+                page_token = None
+
+        if page_token:
+            try:
+                out = self.run_gdrive_delta_sync(
+                    page_token=page_token,
+                    root_folder_id=root_folder_id,
+                )
+                new_token = out.get("new_start_page_token")
+                if new_token:
+                    self._save_drive_page_token(new_token)
+                stats = out.get("stats") or {}
+                stats["sync_mode"] = "delta"
+                return stats
+            except Exception as e:
+                print(f"[IngestionService] Delta sync failed (falling back to full sync): {e}")
+
+        # Full sync path: capture startPageToken before crawling so changes during crawl are caught next time
+        start_token: Optional[str] = None
+        try:
+            start_token = GoogleDriveService().get_start_page_token()
+        except Exception:
+            start_token = None
+
+        stats = self.run_gdrive_sync(root_folder_id=root_folder_id)
+        stats["sync_mode"] = "full"
+
+        if start_token:
+            self._save_drive_page_token(start_token)
+
+        return stats
+
     def run_gdrive_sync(self, root_folder_id: Optional[str] = None) -> Dict[str, Any]:
         """Crawl Google Drive and ingest all resumes with duplicate and deletion tracking."""
         from datetime import datetime, timezone

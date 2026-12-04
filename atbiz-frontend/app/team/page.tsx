@@ -144,7 +144,11 @@ export default function TeamPage() {
   // Fetch Client Tree
   const fetchClients = async () => {
     try {
-      const res = await fetch("/api/candidates/meta/tree");
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch("/api/candidates/meta/tree", { headers });
       if (res.ok) {
         const data = await res.json();
         const tree = data.tree || [];

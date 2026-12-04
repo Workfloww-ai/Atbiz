@@ -1,24 +1,23 @@
-import hmac
-import os
-import uuid
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, UploadFile, File, Form
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form
 from typing import Optional
-from datetime import datetime, timezone
-from app.services.gdrive_service import GoogleDriveService
+from datetime import datetime
 from app.services.ingestion_service import IngestionService
 from app.services.scheduler import scheduler
 from app.database import get_supabase
-from app.config import settings
+from app.dependencies.auth import AuthUser, get_current_user, require_admin, resolve_tenant_id
 
 router = APIRouter(prefix="/api/ingest", tags=["Ingest"])
 
 @router.get("/status")
-def get_sync_status(tenant_id: Optional[str] = None):
+def get_sync_status(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
     """
     Returns sync status, last updated timestamp, countdown to next 6-hour sync,
     and total candidates in database.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     status = scheduler.get_status()
 
     # Query live candidate count, duplicates count, and latest ingestion time
@@ -108,14 +107,18 @@ def trigger_sync(
     background_tasks: BackgroundTasks,
     root_folder_id: Optional[str] = None,
     tenant_id: Optional[str] = None,
-    force: bool = False
+    force: bool = False,
+    force_full: bool = False,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Manually trigger Google Drive resume sync in the background.
+    Uses delta sync (changes since last sync's page_token) when available,
+    falling back to a full crawl on first run or when force_full=True.
     Returns HTTP 409 Conflict if another sync is already active for this tenant.
     Pass force=True to unlock/expire any stuck sync run.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     stale_mins = 0 if force else 10
     run_id = scheduler._acquire_db_lock(triggered_by="manual", stale_minutes=stale_mins)
     if not run_id:
@@ -130,7 +133,10 @@ def trigger_sync(
         stats = {}
         sync_status = "completed"
         try:
-            stats = service.run_gdrive_sync(root_folder_id=root_folder_id)
+            stats = service.run_gdrive_sync_delta_first(
+                root_folder_id=root_folder_id,
+                force_full=force_full,
+            )
             scheduler.last_synced_at = datetime.utcnow()
             scheduler.last_stats = stats
         except Exception as e:
@@ -148,9 +154,13 @@ def trigger_sync(
     }
 
 @router.get("/runs")
-def list_sync_runs(limit: int = 10, tenant_id: Optional[str] = None):
+def list_sync_runs(
+    limit: int = 10,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
+):
     """Observability endpoint: Returns recent sync run records and their stats/errors."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
     try:
         res = supabase.table("sync_runs").select("*").eq("tenant_id", t_id).order("started_at", desc=True).limit(limit).execute()
@@ -161,13 +171,15 @@ def list_sync_runs(limit: int = 10, tenant_id: Optional[str] = None):
 @router.post("/sync-local")
 def trigger_local_sync(
     local_path: str,
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Test resume ingestion from a local folder structured as:
     local_path / Client / Site / Role / resume.pdf
     """
-    service = IngestionService(tenant_id=tenant_id)
+    t_id = resolve_tenant_id(user, tenant_id)
+    service = IngestionService(tenant_id=t_id)
     try:
         stats = service.run_local_sync(local_path)
         return {
@@ -178,219 +190,20 @@ def trigger_local_sync(
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _register_drive_watch(t_id: str, webhook_url: str) -> dict:
-    """Stops any old Drive watch channel and registers a fresh changes.watch channel."""
-    sb = get_supabase()
-    gdrive = GoogleDriveService()
-
-    existing_state = None
-    try:
-        res = sb.table("gdrive_watch_state").select("*").eq("tenant_id", t_id).execute()
-        existing_state = (res.data or [None])[0]
-    except Exception:
-        existing_state = None
-
-    if existing_state and existing_state.get("channel_id") and existing_state.get("resource_id"):
-        gdrive.stop_channel(existing_state["channel_id"], existing_state["resource_id"])
-
-    page_token = (existing_state or {}).get("page_token") or gdrive.get_start_page_token()
-    channel_id = f"sparq-drive-{uuid.uuid4().hex[:16]}"
-    channel_token = os.getenv("GDRIVE_WEBHOOK_SECRET", "").strip() or uuid.uuid4().hex
-
-    watch_res = gdrive.watch_changes(
-        page_token=page_token,
-        webhook_url=webhook_url,
-        channel_id=channel_id,
-        channel_token=channel_token,
-    )
-
-    exp_ms = watch_res.get("expiration")
-    exp_iso = None
-    if exp_ms:
-        try:
-            exp_iso = datetime.fromtimestamp(int(exp_ms) / 1000.0, tz=timezone.utc).isoformat()
-        except Exception:
-            exp_iso = None
-
-    payload = {
-        "tenant_id": t_id,
-        "page_token": page_token,
-        "channel_id": channel_id,
-        "resource_id": watch_res.get("resourceId"),
-        "channel_token": channel_token,
-        "webhook_url": webhook_url,
-        "expiration_at": exp_iso,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    sb.table("gdrive_watch_state").upsert(payload, on_conflict="tenant_id").execute()
-    return {
-        "status": "registered",
-        "channel_id": channel_id,
-        "resource_id": watch_res.get("resourceId"),
-        "webhook_url": webhook_url,
-        "expiration_at": exp_iso,
-    }
-
-
-@router.post("/watch/register")
-def register_gdrive_watch(
-    request: Request,
-    webhook_url: Optional[str] = None,
-    tenant_id: Optional[str] = None,
-):
-    """Registers a Google Drive push notification channel for real-time folder/file change detection."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
-    target_url = (
-        (webhook_url or "").strip()
-        or os.getenv("GDRIVE_WEBHOOK_URL", "").strip()
-        or f"{str(request.base_url).rstrip('/')}/api/ingest/webhooks/gdrive"
-    )
-    if not target_url.startswith("https://"):
-        raise HTTPException(
-            status_code=400,
-            detail="Google Drive webhooks require a public https:// URL (pass webhook_url or set GDRIVE_WEBHOOK_URL on Cloud Run).",
-        )
-    try:
-        return _register_drive_watch(t_id, target_url)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to register Drive watch: {e}")
-
-
-@router.post("/watch/renew")
-def renew_gdrive_watch(
-    request: Request,
-    tenant_id: Optional[str] = None,
-):
-    """Renews the existing Google Drive watch channel (intended for daily Cloud Scheduler cron)."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
-    sb = get_supabase()
-    res = sb.table("gdrive_watch_state").select("webhook_url").eq("tenant_id", t_id).execute()
-    saved_url = ((res.data or [None])[0] or {}).get("webhook_url")
-    target_url = (
-        saved_url
-        or os.getenv("GDRIVE_WEBHOOK_URL", "").strip()
-        or f"{str(request.base_url).rstrip('/')}/api/ingest/webhooks/gdrive"
-    )
-    if not target_url.startswith("https://"):
-        raise HTTPException(status_code=400, detail="No HTTPS webhook_url configured to renew.")
-    try:
-        return _register_drive_watch(t_id, target_url)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to renew Drive watch: {e}")
-
-
-@router.post("/webhooks/gdrive")
-def gdrive_webhook_receiver(
-    background_tasks: BackgroundTasks,
-    x_goog_channel_id: Optional[str] = Header(None, alias="X-Goog-Channel-ID"),
-    x_goog_resource_state: Optional[str] = Header(None, alias="X-Goog-Resource-State"),
-    x_goog_channel_token: Optional[str] = Header(None, alias="X-Goog-Channel-Token"),
-):
-    """
-    Receives Google Drive push notifications and runs a delta sync in the background
-    to ingest additions, update moved/edited files, prune deletions, and flag dashboard events.
-    """
-    if not x_goog_channel_id:
-        raise HTTPException(status_code=400, detail="Missing X-Goog-Channel-ID header.")
-
-    sb = get_supabase()
-    state_res = sb.table("gdrive_watch_state").select("*").eq("channel_id", x_goog_channel_id).execute()
-    watch_row = (state_res.data or [None])[0]
-    if not watch_row:
-        raise HTTPException(status_code=404, detail="Unknown Drive watch channel.")
-
-    expected_token = watch_row.get("channel_token") or ""
-    if expected_token and not hmac.compare_digest(expected_token, x_goog_channel_token or ""):
-        raise HTTPException(status_code=401, detail="Invalid X-Goog-Channel-Token.")
-
-    t_id = watch_row["tenant_id"]
-    now_iso = datetime.now(timezone.utc).isoformat()
-    try:
-        sb.table("gdrive_watch_state").update({"last_webhook_at": now_iso, "updated_at": now_iso}).eq("tenant_id", t_id).execute()
-    except Exception:
-        pass
-
-    if (x_goog_resource_state or "").lower() == "sync":
-        return {"status": "ok", "state": "sync"}
-
-    page_token = watch_row.get("page_token")
-    if not page_token:
-        return {"status": "ignored", "reason": "no_page_token"}
-
-    run_id = scheduler._acquire_db_lock(triggered_by="webhook", stale_minutes=5)
-    if not run_id:
-        return {"status": "queued_or_busy", "message": "Sync already in progress."}
-
-    def _run_delta_worker():
-        service = IngestionService(tenant_id=t_id)
-        scheduler.current_run_id = run_id
-        stats = {}
-        sync_status = "completed"
-        try:
-            out = service.run_gdrive_delta_sync(page_token=page_token)
-            stats = out.get("stats") or {}
-            new_token = out.get("new_start_page_token")
-            if new_token:
-                sb.table("gdrive_watch_state").update({
-                    "page_token": new_token,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("tenant_id", t_id).execute()
-            scheduler.last_synced_at = datetime.utcnow()
-            scheduler.last_stats = stats
-        except Exception as e:
-            sync_status = "failed"
-            stats = {"errors": [{"error": str(e), "at": datetime.utcnow().isoformat()}]}
-        finally:
-            scheduler._finish_db_run(run_id, sync_status, stats, stats.get("errors", []))
-            scheduler.current_run_id = None
-
-    background_tasks.add_task(_run_delta_worker)
-    return {"status": "accepted", "run_id": run_id, "resource_state": x_goog_resource_state}
-
-
-@router.get("/changes")
-def list_drive_change_events(
-    limit: int = 20,
-    only_unacked: bool = True,
-    tenant_id: Optional[str] = None,
-):
-    """Returns recent Drive change events (added, edited, deleted) for dashboard flagging."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
-    sb = get_supabase()
-    try:
-        q = sb.table("drive_change_events").select("*").eq("tenant_id", t_id)
-        if only_unacked:
-            q = q.eq("acknowledged", False)
-        res = q.order("created_at", desc=True).limit(limit).execute()
-        return {"events": res.data or []}
-    except Exception as e:
-        return {"events": [], "error": str(e)}
-
-
-@router.post("/changes/ack")
-def acknowledge_drive_change_events(tenant_id: Optional[str] = None):
-    """Marks unacknowledged Drive change events as acknowledged."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
-    sb = get_supabase()
-    try:
-        sb.table("drive_change_events").update({"acknowledged": True}).eq("tenant_id", t_id).eq("acknowledged", False).execute()
-        return {"status": "success"}
-    except Exception as e:
-        return {"status": "error", "detail": str(e)}
-
-
 @router.post("/upload")
 async def upload_single_resume(
     file: UploadFile = File(...),
     client_name: str = Form(...),
     site_name: str = Form(...),
     role_name: str = Form(...),
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Directly upload a resume for instant parsing and DB ingestion.
     """
-    service = IngestionService(tenant_id=tenant_id)
+    t_id = resolve_tenant_id(user, tenant_id)
+    service = IngestionService(tenant_id=t_id)
     content = await file.read()
     
     file_data = {
@@ -413,13 +226,15 @@ async def upload_single_resume(
 @router.post("/init-drive-folders")
 def initialize_drive_folders(
     root_folder_id: Optional[str] = None,
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Checks your Google Drive and automatically creates the full folder hierarchy 
     (Client -> Site -> Role) for all records in the database if they don't already exist.
     """
-    service = IngestionService(tenant_id=tenant_id)
+    t_id = resolve_tenant_id(user, tenant_id)
+    service = IngestionService(tenant_id=t_id)
     try:
         result = service.provision_drive_folders(root_folder_id)
         return result
@@ -427,184 +242,15 @@ def initialize_drive_folders(
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _register_drive_watch(t_id: str, webhook_url: str) -> dict:
-    """Stops any old Drive watch channel and registers a fresh changes.watch channel."""
-    sb = get_supabase()
-    gdrive = GoogleDriveService()
-
-    existing_state = None
-    try:
-        res = sb.table("gdrive_watch_state").select("*").eq("tenant_id", t_id).execute()
-        existing_state = (res.data or [None])[0]
-    except Exception:
-        existing_state = None
-
-    if existing_state and existing_state.get("channel_id") and existing_state.get("resource_id"):
-        gdrive.stop_channel(existing_state["channel_id"], existing_state["resource_id"])
-
-    page_token = (existing_state or {}).get("page_token") or gdrive.get_start_page_token()
-    channel_id = f"sparq-drive-{uuid.uuid4().hex[:16]}"
-    channel_token = os.getenv("GDRIVE_WEBHOOK_SECRET", "").strip() or uuid.uuid4().hex
-
-    watch_res = gdrive.watch_changes(
-        page_token=page_token,
-        webhook_url=webhook_url,
-        channel_id=channel_id,
-        channel_token=channel_token,
-    )
-
-    exp_ms = watch_res.get("expiration")
-    exp_iso = None
-    if exp_ms:
-        try:
-            exp_iso = datetime.fromtimestamp(int(exp_ms) / 1000.0, tz=timezone.utc).isoformat()
-        except Exception:
-            exp_iso = None
-
-    payload = {
-        "tenant_id": t_id,
-        "page_token": page_token,
-        "channel_id": channel_id,
-        "resource_id": watch_res.get("resourceId"),
-        "channel_token": channel_token,
-        "webhook_url": webhook_url,
-        "expiration_at": exp_iso,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    sb.table("gdrive_watch_state").upsert(payload, on_conflict="tenant_id").execute()
-    return {
-        "status": "registered",
-        "channel_id": channel_id,
-        "resource_id": watch_res.get("resourceId"),
-        "webhook_url": webhook_url,
-        "expiration_at": exp_iso,
-    }
-
-
-@router.post("/watch/register")
-def register_gdrive_watch(
-    request: Request,
-    webhook_url: Optional[str] = None,
-    tenant_id: Optional[str] = None,
-):
-    """Registers a Google Drive push notification channel for real-time folder/file change detection."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
-    target_url = (
-        (webhook_url or "").strip()
-        or os.getenv("GDRIVE_WEBHOOK_URL", "").strip()
-        or f"{str(request.base_url).rstrip('/')}/api/ingest/webhooks/gdrive"
-    )
-    if not target_url.startswith("https://"):
-        raise HTTPException(
-            status_code=400,
-            detail="Google Drive webhooks require a public https:// URL (pass webhook_url or set GDRIVE_WEBHOOK_URL on Cloud Run).",
-        )
-    try:
-        return _register_drive_watch(t_id, target_url)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to register Drive watch: {e}")
-
-
-@router.post("/watch/renew")
-def renew_gdrive_watch(
-    request: Request,
-    tenant_id: Optional[str] = None,
-):
-    """Renews the existing Google Drive watch channel (intended for daily Cloud Scheduler cron)."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
-    sb = get_supabase()
-    res = sb.table("gdrive_watch_state").select("webhook_url").eq("tenant_id", t_id).execute()
-    saved_url = ((res.data or [None])[0] or {}).get("webhook_url")
-    target_url = (
-        saved_url
-        or os.getenv("GDRIVE_WEBHOOK_URL", "").strip()
-        or f"{str(request.base_url).rstrip('/')}/api/ingest/webhooks/gdrive"
-    )
-    if not target_url.startswith("https://"):
-        raise HTTPException(status_code=400, detail="No HTTPS webhook_url configured to renew.")
-    try:
-        return _register_drive_watch(t_id, target_url)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to renew Drive watch: {e}")
-
-
-@router.post("/webhooks/gdrive")
-def gdrive_webhook_receiver(
-    background_tasks: BackgroundTasks,
-    x_goog_channel_id: Optional[str] = Header(None, alias="X-Goog-Channel-ID"),
-    x_goog_resource_state: Optional[str] = Header(None, alias="X-Goog-Resource-State"),
-    x_goog_channel_token: Optional[str] = Header(None, alias="X-Goog-Channel-Token"),
-):
-    """
-    Receives Google Drive push notifications and runs a delta sync in the background
-    to ingest additions, update moved/edited files, prune deletions, and flag dashboard events.
-    """
-    if not x_goog_channel_id:
-        raise HTTPException(status_code=400, detail="Missing X-Goog-Channel-ID header.")
-
-    sb = get_supabase()
-    state_res = sb.table("gdrive_watch_state").select("*").eq("channel_id", x_goog_channel_id).execute()
-    watch_row = (state_res.data or [None])[0]
-    if not watch_row:
-        raise HTTPException(status_code=404, detail="Unknown Drive watch channel.")
-
-    expected_token = watch_row.get("channel_token") or ""
-    if expected_token and not hmac.compare_digest(expected_token, x_goog_channel_token or ""):
-        raise HTTPException(status_code=401, detail="Invalid X-Goog-Channel-Token.")
-
-    t_id = watch_row["tenant_id"]
-    now_iso = datetime.now(timezone.utc).isoformat()
-    try:
-        sb.table("gdrive_watch_state").update({"last_webhook_at": now_iso, "updated_at": now_iso}).eq("tenant_id", t_id).execute()
-    except Exception:
-        pass
-
-    if (x_goog_resource_state or "").lower() == "sync":
-        return {"status": "ok", "state": "sync"}
-
-    page_token = watch_row.get("page_token")
-    if not page_token:
-        return {"status": "ignored", "reason": "no_page_token"}
-
-    run_id = scheduler._acquire_db_lock(triggered_by="webhook", stale_minutes=5)
-    if not run_id:
-        return {"status": "queued_or_busy", "message": "Sync already in progress."}
-
-    def _run_delta_worker():
-        service = IngestionService(tenant_id=t_id)
-        scheduler.current_run_id = run_id
-        stats = {}
-        sync_status = "completed"
-        try:
-            out = service.run_gdrive_delta_sync(page_token=page_token)
-            stats = out.get("stats") or {}
-            new_token = out.get("new_start_page_token")
-            if new_token:
-                sb.table("gdrive_watch_state").update({
-                    "page_token": new_token,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("tenant_id", t_id).execute()
-            scheduler.last_synced_at = datetime.utcnow()
-            scheduler.last_stats = stats
-        except Exception as e:
-            sync_status = "failed"
-            stats = {"errors": [{"error": str(e), "at": datetime.utcnow().isoformat()}]}
-        finally:
-            scheduler._finish_db_run(run_id, sync_status, stats, stats.get("errors", []))
-            scheduler.current_run_id = None
-
-    background_tasks.add_task(_run_delta_worker)
-    return {"status": "accepted", "run_id": run_id, "resource_state": x_goog_resource_state}
-
-
 @router.get("/changes")
 def list_drive_change_events(
     limit: int = 20,
     only_unacked: bool = True,
     tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
 ):
     """Returns recent Drive change events (added, edited, deleted) for dashboard flagging."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     sb = get_supabase()
     try:
         q = sb.table("drive_change_events").select("*").eq("tenant_id", t_id)
@@ -617,9 +263,12 @@ def list_drive_change_events(
 
 
 @router.post("/changes/ack")
-def acknowledge_drive_change_events(tenant_id: Optional[str] = None):
+def acknowledge_drive_change_events(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
     """Marks unacknowledged Drive change events as acknowledged."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     sb = get_supabase()
     try:
         sb.table("drive_change_events").update({"acknowledged": True}).eq("tenant_id", t_id).eq("acknowledged", False).execute()

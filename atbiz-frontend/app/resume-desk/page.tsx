@@ -388,9 +388,13 @@ export default function ResumeDeskDashboard() {
   // 1. Fetch Hierarchy Tree & Sync Status
   const fetchMetaAndStatus = async () => {
     try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
       const [treeRes, statusRes] = await Promise.all([
-        fetch(`${API_BASE}/api/candidates/meta/tree`),
-        fetch(`${API_BASE}/api/ingest/status`),
+        fetch(`${API_BASE}/api/candidates/meta/tree`, { headers }),
+        fetch(`${API_BASE}/api/ingest/status`, { headers }),
       ]);
       if (treeRes.ok) {
         const treeData = await treeRes.json();
@@ -595,9 +599,13 @@ export default function ResumeDeskDashboard() {
     if (!newNoteText.trim()) return;
     setIsSubmittingNote(true);
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
       const res = await fetch(`${API_BASE}/api/candidates/${candidateId}/notes`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ text: newNoteText.trim(), author: "Recruiter" }),
       });
       if (res.ok) {
@@ -726,7 +734,11 @@ export default function ResumeDeskDashboard() {
       const interval = setInterval(async () => {
         checks++;
         try {
-          const statusRes = await fetch(`${API_BASE}/api/ingest/status`);
+          const headers: Record<string, string> = {};
+          if (session?.access_token) {
+            headers["Authorization"] = `Bearer ${session.access_token}`;
+          }
+          const statusRes = await fetch(`${API_BASE}/api/ingest/status`, { headers });
           if (statusRes.ok) {
             const data = await statusRes.json();
             setSyncStatus(data);
@@ -751,8 +763,12 @@ export default function ResumeDeskDashboard() {
     };
 
     try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
       const url = force ? `${API_BASE}/api/ingest/sync?force=true` : `${API_BASE}/api/ingest/sync`;
-      const res = await fetch(url, { method: "POST" });
+      const res = await fetch(url, { method: "POST", headers });
       if (res.status === 409) {
         pollUntilDone("Sync already active in background. Syncing Google Drive resumes and folder structure...");
         return;
@@ -779,7 +795,11 @@ export default function ResumeDeskDashboard() {
 
   const fetchDriveChanges = async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/ingest/changes?only_unacked=true&limit=25`);
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch(`${API_BASE}/api/ingest/changes?only_unacked=true&limit=25`, { headers });
       if (res.ok) {
         const data = await res.json();
         setDriveChanges(data.events || []);
@@ -791,7 +811,11 @@ export default function ResumeDeskDashboard() {
 
   const handleAcknowledgeChanges = async (refreshData: boolean) => {
     try {
-      await fetch(`${API_BASE}/api/ingest/changes/ack`, { method: "POST" });
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      await fetch(`${API_BASE}/api/ingest/changes/ack`, { method: "POST", headers });
       setDriveChanges([]);
       if (refreshData) {
         await fetchMetaAndStatus();
@@ -802,7 +826,7 @@ export default function ResumeDeskDashboard() {
     }
   };
 
-  // Live Drive Webhook Change Flagging (Supabase Realtime + 30s fallback poll)
+  // Drive Change Events Flagging (Supabase Realtime + 30s fallback poll)
   useEffect(() => {
     if (authLoading || !user || !(isAdmin || canAccessModule("resume_desk") || canAccessModule("pipeline"))) {
       return;

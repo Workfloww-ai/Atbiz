@@ -1,3 +1,4 @@
+import os
 from fastapi import Header, HTTPException, status, Depends
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
@@ -12,6 +13,7 @@ class AuthUser(BaseModel):
     tenant_name: Optional[str] = None
     account_tier: str  # 'developer', 'tenant_super_admin', 'tenant_admin', 'tenant_user'
     role_name: Optional[str] = None
+    designation: Optional[str] = None
     must_change_password: bool = False
     assigned_client_ids: List[str] = []
     assigned_site_ids: List[str] = []
@@ -34,10 +36,36 @@ class AuthUser(BaseModel):
             return True
         return client_id in self.assigned_client_ids
 
+    def can_access_site(self, site_id: Optional[str], client_id: Optional[str] = None) -> bool:
+        if self.is_admin:
+            return True
+        if client_id and client_id in self.assigned_client_ids:
+            return True
+        if site_id and site_id in self.assigned_site_ids:
+            return True
+        return False
+
     def can_access_module(self, module_id: str) -> bool:
         if self.is_admin:
             return True
         return module_id in self.assigned_modules
+
+
+def resolve_tenant_id(user: AuthUser, requested_tenant_id: Optional[str] = None) -> str:
+    """
+    Resolve the active tenant ID from the authenticated user.
+    Only platform developers may override tenant_id via request parameters.
+    """
+    if user.is_developer and requested_tenant_id:
+        return requested_tenant_id
+    if user.tenant_id:
+        return user.tenant_id
+    if user.is_developer:
+        return settings.DEFAULT_TENANT_ID
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="No tenant context associated with user."
+    )
 
 
 async def get_current_user(
@@ -50,7 +78,12 @@ async def get_current_user(
     supabase = get_supabase()
 
     if authorization and authorization.startswith("Bearer "):
-        token = authorization.split("Bearer ")[1].strip()
+        token = authorization.split("Bearer ", 1)[1].strip()
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid Authorization header"
+            )
         try:
             user_resp = supabase.auth.get_user(token)
             if not user_resp or not user_resp.user:
@@ -112,6 +145,8 @@ async def get_current_user(
                 tenant_id=tenant_id,
                 tenant_name=tenant_name,
                 account_tier=tier,
+                role_name=prof.get("designation"),
+                designation=prof.get("designation"),
                 must_change_password=prof.get("must_change_password", False),
                 assigned_client_ids=client_ids,
                 assigned_site_ids=site_ids,
@@ -128,20 +163,27 @@ async def get_current_user(
                 detail=f"Authentication failed: {str(e)}"
             )
 
-    # In local development mode without token, check if we provide a fallback for testing
-    # Only if developer explicit header or local dev config
-    # Fallback to demo organization Super Admin
-    return AuthUser(
-        id="00000000-0000-0000-0000-000000000001",
-        email="admin@atbiz.com",
-        full_name="Local Administrator",
-        tenant_id=settings.DEFAULT_TENANT_ID,
-        tenant_name="AT BiZ Workforce Solutions Ltd.",
-        account_tier="tenant_super_admin",
-        must_change_password=False,
-        assigned_client_ids=[],
-        assigned_site_ids=[],
-        assigned_modules=["resume_desk", "pipeline", "attendance", "onboarding", "employees", "mis"]
+    # Only allow unauthenticated local dev fallback when explicitly opted in
+    if (
+        os.getenv("ENVIRONMENT", "").strip().lower() == "local"
+        and os.getenv("ALLOW_INSECURE_LOCAL_AUTH", "").strip().lower() == "true"
+    ):
+        return AuthUser(
+            id="00000000-0000-0000-0000-000000000001",
+            email="admin@atbiz.com",
+            full_name="Local Administrator",
+            tenant_id=settings.DEFAULT_TENANT_ID,
+            tenant_name="AT BiZ Workforce Solutions Ltd.",
+            account_tier="tenant_super_admin",
+            must_change_password=False,
+            assigned_client_ids=[],
+            assigned_site_ids=[],
+            assigned_modules=["resume_desk", "pipeline", "attendance", "onboarding", "employees", "mis"]
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing or invalid Authorization header"
     )
 
 

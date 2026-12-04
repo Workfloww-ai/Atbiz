@@ -138,7 +138,15 @@ class TestDriveFolderDeletion(unittest.TestCase):
                 ])
             ]
 
-            res = get_clients_and_sites_tree()
+            from app.dependencies.auth import AuthUser
+            admin_user = AuthUser(
+                id="u-admin",
+                email="admin@atbiz.com",
+                full_name="Admin",
+                tenant_id="a0000000-0000-0000-0000-000000000001",
+                account_tier="tenant_admin",
+            )
+            res = get_clients_and_sites_tree(user=admin_user)
             tree = res["tree"]
 
             # ClientB was deleted from Drive and has 0 candidates -> MUST be omitted!
