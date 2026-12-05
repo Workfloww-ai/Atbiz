@@ -387,10 +387,21 @@ export default function ResumeDeskDashboard() {
         headers["Authorization"] = `Bearer ${session.access_token}`;
       }
       if (syncFromSarvam) {
-        await fetch(`/api/screening/analytics/sync?lookback_days=2`, {
+        const syncRes = await fetch(`/api/screening/analytics/sync`, {
           method: "POST",
-          headers,
-        }).catch(() => {});
+          headers: {
+            ...headers,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            lookback_days: 2,
+            resume: false,
+          }),
+        });
+        if (!syncRes.ok) {
+          const syncErr = await syncRes.json().catch(() => ({}));
+          console.warn("Analytics sync warning:", syncErr.detail || syncRes.status);
+        }
       }
       const res = await fetch(`/api/screening/candidates/${candidateId}/report`, { headers });
       if (!res.ok) {

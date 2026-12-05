@@ -94,6 +94,7 @@ class AnalyticsSyncService:
                 "event_id": event_id,
                 "sarvam_interaction_id": sarvam_ref,
                 "event_type": "analytics_unmatched_quarantine",
+                "sarvam_timestamp": datetime.now(timezone.utc).isoformat(),
                 "processed": False,
                 "processing_error": redact_pii_text(reason)[:300],
                 "payload": {
@@ -116,12 +117,13 @@ class AnalyticsSyncService:
         attempt_id: Optional[str],
         user_identifier: Optional[str],
         cohort_id: Optional[str],
+        user_contact: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Resolves the authoritative screening_cycle using:
         1) attempt_id -> screening_call_interactions.sarvam_interaction_id -> cycle_id
         2) user_identifier -> screening_cycles.id (optionally verified against cohort_id)
-        Never falls back to phone number matching.
+        3) cohort_id (sarvam_cohort_id) -> screening_cohorts -> screening_cycles (disambiguated by user_contact)
         """
         if attempt_id:
             inter_res = (
@@ -172,6 +174,47 @@ class AnalyticsSyncService:
                             return None
                 return cycle
 
+        if cohort_id and cohort_id != "NO_COHORT_ID":
+            coh_res = (
+                self.supabase.table("screening_cohorts")
+                .select("id")
+                .eq("tenant_id", tenant_id)
+                .eq("sarvam_cohort_id", cohort_id)
+                .limit(1)
+                .execute()
+            )
+            if coh_res.data:
+                internal_cohort_id = coh_res.data[0]["id"]
+                cy_res = (
+                    self.supabase.table("screening_cycles")
+                    .select("*")
+                    .eq("tenant_id", tenant_id)
+                    .eq("cohort_id", internal_cohort_id)
+                    .execute()
+                )
+                cycles = cy_res.data or []
+                if len(cycles) == 1:
+                    return cycles[0]
+                if len(cycles) > 1 and user_contact:
+                    norm_contact = "".join(ch for ch in user_contact if ch.isdigit())[-10:]
+                    if norm_contact:
+                        cand_ids = [c["candidate_id"] for c in cycles if c.get("candidate_id")]
+                        if cand_ids:
+                            cands_res = (
+                                self.supabase.table("candidates")
+                                .select("id, phone")
+                                .in_("id", cand_ids)
+                                .execute()
+                            )
+                            matched_cand_ids = {
+                                cand["id"]
+                                for cand in (cands_res.data or [])
+                                if "".join(ch for ch in str(cand.get("phone") or "") if ch.isdigit())[-10:] == norm_contact
+                            }
+                            for c in cycles:
+                                if c.get("candidate_id") in matched_cand_ids:
+                                    return c
+
         return None
 
     async def reconcile_attempt(
@@ -185,8 +228,14 @@ class AnalyticsSyncService:
         screening_results, and (when completed & latest) builds report_data.
         """
         metadata = attempt_item.get("metadata") if isinstance(attempt_item.get("metadata"), dict) else {}
-        attempt_id = str(attempt_item.get("attempt_id") or attempt_item.get("id") or "").strip() or None
-        analytics_interaction_id = str(attempt_item.get("interaction_id") or "").strip() or None
+        attempt_id = str(
+            attempt_item.get("attempt_id")
+            or attempt_item.get("job_id")
+            or attempt_item.get("id")
+            or ""
+        ).strip() or None
+        raw_interaction_id = str(attempt_item.get("interaction_id") or "").strip()
+        analytics_interaction_id = None if (not raw_interaction_id or raw_interaction_id == "NO_INTERACTION_ID") else raw_interaction_id
         user_identifier = str(
             attempt_item.get("user_identifier")
             or metadata.get("user_identifier")
@@ -194,12 +243,14 @@ class AnalyticsSyncService:
             or ""
         ).strip() or None
         cohort_id = str(attempt_item.get("cohort_id") or metadata.get("cohort_id") or "").strip() or None
+        user_contact = str(attempt_item.get("user_contact") or "").strip() or None
 
         cycle = self._resolve_cycle(
             tenant_id=tenant_id,
             attempt_id=attempt_id,
             user_identifier=user_identifier,
             cohort_id=cohort_id,
+            user_contact=user_contact,
         )
         if not cycle:
             persisted = self._quarantine_unmatched_record(
@@ -218,6 +269,13 @@ class AnalyticsSyncService:
         cycle_id = cycle["id"]
         application_id = cycle["application_id"]
         raw_status = attempt_item.get("status")
+        if raw_status is None:
+            conn_status = str(attempt_item.get("connectivity_status") or "").strip().lower()
+            end_reason = str(attempt_item.get("end_reason") or "").strip().upper()
+            if conn_status == "connected" and (end_reason in ("AGENT_ENDS", "USER_ENDS") or attempt_item.get("end_datetime")):
+                raw_status = "completed"
+            elif conn_status:
+                raw_status = conn_status
         try:
             norm_status = normalize_interaction_status(str(raw_status) if raw_status is not None else None)
         except ValueError as exc:
@@ -283,6 +341,45 @@ class AnalyticsSyncService:
         notes = output_vars.get("call_summary") or output_vars.get("summary")
 
         if norm_status == "COMPLETED" and interaction_row:
+            if cycle.get("status") not in ("COMPLETED", "CANCELLED"):
+                try:
+                    self.supabase.table("screening_cycles").update({
+                        "status": "COMPLETED"
+                    }).eq("id", cycle_id).execute()
+                except Exception as cy_err:
+                    logger.warning(f"Could not update cycle status to COMPLETED: {redact_pii_text(str(cy_err))}")
+
+            if transcript_text:
+                try:
+                    existing_rec = (
+                        self.supabase.table("voice_recordings")
+                        .select("id")
+                        .eq("tenant_id", tenant_id)
+                        .eq("cycle_id", cycle_id)
+                        .limit(1)
+                        .execute()
+                    )
+                    dur_val = (
+                        detail_payload.get("duration_in_seconds")
+                        or detail_payload.get("call_duration_seconds")
+                        or detail_payload.get("duration_seconds")
+                    )
+                    rec_fields: Dict[str, Any] = {
+                        "transcription": transcript_text,
+                        "duration_seconds": int(round(float(dur_val))) if dur_val is not None else None,
+                    }
+                    if existing_rec.data:
+                        self.supabase.table("voice_recordings").update(rec_fields).eq("id", existing_rec.data[0]["id"]).execute()
+                    else:
+                        self.supabase.table("voice_recordings").insert({
+                            "tenant_id": tenant_id,
+                            "cycle_id": cycle_id,
+                            "interaction_id": interaction_row.get("id"),
+                            **rec_fields,
+                        }).execute()
+                except Exception as rec_err:
+                    logger.warning(f"Could not upsert voice_recordings from analytics sync: {redact_pii_text(str(rec_err))}")
+
             self._generate_or_refresh_report_for_application(
                 tenant_id=tenant_id,
                 application_id=application_id,
@@ -333,7 +430,11 @@ class AnalyticsSyncService:
                 else (
                     payload.get("duration_seconds")
                     if payload.get("duration_seconds") is not None
-                    else (existing.get("call_duration_seconds") if existing else None)
+                    else (
+                        int(round(float(payload["duration_in_seconds"])))
+                        if payload.get("duration_in_seconds") is not None
+                        else (existing.get("call_duration_seconds") if existing else None)
+                    )
                 )
             ),
             "failure_reason": payload.get("failure_reason") or (existing.get("failure_reason") if existing else None),
