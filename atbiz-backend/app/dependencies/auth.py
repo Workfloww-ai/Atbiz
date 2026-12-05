@@ -1,5 +1,6 @@
 import os
 from fastapi import Header, HTTPException, status, Depends
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
 from app.database import get_supabase
@@ -68,8 +69,12 @@ def resolve_tenant_id(user: AuthUser, requested_tenant_id: Optional[str] = None)
     )
 
 
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
 async def get_current_user(
-    authorization: Optional[str] = Header(None)
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    authorization: Optional[str] = Header(None),
 ) -> AuthUser:
     """
     Validates Supabase Bearer JWT.
@@ -77,12 +82,18 @@ async def get_current_user(
     """
     supabase = get_supabase()
 
-    if authorization and authorization.startswith("Bearer "):
+    token: Optional[str] = None
+    if credentials and credentials.scheme.lower() == "bearer" and credentials.credentials.strip():
+        token = credentials.credentials.strip()
+    elif authorization and authorization.startswith("Bearer "):
         token = authorization.split("Bearer ", 1)[1].strip()
+
+    if token is not None or (authorization and authorization.startswith("Bearer ")):
         if not token:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Missing or invalid Authorization header"
+                detail="Missing or invalid Authorization header",
+                headers={"WWW-Authenticate": "Bearer"},
             )
         try:
             user_resp = supabase.auth.get_user(token)
@@ -156,11 +167,17 @@ async def get_current_user(
         except HTTPException:
             raise
         except Exception as e:
-            # If token verification fails against Supabase in local mode without network
-            print(f"[Auth Warning] JWT verification failed: {e}")
+            err_lower = str(e).lower()
+            print(f"[Auth Warning] JWT verification failed: {type(e).__name__}")
+            detail = (
+                "Session expired: please sign in again and retry."
+                if "expired" in err_lower
+                else "Invalid or expired session token"
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Authentication failed: {str(e)}"
+                detail=detail,
+                headers={"WWW-Authenticate": "Bearer"},
             )
 
     # Only allow unauthenticated local dev fallback when explicitly opted in
