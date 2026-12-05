@@ -114,7 +114,7 @@ class SyncScheduler:
         sync_status = "completed"
 
         try:
-            stats = service.run_gdrive_sync()
+            stats = service.run_gdrive_sync_delta_first()
             if stats.get("errors"):
                 sync_status = "completed" if (stats.get("newly_ingested", 0) + stats.get("unchanged_files", 0)) > 0 else "failed"
             self.last_synced_at = datetime.utcnow()
@@ -145,7 +145,7 @@ class SyncScheduler:
         sync_status = "completed"
         stats = {}
         try:
-            stats = await asyncio.to_thread(service.run_gdrive_sync)
+            stats = await asyncio.to_thread(service.run_gdrive_sync_delta_first)
             self.last_synced_at = datetime.utcnow()
             self.last_stats = stats
             return stats

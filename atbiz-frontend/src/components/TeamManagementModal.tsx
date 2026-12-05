@@ -18,6 +18,7 @@ import {
   Edit3,
   ShieldCheck,
 } from "lucide-react";
+import { useAuth } from "@/src/context/AuthContext";
 
 interface TeamMember {
   id: string;
@@ -26,6 +27,7 @@ interface TeamMember {
   phone?: string;
   account_tier: string;
   role_name?: string;
+  designation?: string;
   tenant_name?: string;
   status: string;
   must_change_password: boolean;
@@ -41,6 +43,7 @@ interface TeamManagementModalProps {
   tenantId?: string;
   tenantName?: string;
   isDeveloper?: boolean;
+  isSuperAdmin?: boolean;
   clients: { id: string; name: string }[];
   onPermissionsUpdated?: () => void;
 }
@@ -48,8 +51,9 @@ interface TeamManagementModalProps {
 const AVAILABLE_MODULES = [
   { id: "resume_desk", name: "Resume Desk", desc: "Resume intake, search & digital filters" },
   { id: "pipeline", name: "Pipeline", desc: "Recruitment stages & Kanban board" },
+  { id: "offers", name: "Offer Management", desc: "Offer templates, PDF generation & dispatch" },
   { id: "attendance", name: "Attendance", desc: "Shift logs, biometrics & site muster" },
-  { id: "onboarding", name: "Onboarding", desc: "Offer letters & document verification" },
+  { id: "onboarding", name: "Onboarding", desc: "Offer acceptance & document verification" },
   { id: "employees", name: "Employees", desc: "Active workforce & site allocations" },
   { id: "mis", name: "MIS & Reports", desc: "Analytics & operational reporting" },
 ];
@@ -61,9 +65,13 @@ export default function TeamManagementModal({
   tenantId,
   tenantName,
   isDeveloper,
+  isSuperAdmin,
   clients,
   onPermissionsUpdated,
 }: TeamManagementModalProps) {
+  const { isDeveloper: authIsDeveloper, isSuperAdmin: authIsSuperAdmin } = useAuth();
+  const effectiveIsDeveloper = isDeveloper ?? authIsDeveloper;
+  const effectiveIsSuperAdmin = isSuperAdmin ?? authIsSuperAdmin;
   const [activeTab, setActiveTab] = useState<"members" | "add">("members");
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(false);
@@ -81,7 +89,7 @@ export default function TeamManagementModal({
   const handleStartEdit = (m: TeamMember) => {
     setEditingMember(m);
     setEditAccountTier(m.account_tier || "tenant_user");
-    setEditRoleName(m.role_name || "Team Member");
+    setEditRoleName(m.designation || m.role_name || "Team Member");
     setEditSelectedClients((m.assigned_clients || []).map((c) => c.id));
     setEditSelectedModules(m.assigned_modules || []);
     setEditError(null);
@@ -117,6 +125,7 @@ export default function TeamManagementModal({
         body: JSON.stringify({
           account_tier: editAccountTier,
           role_name: editRoleName.trim() || "Team Member",
+          designation: editRoleName.trim() || "Team Member",
           client_ids: editSelectedClients,
           modules: editSelectedModules,
         }),
@@ -278,6 +287,7 @@ export default function TeamManagementModal({
           phone: phone || null,
           account_tier: accountTier,
           role_name: roleName.trim() || "Team Member",
+          designation: roleName.trim() || "Team Member",
           client_ids: selectedClients,
           modules: selectedModules,
           target_tenant_id:
@@ -350,7 +360,7 @@ export default function TeamManagementModal({
               Team & Permissions
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : `Client: ${tenantName || "AT BiZ Workforce Solutions"}`} • Lucid Intelligence Workspace
+              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : `Client: ${tenantName || "AT BiZ Workforce Solutions"}`} • Sparq Workspace
             </p>
           </div>
           <button
@@ -442,7 +452,7 @@ export default function TeamManagementModal({
                           </td>
                           <td className="px-3.5 py-2.5">
                             <div className="font-medium text-slate-800 text-xs">
-                              {m.role_name || (m.account_tier === "developer" ? "System Developer" : "Team Member")}
+                              {m.designation || m.role_name || (m.account_tier === "developer" ? "System Developer" : "Team Member")}
                             </div>
                             <div className="mt-0.5">{formatTierBadge(m.account_tier)}</div>
                           </td>
@@ -565,8 +575,10 @@ export default function TeamManagementModal({
                             className="w-full text-xs border border-slate-300 rounded px-2.5 py-1.5 text-slate-900 bg-white focus:outline-none focus:border-slate-900"
                           >
                             <option value="tenant_user">Team Member (Scoped Access)</option>
-                            <option value="tenant_admin">Admin (HR Operations)</option>
-                            {isDeveloper && (
+                            {effectiveIsSuperAdmin && (
+                              <option value="tenant_admin">Admin (HR Operations)</option>
+                            )}
+                            {effectiveIsDeveloper && (
                               <>
                                 <option value="tenant_super_admin">Tenant Super Admin</option>
                                 <option value="developer">Developer</option>
@@ -830,8 +842,10 @@ export default function TeamManagementModal({
                         className="w-full text-xs border border-slate-300 rounded px-3 py-1.5 text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900 bg-white"
                       >
                         <option value="tenant_user">Team Member (Restricted to assigned clients)</option>
-                        <option value="tenant_admin">Admin / HR Ops (Organization-wide management)</option>
-                        {isDeveloper && (
+                        {effectiveIsSuperAdmin && (
+                          <option value="tenant_admin">Admin / HR Ops (Organization-wide management)</option>
+                        )}
+                        {effectiveIsDeveloper && (
                           <>
                             <option value="tenant_super_admin">Tenant Super Admin (Organization Owner)</option>
                             <option value="developer">Developer (Global Platform Access)</option>

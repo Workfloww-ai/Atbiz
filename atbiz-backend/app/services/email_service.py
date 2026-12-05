@@ -1,10 +1,12 @@
+import base64
+import html
 import httpx
-from typing import Optional
+from typing import Any, Dict, Optional
 from app.config import settings
 
 class EmailService:
     """
-    Handles transactional emails for Lucid Intelligence Platform.
+    Handles transactional emails for Sparq Platform.
     Sends via Resend API when RESEND_API_KEY is configured.
     Falls back to structured console logging during local development.
     """
@@ -24,12 +26,12 @@ class EmailService:
         html_content = f"""
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
             <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
-                <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">Lucid Intelligence</h2>
+                <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">Sparq</h2>
                 <p style="color: #64748b; margin: 4px 0 0 0; font-size: 13px;">Enterprise Recruitment & Operations • Client Workspace: {organization_name}</p>
             </div>
             <p style="color: #334155; font-size: 15px;">Hello <strong>{full_name}</strong>,</p>
             <p style="color: #334155; font-size: 14px; line-height: 1.5;">
-                You have been invited to join <strong>{organization_name}</strong> on the <strong>Lucid Intelligence</strong> platform as <strong>{role_name}</strong>.
+                You have been invited to join <strong>{organization_name}</strong> on the <strong>Sparq</strong> platform as <strong>{role_name}</strong>.
             </p>
             
             <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin: 20px 0;">
@@ -45,13 +47,13 @@ class EmailService:
 
             <div style="margin: 24px 0;">
                 <a href="{login_url}" style="background-color: #0f172a; color: #ffffff; padding: 10px 20px; text-decoration: none; border-radius: 6px; font-size: 14px; font-weight: 600; display: inline-block;">
-                    Log In to Lucid Intelligence &rarr;
+                    Log In to Sparq &rarr;
                 </a>
             </div>
 
             <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
             <p style="font-size: 11px; color: #94a3b8; margin: 0;">
-                Powered by Lucid Intelligence for {organization_name}. This is an automated system notification.
+                Powered by Workfloww.ai for {organization_name}. This is an automated system notification.
             </p>
         </div>
         """
@@ -67,7 +69,7 @@ class EmailService:
                     json={
                         "from": settings.RESEND_FROM_EMAIL,
                         "to": [to_email],
-                        "subject": f"Welcome to {organization_name} - Your Lucid Intelligence Credentials",
+                        "subject": f"Welcome to {organization_name} - Your Sparq Credentials",
                         "html": html_content
                     },
                     timeout=10.0
@@ -82,7 +84,7 @@ class EmailService:
 
         # Development Fallback: Structured Console Output
         print("\n" + "=" * 65)
-        print("📧 [LUCID INTELLIGENCE EMAIL SERVICE - DEVELOPMENT MODE]")
+        print("📧 [SPARQ EMAIL SERVICE - DEVELOPMENT MODE]")
         print(f"To:                 {to_email} ({full_name})")
         print(f"Organization/Client:{organization_name}")
         print(f"Role:               {role_name}")
@@ -91,3 +93,141 @@ class EmailService:
         print(f"Login URL:          {login_url}")
         print("=" * 65 + "\n")
         return True
+
+    @staticmethod
+    def send_offer_email(
+        to_email: str,
+        candidate_name: str,
+        designation: str,
+        client_name: str,
+        site_name: str,
+        organization_name: str = "AT BiZ Workforce Solutions Ltd.",
+        joining_date: str = "",
+        valid_until: str = "",
+        gross_salary_monthly: str = "",
+        ctc_annual: str = "",
+        pdf_bytes: Optional[bytes] = None,
+        pdf_filename: str = "Offer_Letter.pdf",
+        custom_subject: Optional[str] = None,
+        custom_message: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Dispatches an offer letter email with PDF attachment via Resend.
+        Returns structured delivery metadata for offer_email_logs.
+        """
+        subject = (custom_subject or "").strip() or (
+            f"Offer of Employment: {designation} ({client_name}) - {organization_name}"
+        )
+        safe_name = html.escape(candidate_name or "Candidate")
+        safe_designation = html.escape(designation or "Team Member")
+        safe_client = html.escape(client_name or "")
+        safe_site = html.escape(site_name or "")
+        safe_org = html.escape(organization_name or "AT BiZ Workforce Solutions Ltd.")
+        safe_joining = html.escape(joining_date or "TBD")
+        safe_valid = html.escape(valid_until or "TBD")
+        safe_custom_msg = (
+            f'<p style="color: #334155; font-size: 14px; line-height: 1.5; white-space: pre-line;">'
+            f"{html.escape(custom_message.strip())}</p>"
+            if custom_message and custom_message.strip()
+            else ""
+        )
+
+        html_content = f"""
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
+            <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
+                <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">{safe_org}</h2>
+                <p style="color: #64748b; margin: 4px 0 0 0; font-size: 13px;">Official Employment Offer • Powered by Workfloww.ai</p>
+            </div>
+            <p style="color: #334155; font-size: 15px;">Dear <strong>{safe_name}</strong>,</p>
+            <p style="color: #334155; font-size: 14px; line-height: 1.5;">
+                Congratulations! We are pleased to extend an offer for the position of <strong>{safe_designation}</strong>
+                for <strong>{safe_client}</strong> ({safe_site}).
+            </p>
+            {safe_custom_msg}
+            <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin: 20px 0;">
+                <p style="margin: 0 0 8px 0; font-size: 13px; color: #475569;"><strong>Offer Summary:</strong></p>
+                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Role:</strong> {safe_designation}</p>
+                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Client &amp; Site:</strong> {safe_client} — {safe_site}</p>
+                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Monthly Gross / Annual CTC:</strong> INR {html.escape(gross_salary_monthly)} / INR {html.escape(ctc_annual)}</p>
+                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Expected Joining Date:</strong> {safe_joining}</p>
+                <p style="margin: 4px 0; font-size: 13px; color: #b45309;"><strong>Offer Valid Until:</strong> {safe_valid}</p>
+            </div>
+            <p style="color: #334155; font-size: 13px; line-height: 1.5;">
+                Please find your detailed Offer Letter attached as a PDF document. Kindly review all terms and reply to confirm your acceptance before <strong>{safe_valid}</strong>.
+            </p>
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+            <p style="font-size: 11px; color: #94a3b8; margin: 0;">
+                Dispatched via Sparq for {safe_org}.
+            </p>
+        </div>
+        """
+
+        if settings.RESEND_API_KEY:
+            payload: Dict[str, Any] = {
+                "from": settings.RESEND_FROM_EMAIL,
+                "to": [to_email],
+                "subject": subject,
+                "html": html_content,
+            }
+            if pdf_bytes:
+                payload["attachments"] = [
+                    {
+                        "filename": pdf_filename,
+                        "content": base64.b64encode(pdf_bytes).decode("ascii"),
+                    }
+                ]
+            try:
+                res = httpx.post(
+                    "https://api.resend.com/emails",
+                    headers={
+                        "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                    timeout=15.0,
+                )
+                if res.status_code in (200, 201):
+                    resp_json = res.json() if res.content else {}
+                    msg_id = resp_json.get("id")
+                    print(f"✅ Offer email sent via Resend to: {to_email} (id={msg_id})")
+                    return {
+                        "success": True,
+                        "delivery_status": "sent",
+                        "provider_message_id": msg_id,
+                        "subject": subject,
+                        "error": None,
+                    }
+                err_text = f"Resend API error ({res.status_code}): {res.text}"
+                print(f"❌ {err_text}")
+                return {
+                    "success": False,
+                    "delivery_status": "failed",
+                    "provider_message_id": None,
+                    "subject": subject,
+                    "error": err_text,
+                }
+            except Exception as e:
+                err_text = f"Failed to dispatch offer email via Resend: {e}"
+                print(f"❌ {err_text}")
+                return {
+                    "success": False,
+                    "delivery_status": "failed",
+                    "provider_message_id": None,
+                    "subject": subject,
+                    "error": err_text,
+                }
+
+        # Development Fallback when RESEND_API_KEY is not configured
+        print("\n" + "=" * 65)
+        print("📧 [SPARQ OFFER EMAIL - DEVELOPMENT MODE]")
+        print(f"To:          {to_email} ({candidate_name})")
+        print(f"Subject:     {subject}")
+        print(f"Attachment:  {pdf_filename} ({len(pdf_bytes or b'')} bytes)")
+        print("=" * 65 + "\n")
+        return {
+            "success": True,
+            "delivery_status": "dev_logged",
+            "provider_message_id": None,
+            "subject": subject,
+            "error": None,
+        }

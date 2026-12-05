@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import { supabase } from "@/src/lib/supabase";
 import TeamManagementModal from "@/src/components/TeamManagementModal";
 import AiScreeningModal from "@/src/components/AiScreeningModal";
 import ScreeningReportModal, { ScreeningReportData } from "@/src/components/ScreeningReportModal";
@@ -71,6 +72,20 @@ interface CandidateNote {
   created_at: string;
 }
 
+interface StatusHistoryEntry {
+  id?: string;
+  application_id?: string;
+  from_stage?: string | null;
+  to_stage: string;
+  from_status?: string | null;
+  to_status: string;
+  changed_by?: string | null;
+  changed_by_name?: string | null;
+  changed_by_email?: string | null;
+  remarks?: string | null;
+  changed_at: string;
+}
+
 interface Candidate {
   id: string;
   first_name: string;
@@ -90,6 +105,7 @@ interface Candidate {
   stage?: string;
   app_status?: string;
   display_status?: string;
+  last_status_change?: StatusHistoryEntry | null;
   flags?: string[];
   is_renamed?: boolean;
   notes?: CandidateNote[];
@@ -136,9 +152,10 @@ const STATUS_OPTIONS = [
   { label: "Rejected", color: "bg-rose-500", text: "text-rose-700" },
 ];
 
-const MODULE_OPTIONS = [
+const MODULE_OPTIONS: { name: string; active: boolean; href?: string }[] = [
   { name: "Resume Desk", active: true },
   { name: "Pipeline", active: true },
+  { name: "Offers", active: true, href: "/offers" },
   { name: "Rejected", active: false },
   { name: "Onboarding", active: false },
   { name: "Headcount", active: false },
@@ -330,9 +347,14 @@ export default function ResumeDeskDashboard() {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [driveChanges, setDriveChanges] = useState<
+    { id: string; event_type: "added" | "edited" | "deleted"; file_name?: string; candidate_id?: string | null; created_at: string }[]
+  >([]);
 
   // Modals & Drawers
   const [activeCandidate, setActiveCandidate] = useState<Candidate | null>(null);
+  const [statusHistory, setStatusHistory] = useState<StatusHistoryEntry[]>([]);
+  const [loadingStatusHistory, setLoadingStatusHistory] = useState(false);
   const [notesModalCandidate, setNotesModalCandidate] = useState<Candidate | null>(null);
   const [aiScreeningCandidates, setAiScreeningCandidates] = useState<Candidate[] | null>(null);
   const [screeningReport, setScreeningReport] = useState<any | null>(null);
@@ -445,9 +467,13 @@ export default function ResumeDeskDashboard() {
   // 1. Fetch Hierarchy Tree & Sync Status
   const fetchMetaAndStatus = async () => {
     try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
       const [treeRes, statusRes] = await Promise.all([
-        fetch(`${API_BASE}/api/candidates/meta/tree`),
-        fetch(`${API_BASE}/api/ingest/status`),
+        fetch(`${API_BASE}/api/candidates/meta/tree`, { headers }),
+        fetch(`${API_BASE}/api/ingest/status`, { headers }),
       ]);
       if (treeRes.ok) {
         const treeData = await treeRes.json();
@@ -534,7 +560,11 @@ export default function ResumeDeskDashboard() {
       if (statusFilter && statusFilter !== "All") params.append("status", statusFilter);
       if (searchQuery.trim()) params.append("search", searchQuery.trim());
 
-      const res = await fetch(`${API_BASE}/api/candidates?${params.toString()}`);
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch(`${API_BASE}/api/candidates?${params.toString()}`, { headers });
       if (res.ok) {
         const data = await res.json();
         const candList = data.data || [];
@@ -557,8 +587,43 @@ export default function ResumeDeskDashboard() {
     }
   };
 
+  // Fetch full status change history when candidate detail modal opens
+  useEffect(() => {
+    if (!activeCandidate?.id) {
+      setStatusHistory([]);
+      return;
+    }
+    let cancelled = false;
+    const loadHistory = async () => {
+      setLoadingStatusHistory(true);
+      try {
+        const headers: Record<string, string> = {};
+        if (session?.access_token) {
+          headers["Authorization"] = `Bearer ${session.access_token}`;
+        }
+        const res = await fetch(`${API_BASE}/api/candidates/${activeCandidate.id}/status-history`, { headers });
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          setStatusHistory(data.history || []);
+        }
+      } catch (err) {
+        console.error("Error fetching status history:", err);
+      } finally {
+        if (!cancelled) setLoadingStatusHistory(false);
+      }
+    };
+    loadHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCandidate?.id, session?.access_token]);
+
   // 3. Update Status Handler
   const handleUpdateStatus = async (candidateId: string, newStatus: string) => {
+    const existingCandidate =
+      candidates.find((c) => c.id === candidateId) ||
+      (activeCandidate?.id === candidateId ? activeCandidate : undefined);
+
     // Optimistic UI update
     setCandidates((prev) =>
       prev.map((c) => (c.id === candidateId ? { ...c, display_status: newStatus } : c))
@@ -568,14 +633,39 @@ export default function ResumeDeskDashboard() {
     }
 
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
       const res = await fetch(`${API_BASE}/api/candidates/${candidateId}/status`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus }),
+        headers,
+        body: JSON.stringify({
+          status: newStatus,
+          application_id: existingCandidate?.application_id || undefined,
+        }),
       });
       if (!res.ok) {
         console.error("Failed to update status on server");
         fetchCandidates();
+        return;
+      }
+      const data = await res.json();
+      if (data.last_status_change) {
+        const change: StatusHistoryEntry = data.last_status_change;
+        setCandidates((prev) =>
+          prev.map((c) =>
+            c.id === candidateId
+              ? { ...c, display_status: newStatus, last_status_change: change }
+              : c
+          )
+        );
+        if (activeCandidate && activeCandidate.id === candidateId) {
+          setActiveCandidate((prev) =>
+            prev ? { ...prev, display_status: newStatus, last_status_change: change } : null
+          );
+          setStatusHistory((prev) => [change, ...prev]);
+        }
       }
     } catch (err) {
       console.error("Error updating status:", err);
@@ -588,9 +678,13 @@ export default function ResumeDeskDashboard() {
     if (!newNoteText.trim()) return;
     setIsSubmittingNote(true);
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
       const res = await fetch(`${API_BASE}/api/candidates/${candidateId}/notes`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ text: newNoteText.trim(), author: "Recruiter" }),
       });
       if (res.ok) {
@@ -719,11 +813,15 @@ export default function ResumeDeskDashboard() {
       const interval = setInterval(async () => {
         checks++;
         try {
-          const statusRes = await fetch(`${API_BASE}/api/ingest/status`);
+          const headers: Record<string, string> = {};
+          if (session?.access_token) {
+            headers["Authorization"] = `Bearer ${session.access_token}`;
+          }
+          const statusRes = await fetch(`${API_BASE}/api/ingest/status`, { headers });
           if (statusRes.ok) {
             const data = await statusRes.json();
             setSyncStatus(data);
-            if (!data.is_syncing || checks >= 30) {
+            if (!data.is_syncing || checks >= 90) {
               clearInterval(interval);
               setSyncing(false);
               setSyncNotice(null);
@@ -732,7 +830,7 @@ export default function ResumeDeskDashboard() {
             }
           }
         } catch {
-          if (checks >= 30) {
+          if (checks >= 90) {
             clearInterval(interval);
             setSyncing(false);
             setSyncNotice(null);
@@ -744,8 +842,12 @@ export default function ResumeDeskDashboard() {
     };
 
     try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
       const url = force ? `${API_BASE}/api/ingest/sync?force=true` : `${API_BASE}/api/ingest/sync`;
-      const res = await fetch(url, { method: "POST" });
+      const res = await fetch(url, { method: "POST", headers });
       if (res.status === 409) {
         pollUntilDone("Sync already active in background. Syncing Google Drive resumes and folder structure...");
         return;
@@ -768,6 +870,68 @@ export default function ResumeDeskDashboard() {
     if (!authLoading && user && (isAdmin || canAccessModule("resume_desk") || canAccessModule("pipeline"))) {
       fetchMetaAndStatus();
     }
+  }, [authLoading, user, isAdmin]);
+
+  const fetchDriveChanges = async () => {
+    try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch(`${API_BASE}/api/ingest/changes?only_unacked=true&limit=25`, { headers });
+      if (res.ok) {
+        const data = await res.json();
+        setDriveChanges(data.events || []);
+      }
+    } catch {
+      // Ignore transient polling errors
+    }
+  };
+
+  const handleAcknowledgeChanges = async (refreshData: boolean) => {
+    try {
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      await fetch(`${API_BASE}/api/ingest/changes/ack`, { method: "POST", headers });
+      setDriveChanges([]);
+      if (refreshData) {
+        await fetchMetaAndStatus();
+        await fetchCandidates();
+      }
+    } catch {
+      setDriveChanges([]);
+    }
+  };
+
+  // Drive Change Events Flagging (Supabase Realtime + 30s fallback poll)
+  useEffect(() => {
+    if (authLoading || !user || !(isAdmin || canAccessModule("resume_desk") || canAccessModule("pipeline"))) {
+      return;
+    }
+    fetchDriveChanges();
+
+    const channel = supabase
+      .channel("drive-change-events-live")
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "drive_change_events" },
+        (payload: any) => {
+          const newEv = payload?.new;
+          if (newEv && newEv.id) {
+            setDriveChanges((prev) => [newEv, ...prev.filter((e) => e.id !== newEv.id)].slice(0, 25));
+            fetchMetaAndStatus();
+          }
+        }
+      )
+      .subscribe();
+
+    const fallbackInterval = setInterval(fetchDriveChanges, 30_000);
+    return () => {
+      clearInterval(fallbackInterval);
+      supabase.removeChannel(channel);
+    };
   }, [authLoading, user, isAdmin]);
 
   useEffect(() => {
@@ -908,9 +1072,9 @@ export default function ResumeDeskDashboard() {
     URL.revokeObjectURL(url);
   };
 
-  // Format date helper matching screenshot: "18 Nov 2026, 1:23 pm"
+  // Format date helper
   const formatTime = (isoString?: string | null) => {
-    if (!isoString) return "18 Nov 2026, 1:23 pm";
+    if (!isoString) return "Never";
     try {
       const d = new Date(isoString);
       return d.toLocaleDateString("en-IN", {
@@ -1268,25 +1432,27 @@ export default function ResumeDeskDashboard() {
               <div className="flex items-center gap-2.5 text-xs text-slate-600 flex-wrap">
                 <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span>
                 <span>
-                  Last updated {formatTime(syncStatus?.last_synced_at)}
+                  {syncStatus?.last_synced_at
+                    ? `Last updated ${formatTime(syncStatus.last_synced_at)}`
+                    : "Not synced yet"}
                 </span>
                 <span className="text-slate-300 font-normal">•</span>
 
                 {/* Badge 1: Total Resumes Synced */}
                 <span className="inline-flex items-center gap-1.5 text-slate-800 font-medium bg-slate-100 px-2.5 py-0.5 rounded-full text-[11px] border border-slate-200">
                   <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
-                  <span className="font-semibold text-slate-900">{syncStatus?.total_scanned ?? syncStatus?.last_synced_resumes_count ?? 40}</span>
+                  <span className="font-semibold text-slate-900">{syncStatus?.total_scanned ?? syncStatus?.last_synced_resumes_count ?? 0}</span>
                   <span>resumes synced</span>
-                  <span className="text-slate-400 font-normal">({syncStatus?.total_candidates ?? 30} unique)</span>
+                  <span className="text-slate-400 font-normal">({syncStatus?.total_candidates ?? 0} unique)</span>
                 </span>
 
                 {/* Badge 2: Duplicates Count */}
                 <span
                   className="inline-flex items-center gap-1 text-amber-900 font-medium bg-amber-50 px-2.5 py-0.5 rounded-full text-[11px] border border-amber-200 shadow-2xs"
-                  title={`${syncStatus?.total_duplicates ?? 10} duplicate resumes blocked across ${syncStatus?.candidates_with_duplicates ?? 8} candidates`}
+                  title={`${syncStatus?.total_duplicates ?? 0} duplicate resumes blocked across ${syncStatus?.candidates_with_duplicates ?? 0} candidates`}
                 >
                   <span className="text-amber-500 font-bold">⚠️</span>
-                  <span className="font-semibold text-amber-950">{syncStatus?.total_duplicates ?? 10}</span>
+                  <span className="font-semibold text-amber-950">{syncStatus?.total_duplicates ?? 0}</span>
                   <span>duplicates</span>
                 </span>
 
@@ -1305,6 +1471,37 @@ export default function ResumeDeskDashboard() {
                     <span>{syncNotice}</span>
                   </span>
                 )}
+
+                {driveChanges.length > 0 && (() => {
+                  const added = driveChanges.filter((e) => e.event_type === "added").length;
+                  const edited = driveChanges.filter((e) => e.event_type === "edited").length;
+                  const deleted = driveChanges.filter((e) => e.event_type === "deleted").length;
+                  const parts: string[] = [];
+                  if (added) parts.push(`${added} added`);
+                  if (edited) parts.push(`${edited} moved/edited`);
+                  if (deleted) parts.push(`${deleted} deleted`);
+                  return (
+                    <span className="inline-flex items-center gap-2 text-[11px] font-medium text-rose-800 bg-rose-50 border border-rose-200 px-2.5 py-0.5 rounded-full">
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
+                      <span>Drive update: {parts.join(" • ")}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleAcknowledgeChanges(true)}
+                        className="font-semibold underline hover:text-rose-950 cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAcknowledgeChanges(false)}
+                        className="text-rose-500 hover:text-rose-800 cursor-pointer"
+                        title="Dismiss"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  );
+                })()}
               </div>
             </div>
 
@@ -1358,7 +1555,11 @@ export default function ResumeDeskDashboard() {
                             disabled={!canClick}
                             onClick={() => {
                               if (canClick) {
-                                setActiveTab(mod.name);
+                                if (mod.href) {
+                                  router.push(mod.href);
+                                } else {
+                                  setActiveTab(mod.name);
+                                }
                               }
                               setModuleDropdownOpen(false);
                             }}
@@ -1498,14 +1699,23 @@ export default function ResumeDeskDashboard() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 rounded shadow-2xs transition-colors"
+                onClick={() => router.push("/offers?tab=templates")}
+                className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 rounded shadow-2xs transition-colors cursor-pointer"
               >
                 Offer template
               </button>
 
               <button
                 type="button"
-                className="px-3.5 py-1.5 text-xs font-medium bg-[#fca5a5] hover:bg-[#f87171] text-white rounded shadow-2xs transition-colors"
+                onClick={() => {
+                  const selectedIds = Object.keys(selectedCandidates).filter((id) => selectedCandidates[id]);
+                  if (selectedIds.length === 1) {
+                    router.push(`/offers?action=create&candidate_id=${selectedIds[0]}`);
+                  } else {
+                    router.push("/offers?action=create");
+                  }
+                }}
+                className="px-3.5 py-1.5 text-xs font-medium bg-[#fca5a5] hover:bg-[#f87171] text-white rounded shadow-2xs transition-colors cursor-pointer"
               >
                 Send offer letters
               </button>
@@ -1747,6 +1957,18 @@ export default function ResumeDeskDashboard() {
                                       ))}
                                     </select>
                                   </div>
+
+                                  {c.last_status_change && (
+                                    <div
+                                      className="mt-1.5 pt-1.5 border-t border-slate-100/80 flex items-center justify-between gap-1 text-[10px] text-slate-400"
+                                      title={`Changed from ${c.last_status_change.from_status || "Initial"} to ${c.last_status_change.to_status} by ${c.last_status_change.changed_by_name || "System"}${c.last_status_change.changed_by_email ? ` (${c.last_status_change.changed_by_email})` : ""} on ${formatTime(c.last_status_change.changed_at)}`}
+                                    >
+                                      <span className="truncate">
+                                        by <span className="text-slate-600 font-medium">{c.last_status_change.changed_by_name || "System"}</span>
+                                      </span>
+                                      <span className="shrink-0">{formatTime(c.last_status_change.changed_at)}</span>
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })
@@ -2208,19 +2430,29 @@ export default function ResumeDeskDashboard() {
 
                               {/* Status Dropdown with Dot (Interactive) */}
                               <td className="py-2 px-3 whitespace-nowrap">
-                                <div className="flex items-center gap-1.5">
-                                  <span className={`w-2 h-2 rounded-full ${statusConfig.color}`}></span>
-                                  <select
-                                    value={displayStatus}
-                                    onChange={(e) => handleUpdateStatus(c.id, e.target.value)}
-                                    className="text-xs text-slate-700 bg-transparent border-none hover:bg-slate-100 rounded px-1 py-0.5 cursor-pointer focus:outline-none"
-                                  >
-                                    {STATUS_OPTIONS.map((opt) => (
-                                      <option key={opt.label} value={opt.label}>
-                                        {opt.label}
-                                      </option>
-                                    ))}
-                                  </select>
+                                <div className="flex flex-col">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className={`w-2 h-2 rounded-full ${statusConfig.color}`}></span>
+                                    <select
+                                      value={displayStatus}
+                                      onChange={(e) => handleUpdateStatus(c.id, e.target.value)}
+                                      className="text-xs text-slate-700 bg-transparent border-none hover:bg-slate-100 rounded px-1 py-0.5 cursor-pointer focus:outline-none"
+                                    >
+                                      {STATUS_OPTIONS.map((opt) => (
+                                        <option key={opt.label} value={opt.label}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  {c.last_status_change && (
+                                    <span
+                                      className="text-[10px] text-slate-400 pl-3.5 truncate max-w-[200px]"
+                                      title={`Changed from ${c.last_status_change.from_status || "Initial"} to ${c.last_status_change.to_status} by ${c.last_status_change.changed_by_name || "System"}${c.last_status_change.changed_by_email ? ` (${c.last_status_change.changed_by_email})` : ""} on ${formatTime(c.last_status_change.changed_at)}`}
+                                    >
+                                      by {c.last_status_change.changed_by_name || "System"} • {formatTime(c.last_status_change.changed_at)}
+                                    </span>
+                                  )}
                                 </div>
                               </td>
 
@@ -2380,19 +2612,72 @@ export default function ResumeDeskDashboard() {
             {/* Body */}
             <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
               {/* Status & Quick Change */}
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded flex items-center justify-between">
-                <span className="text-slate-600 font-medium">Recruitment Status:</span>
-                <select
-                  value={activeCandidate.display_status || "New"}
-                  onChange={(e) => handleUpdateStatus(activeCandidate.id, e.target.value)}
-                  className="text-xs font-semibold bg-white border border-slate-300 rounded px-2 py-1 cursor-pointer"
-                >
-                  {STATUS_OPTIONS.map((opt) => (
-                    <option key={opt.label} value={opt.label}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600 font-medium">Recruitment Status:</span>
+                  <select
+                    value={activeCandidate.display_status || "New"}
+                    onChange={(e) => handleUpdateStatus(activeCandidate.id, e.target.value)}
+                    className="text-xs font-semibold bg-white border border-slate-300 rounded px-2 py-1 cursor-pointer"
+                  >
+                    {STATUS_OPTIONS.map((opt) => (
+                      <option key={opt.label} value={opt.label}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Status Audit History */}
+                <div className="pt-2 border-t border-slate-200/80">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                      <Clock className="w-3 h-3 text-slate-400" />
+                      <span>Status Change History</span>
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      {statusHistory.length} {statusHistory.length === 1 ? "change" : "changes"}
+                    </span>
+                  </div>
+
+                  {loadingStatusHistory ? (
+                    <p className="text-[11px] text-slate-400 italic">Loading status history...</p>
+                  ) : statusHistory.length === 0 ? (
+                    <p className="text-[11px] text-slate-400 italic">No status changes recorded yet.</p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                      {statusHistory.map((h, idx) => (
+                        <div
+                          key={h.id || `${h.changed_at}-${idx}`}
+                          className="p-2 bg-white border border-slate-200/80 rounded flex items-start justify-between gap-2 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-800 flex items-center gap-1 flex-wrap">
+                              <span className="text-slate-500">{h.from_status || "Initial"}</span>
+                              <span className="text-slate-400">→</span>
+                              <span className="font-semibold text-slate-900">{h.to_status}</span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              Changed by{" "}
+                              <span className="font-medium text-slate-700">
+                                {h.changed_by_name || "System"}
+                              </span>
+                              {h.changed_by_email ? ` (${h.changed_by_email})` : ""}
+                            </div>
+                            {h.remarks && (
+                              <div className="text-[10px] text-slate-400 mt-0.5 truncate" title={h.remarks}>
+                                {h.remarks}
+                              </div>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-400 whitespace-nowrap shrink-0">
+                            {formatTime(h.changed_at)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Attributes Grid */}
@@ -2810,6 +3095,15 @@ export default function ResumeDeskDashboard() {
                 ID: {activeCandidate.id.slice(0, 8)}...
               </span>
               <div className="flex items-center gap-2">
+                {(isAdmin || canAccessModule("offers") || canAccessModule("onboarding")) && (
+                  <Link
+                    href={`/offers?action=create&candidate_id=${activeCandidate.id}`}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Create Offer</span>
+                  </Link>
+                )}
                 {activeCandidate.drive_file_id && (
                   <a
                     href={`https://drive.google.com/file/d/${activeCandidate.drive_file_id}/view`}

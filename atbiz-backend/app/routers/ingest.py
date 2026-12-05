@@ -1,20 +1,23 @@
-from fastapi import APIRouter, BackgroundTasks, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form
 from typing import Optional
 from datetime import datetime
 from app.services.ingestion_service import IngestionService
 from app.services.scheduler import scheduler
 from app.database import get_supabase
-from app.config import settings
+from app.dependencies.auth import AuthUser, get_current_user, require_admin, resolve_tenant_id
 
 router = APIRouter(prefix="/api/ingest", tags=["Ingest"])
 
 @router.get("/status")
-def get_sync_status(tenant_id: Optional[str] = None):
+def get_sync_status(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
     """
     Returns sync status, last updated timestamp, countdown to next 6-hour sync,
     and total candidates in database.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     status = scheduler.get_status()
 
     # Query live candidate count, duplicates count, and latest ingestion time
@@ -48,20 +51,47 @@ def get_sync_status(tenant_id: Optional[str] = None):
         status["candidates_with_duplicates"] = candidates_with_duplicates
         status["last_synced_resumes_count"] = total_scanned
 
+        if not status["last_synced_at"]:
+            try:
+                runs_res = sb.table("sync_runs")\
+                    .select("status, completed_at, started_at, total_scanned, newly_ingested, skipped_duplicates, renamed_in_drive, unchanged_files, errors")\
+                    .eq("tenant_id", t_id)\
+                    .order("started_at", desc=True)\
+                    .limit(5)\
+                    .execute()
+                runs_data = runs_res.data or []
+                latest_completed = next((r for r in runs_data if r.get("status") == "completed" and r.get("completed_at")), None)
+                if latest_completed:
+                    status["last_synced_at"] = latest_completed["completed_at"]
+                    if not status["last_sync_stats"]:
+                        status["last_sync_stats"] = {
+                            "total_scanned": latest_completed.get("total_scanned") or 0,
+                            "newly_ingested": latest_completed.get("newly_ingested") or 0,
+                            "skipped_duplicates": latest_completed.get("skipped_duplicates") or 0,
+                            "renamed_in_drive": latest_completed.get("renamed_in_drive") or 0,
+                            "unchanged_files": latest_completed.get("unchanged_files") or 0,
+                        }
+                    if latest_completed.get("total_scanned"):
+                        status["total_scanned"] = latest_completed["total_scanned"]
+                        status["last_synced_resumes_count"] = latest_completed["total_scanned"]
+            except Exception:
+                pass
+
         if not status["last_synced_at"] and cands_data:
             latest_cand_time = cands_data[0].get("created_at")
             if latest_cand_time:
                 status["last_synced_at"] = latest_cand_time
-                # Estimate next sync based on last candidate creation + 6 hours
-                try:
-                    from datetime import datetime, timedelta
-                    dt = datetime.fromisoformat(latest_cand_time.replace("Z", "+00:00"))
-                    next_dt = dt + timedelta(hours=6)
-                    status["next_scheduled_sync"] = next_dt.isoformat()
-                    now = datetime.now(dt.tzinfo)
-                    status["seconds_until_next_sync"] = max(0, int((next_dt - now).total_seconds()))
-                except Exception:
-                    pass
+
+        if status["last_synced_at"] and not status.get("next_scheduled_sync"):
+            try:
+                from datetime import timedelta
+                dt = datetime.fromisoformat(str(status["last_synced_at"]).replace("Z", "+00:00"))
+                next_dt = dt + timedelta(hours=6)
+                status["next_scheduled_sync"] = next_dt.isoformat()
+                now = datetime.now(dt.tzinfo)
+                status["seconds_until_next_sync"] = max(0, int((next_dt - now).total_seconds()))
+            except Exception:
+                pass
     except Exception as e:
         print(f"Error fetching sync status: {e}")
         status["total_candidates"] = 0
@@ -77,14 +107,18 @@ def trigger_sync(
     background_tasks: BackgroundTasks,
     root_folder_id: Optional[str] = None,
     tenant_id: Optional[str] = None,
-    force: bool = False
+    force: bool = False,
+    force_full: bool = False,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Manually trigger Google Drive resume sync in the background.
+    Uses delta sync (changes since last sync's page_token) when available,
+    falling back to a full crawl on first run or when force_full=True.
     Returns HTTP 409 Conflict if another sync is already active for this tenant.
     Pass force=True to unlock/expire any stuck sync run.
     """
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     stale_mins = 0 if force else 10
     run_id = scheduler._acquire_db_lock(triggered_by="manual", stale_minutes=stale_mins)
     if not run_id:
@@ -99,7 +133,10 @@ def trigger_sync(
         stats = {}
         sync_status = "completed"
         try:
-            stats = service.run_gdrive_sync(root_folder_id=root_folder_id)
+            stats = service.run_gdrive_sync_delta_first(
+                root_folder_id=root_folder_id,
+                force_full=force_full,
+            )
             scheduler.last_synced_at = datetime.utcnow()
             scheduler.last_stats = stats
         except Exception as e:
@@ -117,9 +154,13 @@ def trigger_sync(
     }
 
 @router.get("/runs")
-def list_sync_runs(limit: int = 10, tenant_id: Optional[str] = None):
+def list_sync_runs(
+    limit: int = 10,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
+):
     """Observability endpoint: Returns recent sync run records and their stats/errors."""
-    t_id = tenant_id or settings.DEFAULT_TENANT_ID
+    t_id = resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
     try:
         res = supabase.table("sync_runs").select("*").eq("tenant_id", t_id).order("started_at", desc=True).limit(limit).execute()
@@ -130,13 +171,15 @@ def list_sync_runs(limit: int = 10, tenant_id: Optional[str] = None):
 @router.post("/sync-local")
 def trigger_local_sync(
     local_path: str,
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Test resume ingestion from a local folder structured as:
     local_path / Client / Site / Role / resume.pdf
     """
-    service = IngestionService(tenant_id=tenant_id)
+    t_id = resolve_tenant_id(user, tenant_id)
+    service = IngestionService(tenant_id=t_id)
     try:
         stats = service.run_local_sync(local_path)
         return {
@@ -146,18 +189,21 @@ def trigger_local_sync(
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+
 @router.post("/upload")
 async def upload_single_resume(
     file: UploadFile = File(...),
     client_name: str = Form(...),
     site_name: str = Form(...),
     role_name: str = Form(...),
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Directly upload a resume for instant parsing and DB ingestion.
     """
-    service = IngestionService(tenant_id=tenant_id)
+    t_id = resolve_tenant_id(user, tenant_id)
+    service = IngestionService(tenant_id=t_id)
     content = await file.read()
     
     file_data = {
@@ -180,16 +226,54 @@ async def upload_single_resume(
 @router.post("/init-drive-folders")
 def initialize_drive_folders(
     root_folder_id: Optional[str] = None,
-    tenant_id: Optional[str] = None
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
 ):
     """
     Checks your Google Drive and automatically creates the full folder hierarchy 
     (Client -> Site -> Role) for all records in the database if they don't already exist.
     """
-    service = IngestionService(tenant_id=tenant_id)
+    t_id = resolve_tenant_id(user, tenant_id)
+    service = IngestionService(tenant_id=t_id)
     try:
         result = service.provision_drive_folders(root_folder_id)
         return result
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/changes")
+def list_drive_change_events(
+    limit: int = 20,
+    only_unacked: bool = True,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Returns recent Drive change events (added, edited, deleted) for dashboard flagging."""
+    t_id = resolve_tenant_id(user, tenant_id)
+    sb = get_supabase()
+    try:
+        q = sb.table("drive_change_events").select("*").eq("tenant_id", t_id)
+        if only_unacked:
+            q = q.eq("acknowledged", False)
+        res = q.order("created_at", desc=True).limit(limit).execute()
+        return {"events": res.data or []}
+    except Exception as e:
+        return {"events": [], "error": str(e)}
+
+
+@router.post("/changes/ack")
+def acknowledge_drive_change_events(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Marks unacknowledged Drive change events as acknowledged."""
+    t_id = resolve_tenant_id(user, tenant_id)
+    sb = get_supabase()
+    try:
+        sb.table("drive_change_events").update({"acknowledged": True}).eq("tenant_id", t_id).eq("acknowledged", False).execute()
+        return {"status": "success"}
+    except Exception as e:
+        return {"status": "error", "detail": str(e)}
+
 
