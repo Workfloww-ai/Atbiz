@@ -31,6 +31,7 @@ from app.services.report_builder import (
 from app.services.sarvam_service import sarvam_service
 from app.utils.interaction_status import (
     normalize_interaction_status,
+    normalize_recommendation,
     resolve_next_interaction_status,
 )
 
@@ -39,6 +40,37 @@ logger = logging.getLogger("analytics_sync_service")
 
 def _utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _to_unix_millis(dt: Optional[datetime] = None) -> int:
+    """Returns UTC Unix epoch in milliseconds for BIGINT timestamp columns."""
+    target = dt if dt is not None else datetime.now(timezone.utc)
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    return int(target.timestamp() * 1000)
+
+
+def _is_systemic_error(exc: Exception) -> bool:
+    """Distinguishes systemic DB/network/auth failures from per-record data errors."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "connection refused",
+            "connection reset",
+            "timed out",
+            "timeout",
+            "unauthorized",
+            "invalid api key",
+            "401",
+            "403",
+            "502",
+            "503",
+            "504",
+        )
+    )
 
 
 def _is_valid_uuid(value: Optional[str]) -> bool:
@@ -94,7 +126,7 @@ class AnalyticsSyncService:
                 "event_id": event_id,
                 "sarvam_interaction_id": sarvam_ref,
                 "event_type": "analytics_unmatched_quarantine",
-                "sarvam_timestamp": datetime.now(timezone.utc).isoformat(),
+                "sarvam_timestamp": _to_unix_millis(),
                 "processed": False,
                 "processing_error": redact_pii_text(reason)[:300],
                 "payload": {
@@ -117,13 +149,13 @@ class AnalyticsSyncService:
         attempt_id: Optional[str],
         user_identifier: Optional[str],
         cohort_id: Optional[str],
-        user_contact: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Resolves the authoritative screening_cycle using:
         1) attempt_id -> screening_call_interactions.sarvam_interaction_id -> cycle_id
         2) user_identifier -> screening_cycles.id (optionally verified against cohort_id)
-        3) cohort_id (sarvam_cohort_id) -> screening_cohorts -> screening_cycles (disambiguated by user_contact)
+        3) cohort_id (sarvam_cohort_id) -> screening_cohorts -> screening_cycles ONLY when unambiguous (1 cycle)
+        Never falls back to phone number matching.
         """
         if attempt_id:
             inter_res = (
@@ -195,25 +227,8 @@ class AnalyticsSyncService:
                 cycles = cy_res.data or []
                 if len(cycles) == 1:
                     return cycles[0]
-                if len(cycles) > 1 and user_contact:
-                    norm_contact = "".join(ch for ch in user_contact if ch.isdigit())[-10:]
-                    if norm_contact:
-                        cand_ids = [c["candidate_id"] for c in cycles if c.get("candidate_id")]
-                        if cand_ids:
-                            cands_res = (
-                                self.supabase.table("candidates")
-                                .select("id, phone")
-                                .in_("id", cand_ids)
-                                .execute()
-                            )
-                            matched_cand_ids = {
-                                cand["id"]
-                                for cand in (cands_res.data or [])
-                                if "".join(ch for ch in str(cand.get("phone") or "") if ch.isdigit())[-10:] == norm_contact
-                            }
-                            for c in cycles:
-                                if c.get("candidate_id") in matched_cand_ids:
-                                    return c
+                # Multiple cycles in this cohort: ambiguous without attempt_id/user_identifier;
+                # quarantine rather than guessing via phone number.
 
         return None
 
@@ -243,14 +258,12 @@ class AnalyticsSyncService:
             or ""
         ).strip() or None
         cohort_id = str(attempt_item.get("cohort_id") or metadata.get("cohort_id") or "").strip() or None
-        user_contact = str(attempt_item.get("user_contact") or "").strip() or None
 
         cycle = self._resolve_cycle(
             tenant_id=tenant_id,
             attempt_id=attempt_id,
             user_identifier=user_identifier,
             cohort_id=cohort_id,
-            user_contact=user_contact,
         )
         if not cycle:
             persisted = self._quarantine_unmatched_record(
@@ -370,11 +383,17 @@ class AnalyticsSyncService:
                     }
                     if existing_rec.data:
                         self.supabase.table("voice_recordings").update(rec_fields).eq("id", existing_rec.data[0]["id"]).execute()
-                    else:
+                    elif cycle.get("candidate_id"):
+                        rec_url = str(
+                            detail_payload.get("recording_url")
+                            or f"https://agents.sarvam.ai/campaigns/{getattr(settings, 'SARVAM_CAMPAIGN_ID', 'test-atbiz-7fa8c7a0-49b9')}"
+                        ).strip()
                         self.supabase.table("voice_recordings").insert({
                             "tenant_id": tenant_id,
+                            "candidate_id": cycle["candidate_id"],
+                            "application_id": application_id,
                             "cycle_id": cycle_id,
-                            "interaction_id": interaction_row.get("id"),
+                            "storage_url": rec_url,
                             **rec_fields,
                         }).execute()
                 except Exception as rec_err:
@@ -511,6 +530,10 @@ class AnalyticsSyncService:
             if src_res.data:
                 current_source_row = src_res.data[0]
 
+        if existing_sr and existing_sr.get("report_status") == "ready" and current_source_row is not None:
+            if str(current_source_row.get("id")) == str(candidate_interaction.get("id")):
+                return
+
         same_source = (
             current_source_row is not None
             and str(current_source_row.get("id")) == str(candidate_interaction.get("id"))
@@ -579,12 +602,16 @@ class AnalyticsSyncService:
                     "experience": f"{exp_val} Years" if exp_val is not None else None,
                 }
 
+        norm_rec = normalize_recommendation(recommendation)
+        existing_valid_rec = normalize_recommendation(existing_sr.get("recommendation")) if existing_sr else None
+        effective_rec = norm_rec or existing_valid_rec
+
         try:
             report_data, report_status, report_error = build_screening_report(
                 candidate=cand_row,
                 application=app_row,
                 interaction=candidate_interaction,
-                existing_recommendation=recommendation or (existing_sr.get("recommendation") if existing_sr else None),
+                existing_recommendation=effective_rec,
                 transcript_text=transcript_text,
             )
         except Exception as exc:
@@ -594,14 +621,18 @@ class AnalyticsSyncService:
             report_status = "failed"
             report_error = safe_err
 
+        # Never let a partial attempt overwrite an already ready report
+        if existing_sr and existing_sr.get("report_status") == "ready" and report_status == "partial":
+            return
+
         payload: Dict[str, Any] = {
             "report_status": report_status,
             "report_error": report_error,
             "report_source_interaction_id": candidate_interaction.get("id"),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        if recommendation:
-            payload["recommendation"] = recommendation
+        if norm_rec is not None:
+            payload["recommendation"] = norm_rec
         if notes:
             payload["notes"] = notes
         if report_data is not None:
@@ -615,7 +646,7 @@ class AnalyticsSyncService:
                 "tenant_id": tenant_id,
                 "application_id": application_id,
                 "cycle_id": cycle_id,
-                "recommendation": recommendation or "PENDING",
+                "recommendation": norm_rec,
                 "notes": notes or "Screening completed",
                 **payload,
             }).execute()
@@ -806,6 +837,9 @@ class AnalyticsSyncService:
         reconciled_count = 0
         quarantined_count = 0
         quarantine_persist_failed = 0
+        skipped_count = 0
+        failed_count = 0
+        sample_errors: List[Dict[str, str]] = []
 
         try:
             while True:
@@ -817,18 +851,39 @@ class AnalyticsSyncService:
                 )
                 items: List[Dict[str, Any]] = page.get("items") or page.get("attempts") or []
                 for item in items:
-                    result = await self.reconcile_attempt(tenant_id=tenant_id, attempt_item=item)
-                    if result.get("status") == "quarantined":
-                        quarantined_count += 1
-                        if result.get("quarantine_persisted") is False:
-                            quarantine_persist_failed += 1
-                    else:
-                        reconciled_count += 1
+                    if not isinstance(item, dict):
+                        skipped_count += 1
+                        continue
+                    try:
+                        result = await self.reconcile_attempt(tenant_id=tenant_id, attempt_item=item)
+                        st = result.get("status")
+                        if st == "quarantined":
+                            quarantined_count += 1
+                            if result.get("quarantine_persisted") is False:
+                                quarantine_persist_failed += 1
+                        elif st == "skipped":
+                            skipped_count += 1
+                        else:
+                            reconciled_count += 1
+                    except Exception as rec_exc:
+                        if _is_systemic_error(rec_exc):
+                            raise
+                        failed_count += 1
+                        safe_rec_err = redact_pii_text(f"{type(rec_exc).__name__}: {str(rec_exc)}")[:200]
+                        logger.warning(f"analytics_sync_record_failed campaign={target_campaign}: {safe_rec_err}")
+                        if len(sample_errors) < 5:
+                            sample_errors.append({
+                                "attempt_id": redact_pii_text(
+                                    str(item.get("attempt_id") or item.get("job_id") or item.get("id") or "unknown")
+                                )[:100],
+                                "error": safe_rec_err,
+                            })
 
                 logger.info(
                     f"analytics_sync_page campaign={target_campaign} offset={offset} "
                     f"items={len(items)} reconciled={reconciled_count} "
-                    f"quarantined={quarantined_count} quarantine_write_failures={quarantine_persist_failed}"
+                    f"quarantined={quarantined_count} quarantine_write_failures={quarantine_persist_failed} "
+                    f"skipped={skipped_count} failed={failed_count}"
                 )
 
                 pagination = page.get("pagination") or {}
@@ -843,21 +898,32 @@ class AnalyticsSyncService:
                     "updated_at": _utc_iso(datetime.now(timezone.utc)),
                 }).eq("tenant_id", tenant_id).eq("campaign_id", target_campaign).execute()
 
-            self.supabase.table("screening_analytics_sync_state").update({
-                "status": "completed",
-                "last_offset": 0,
-                "last_synced_at": window_end,
-                "last_error": None,
-                "updated_at": _utc_iso(datetime.now(timezone.utc)),
-            }).eq("tenant_id", tenant_id).eq("campaign_id", target_campaign).execute()
+            if failed_count > 0:
+                self.supabase.table("screening_analytics_sync_state").update({
+                    "status": "failed",
+                    "last_offset": offset,
+                    "last_error": f"{failed_count} record(s) failed reconciliation",
+                    "updated_at": _utc_iso(datetime.now(timezone.utc)),
+                }).eq("tenant_id", tenant_id).eq("campaign_id", target_campaign).execute()
+            else:
+                self.supabase.table("screening_analytics_sync_state").update({
+                    "status": "completed",
+                    "last_offset": 0,
+                    "last_synced_at": window_end,
+                    "last_error": None,
+                    "updated_at": _utc_iso(datetime.now(timezone.utc)),
+                }).eq("tenant_id", tenant_id).eq("campaign_id", target_campaign).execute()
 
             return {
-                "status": "completed",
+                "status": "completed_with_errors" if failed_count > 0 else "completed",
                 "window_start": window_start,
                 "window_end": window_end,
                 "reconciled": reconciled_count,
                 "quarantined": quarantined_count,
                 "quarantine_write_failures": quarantine_persist_failed,
+                "skipped": skipped_count,
+                "failed": failed_count,
+                "sample_errors": sample_errors,
             }
         except Exception as exc:
             safe_err = redact_pii_text(str(exc))[:300]

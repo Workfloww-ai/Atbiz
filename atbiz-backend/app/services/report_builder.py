@@ -21,13 +21,11 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import settings
+from app.utils.pii_sanitizer import redact_pii_text
 
 logger = logging.getLogger("report_builder")
 
 NOT_AVAILABLE = "Not Available"
-
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PHONE_RE = re.compile(r"(?:\+?\d[\d\s\-()]{7,}\d)")
 
 _ALLOWED_REQ_STATUSES = {
     "met": "Met",
@@ -55,13 +53,7 @@ _ALLOWED_REQ_STATUSES = {
 }
 
 
-def redact_pii_text(text: Optional[str]) -> str:
-    """Redacts emails and phone numbers from error messages and log lines."""
-    if not text:
-        return ""
-    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", str(text))
-    cleaned = _PHONE_RE.sub("[REDACTED_PHONE]", cleaned)
-    return cleaned
+# redact_pii_text is imported from app.utils.pii_sanitizer above.
 
 
 def _parse_utc_dt(value: Any) -> datetime:

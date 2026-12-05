@@ -378,30 +378,14 @@ export default function ResumeDeskDashboard() {
   const [speechError, setSpeechError] = useState<string | null>(null);
   const recognitionRef = React.useRef<any>(null);
 
-  const fetchScreeningReport = async (candidateId: string, syncFromSarvam = false) => {
+  const fetchScreeningReport = async (candidateId: string) => {
+    if (screeningReportLoading) return;
     setScreeningReportLoading(true);
     setScreeningReportError(null);
     try {
       const headers: Record<string, string> = {};
       if (session?.access_token) {
         headers["Authorization"] = `Bearer ${session.access_token}`;
-      }
-      if (syncFromSarvam) {
-        const syncRes = await fetch(`/api/screening/analytics/sync`, {
-          method: "POST",
-          headers: {
-            ...headers,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            lookback_days: 2,
-            resume: false,
-          }),
-        });
-        if (!syncRes.ok) {
-          const syncErr = await syncRes.json().catch(() => ({}));
-          console.warn("Analytics sync warning:", syncErr.detail || syncRes.status);
-        }
       }
       const res = await fetch(`/api/screening/candidates/${candidateId}/report`, { headers });
       if (!res.ok) {
@@ -2829,7 +2813,7 @@ export default function ResumeDeskDashboard() {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => fetchScreeningReport(activeCandidate.id, true)}
+                      onClick={() => fetchScreeningReport(activeCandidate.id)}
                       disabled={screeningReportLoading}
                       className="text-slate-500 hover:text-slate-800 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >
