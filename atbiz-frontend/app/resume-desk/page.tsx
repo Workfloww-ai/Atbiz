@@ -378,13 +378,19 @@ export default function ResumeDeskDashboard() {
   const [speechError, setSpeechError] = useState<string | null>(null);
   const recognitionRef = React.useRef<any>(null);
 
-  const fetchScreeningReport = async (candidateId: string) => {
+  const fetchScreeningReport = async (candidateId: string, syncFromSarvam = false) => {
     setScreeningReportLoading(true);
     setScreeningReportError(null);
     try {
       const headers: Record<string, string> = {};
       if (session?.access_token) {
         headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      if (syncFromSarvam) {
+        await fetch(`/api/screening/analytics/sync?lookback_days=2`, {
+          method: "POST",
+          headers,
+        }).catch(() => {});
       }
       const res = await fetch(`/api/screening/candidates/${candidateId}/report`, { headers });
       if (!res.ok) {
@@ -2812,7 +2818,7 @@ export default function ResumeDeskDashboard() {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => fetchScreeningReport(activeCandidate.id)}
+                      onClick={() => fetchScreeningReport(activeCandidate.id, true)}
                       disabled={screeningReportLoading}
                       className="text-slate-500 hover:text-slate-800 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >

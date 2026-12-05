@@ -461,18 +461,17 @@ class ScreeningService:
                     continue
                 elif force_rescreen and daily_cycle:
                     # Release the daily calendar reservation on superseded cycles for this candidate today
+                    # by clearing screening_local_date (NULL) so it never collides with previous days' cycles.
                     try:
-                        from datetime import timedelta
-                        past_date = str(screening_local_date - timedelta(days=1))
                         self.supabase.table("screening_cycles").update({
-                            "screening_local_date": past_date
+                            "screening_local_date": None
                         }).eq("tenant_id", tenant_id)\
                           .eq("candidate_id", candidate["id"])\
                           .eq("screening_local_date", str(screening_local_date))\
                           .execute()
                         logger.info(
                             f"Released daily reservation for candidate {candidate['id']} "
-                            f"(moved superseded cycle dates to {past_date}) due to force_rescreen."
+                            f"(cleared screening_local_date) due to force_rescreen."
                         )
                     except Exception as rel_err:
                         logger.warning(f"Could not adjust superseded daily cycle date: {rel_err}")
