@@ -785,7 +785,7 @@ class AnalyticsSyncService:
             window_end_dt = now_utc
             window_start_dt = (
                 datetime.fromisoformat(str(state["last_synced_at"]).replace("Z", "+00:00")) - timedelta(minutes=15)
-                if (state and state.get("last_synced_at") and lookback_days < 30)
+                if (resume and state and state.get("last_synced_at") and lookback_days < 30)
                 else (window_end_dt - timedelta(days=lookback_days))
             )
             window_start = _utc_iso(window_start_dt)
