@@ -12,6 +12,7 @@ class AuthUser(BaseModel):
     full_name: str
     tenant_id: Optional[str]
     tenant_name: Optional[str] = None
+    tenant_logo_url: Optional[str] = None
     account_tier: str  # 'developer', 'tenant_super_admin', 'tenant_admin', 'tenant_user'
     role_name: Optional[str] = None
     designation: Optional[str] = None
@@ -73,8 +74,8 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 
 async def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     authorization: Optional[str] = Header(None),
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-Id"),
 ) -> AuthUser:
     """
     Validates Supabase Bearer JWT.
@@ -125,11 +126,21 @@ async def get_current_user(
             tenant_id = prof.get("tenant_id")
             tier = prof.get("account_tier", "tenant_user")
             tenant_name = None
+            tenant_logo_url = None
 
-            if tenant_id:
-                t_resp = supabase.table("tenants").select("name").eq("id", tenant_id).execute()
+            lookup_tenant_id = (
+                (x_tenant_id.strip() if (tier == "developer" and x_tenant_id and x_tenant_id.strip()) else None)
+                or tenant_id
+                or (settings.DEFAULT_TENANT_ID if tier == "developer" else None)
+            )
+            if lookup_tenant_id:
+                t_resp = supabase.table("tenants").select("id, name, settings").eq("id", lookup_tenant_id).execute()
                 if t_resp.data:
+                    if tier == "developer":
+                        tenant_id = t_resp.data[0].get("id")
                     tenant_name = t_resp.data[0].get("name")
+                    t_settings = t_resp.data[0].get("settings") or {}
+                    tenant_logo_url = t_settings.get("logo_url")
 
             # Fetch assignments if not admin
             client_ids = []
@@ -155,6 +166,7 @@ async def get_current_user(
                 full_name=prof.get("full_name") or user_email.split("@")[0],
                 tenant_id=tenant_id,
                 tenant_name=tenant_name,
+                tenant_logo_url=tenant_logo_url,
                 account_tier=tier,
                 role_name=prof.get("designation"),
                 designation=prof.get("designation"),

@@ -87,7 +87,15 @@ class GoogleDriveService:
         sa_json_raw = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
         if not creds and sa_json_raw:
             import json
-            sa_info = json.loads(sa_json_raw)
+            try:
+                sa_info = json.loads(sa_json_raw)
+                if isinstance(sa_info, str):
+                    sa_info = json.loads(sa_info)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid GOOGLE_SERVICE_ACCOUNT_JSON environment variable ({exc.msg} at line {exc.lineno} column {exc.colno}). "
+                    "Set it to the raw service-account JSON object without extra outer quotes."
+                ) from exc
             creds = service_account.Credentials.from_service_account_info(
                 sa_info,
                 scopes=SCOPES

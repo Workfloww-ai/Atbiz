@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { AuthProvider } from "@/src/context/AuthContext";
+import AppFooter from "@/src/components/AppFooter";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -14,8 +15,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Sparq | Enterprise Recruitment Platform",
-  description: "Sparq Enterprise Recruitment & Operations Platform for AT BiZ",
+  title: "sparq | Enterprise Recruitment Platform",
+  description: "sparq Enterprise Recruitment & Operations Platform for AT BiZ",
 };
 
 export default function RootLayout({
@@ -26,10 +27,13 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      className={`${geistSans.variable} ${geistMono.variable} antialiased`}
     >
-      <body className="min-h-full flex flex-col bg-[#f8fafc] text-slate-800">
-        <AuthProvider>{children}</AuthProvider>
+      <body className="min-h-screen flex flex-col bg-[#f8fafc] text-slate-800">
+        <AuthProvider>
+          <div className="flex-1 flex flex-col">{children}</div>
+          <AppFooter />
+        </AuthProvider>
       </body>
     </html>
   );
