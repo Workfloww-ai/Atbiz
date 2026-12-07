@@ -48,7 +48,9 @@ _PROHIBITED_SUFFIXES: Tuple[str, ...] = (
     "_telephone",
 )
 
-# Contextual phone patterns that avoid UUIDs, timestamps, decimals, and interaction IDs.
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+# Contextual phone patterns that avoid UUIDs, ISO timestamps, dates, decimals, and interaction IDs.
 _INTL_PLUS_PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])\+(?:\d[\d\s().-]{7,18}\d)(?![A-Za-z0-9_/-]|\.\d)"
 )
@@ -58,7 +60,17 @@ _INDIAN_MOBILE_RE = re.compile(
 _FORMATTED_PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])(?:\(\d{3,5}\)\s*\d{3,5}[\s-]?\d{4}|\d{3,5}[\s-]\d{3,5}[\s-]\d{4})(?![A-Za-z0-9_/-]|\.\d)"
 )
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_OR_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+# Token-preserving pattern for full ISO-8601 timestamps and UUIDs embedded in prose/logs
+_PROTECTED_TOKEN_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
+    r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
 
 
 def normalize_key(key: str) -> str:
@@ -77,20 +89,39 @@ def is_prohibited_key(key: Any) -> bool:
     return any(norm.endswith(suffix) for suffix in _PROHIBITED_SUFFIXES)
 
 
-def _replace_if_valid_phone(match: re.Match) -> str:
+def _replace_if_valid_phone(match: re.Match, replacement: str = "[REDACTED]") -> str:
     candidate = match.group(0)
-    if _ISO_DATE_RE.match(candidate):
+    if _ISO_DATE_OR_TS_RE.match(candidate) or _UUID_RE.match(candidate):
         return candidate
     digits = re.sub(r"\D", "", candidate)
     if 10 <= len(digits) <= 15:
-        return "[REDACTED]"
+        return replacement
     return candidate
+
+
+def _sanitize_phone_numbers(text: str, replacement: str = "[REDACTED]") -> str:
+    """Redacts phone numbers while protecting embedded ISO dates, ISO timestamps, and UUIDs."""
+    protected: List[str] = []
+
+    def _stash(m: re.Match) -> str:
+        idx = len(protected)
+        protected.append(m.group(0))
+        return f"__PII_PROTECTED_{idx}__"
+
+    masked = _PROTECTED_TOKEN_RE.sub(_stash, text)
+    masked = _INTL_PLUS_PHONE_RE.sub(lambda m: _replace_if_valid_phone(m, replacement), masked)
+    masked = _INDIAN_MOBILE_RE.sub(lambda m: _replace_if_valid_phone(m, replacement), masked)
+    masked = _FORMATTED_PHONE_RE.sub(lambda m: _replace_if_valid_phone(m, replacement), masked)
+
+    for idx, original in enumerate(protected):
+        masked = masked.replace(f"__PII_PROTECTED_{idx}__", original)
+    return masked
 
 
 def sanitize_text(text: Optional[str]) -> Optional[str]:
     """
     Redacts embedded phone numbers (Indian, international, spaced, hyphenated, parenthesized)
-    in English, Hindi, and Hinglish text while preserving scores, dates, UUIDs, and IDs.
+    in English, Hindi, and Hinglish text while preserving scores, dates, timestamps, UUIDs, and IDs.
     """
     if text is None:
         return None
@@ -99,10 +130,19 @@ def sanitize_text(text: Optional[str]) -> Optional[str]:
     if not text:
         return text
 
-    sanitized = _INTL_PLUS_PHONE_RE.sub(_replace_if_valid_phone, text)
-    sanitized = _INDIAN_MOBILE_RE.sub(_replace_if_valid_phone, sanitized)
-    sanitized = _FORMATTED_PHONE_RE.sub(_replace_if_valid_phone, sanitized)
-    return sanitized
+    return _sanitize_phone_numbers(text, replacement="[REDACTED]")
+
+
+def redact_pii_text(text: Optional[str]) -> str:
+    """
+    Redacts emails and phone numbers from error messages, logs, and diagnostics
+    while preserving ISO-8601 dates/timestamps, timezone offsets, and UUIDs.
+    """
+    if not text:
+        return ""
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", str(text))
+    cleaned = _sanitize_phone_numbers(cleaned, replacement="[REDACTED_PHONE]")
+    return cleaned
 
 
 def sanitize_value(value: Any) -> Any:

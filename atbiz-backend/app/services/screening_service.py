@@ -15,7 +15,7 @@ from app.database import get_supabase
 from app.dependencies.auth import AuthUser
 from app.services.sarvam_service import sarvam_service, SarvamService
 from app.services.report_builder import redact_pii_text
-from app.utils.interaction_status import normalize_interaction_status
+from app.utils.interaction_status import normalize_interaction_status, normalize_recommendation
 from app.utils.pii_sanitizer import SanitizationError, sanitize_sarvam_payload, sanitize_text
 
 logger = logging.getLogger("screening_service")
@@ -461,18 +461,17 @@ class ScreeningService:
                     continue
                 elif force_rescreen and daily_cycle:
                     # Release the daily calendar reservation on superseded cycles for this candidate today
+                    # by clearing screening_local_date (NULL) so it never collides with previous days' cycles.
                     try:
-                        from datetime import timedelta
-                        past_date = str(screening_local_date - timedelta(days=1))
                         self.supabase.table("screening_cycles").update({
-                            "screening_local_date": past_date
+                            "screening_local_date": None
                         }).eq("tenant_id", tenant_id)\
                           .eq("candidate_id", candidate["id"])\
                           .eq("screening_local_date", str(screening_local_date))\
                           .execute()
                         logger.info(
                             f"Released daily reservation for candidate {candidate['id']} "
-                            f"(moved superseded cycle dates to {past_date}) due to force_rescreen."
+                            f"(cleared screening_local_date) due to force_rescreen."
                         )
                     except Exception as rel_err:
                         logger.warning(f"Could not adjust superseded daily cycle date: {rel_err}")
@@ -1119,11 +1118,9 @@ class ScreeningService:
             # Format human-readable dialogue transcript from turns
             readable_transcript = format_transcript_turns(transcript_raw)
 
-            # Extract evaluation from sanitized final_variables without hallucinating scores
+            # Extract evaluation from sanitized final_variables without fabricating recommendations
             call_summary = sanitize_text(str(final_vars.get("call_summary") or "").strip())
-            recommendation = (final_vars.get("recommendation") or "hold").lower()
-            if recommendation not in ("shortlist", "hold", "reject"):
-                recommendation = "hold"
+            recommendation = normalize_recommendation(final_vars.get("recommendation"))
 
             raw_score = final_vars.get("match_score")
             if raw_score is None:
@@ -1140,7 +1137,7 @@ class ScreeningService:
             # Persist exactly one screening_results record per cycle
             existing_result = (
                 self.supabase.table("screening_results")
-                .select("id")
+                .select("id, recommendation")
                 .eq("cycle_id", user_identifier)
                 .execute()
             )
@@ -1154,11 +1151,13 @@ class ScreeningService:
                     "notes": call_summary or "Screening completed by Sarvam Voice Agent"
                 }).execute()
             else:
-                self.supabase.table("screening_results").update({
+                update_sr: Dict[str, Any] = {
                     "match_score": match_score,
-                    "recommendation": recommendation,
                     "notes": call_summary or "Screening completed by Sarvam Voice Agent"
-                }).eq("id", existing_result.data[0]["id"]).execute()
+                }
+                if recommendation is not None:
+                    update_sr["recommendation"] = recommendation
+                self.supabase.table("screening_results").update(update_sr).eq("id", existing_result.data[0]["id"]).execute()
 
             # Non-blocking report generation from stored webhook payload
             try:
