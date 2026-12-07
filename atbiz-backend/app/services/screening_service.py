@@ -702,7 +702,16 @@ class ScreeningService:
             # Check if error was a timeout or network drop (uncertain submission)
             is_network_uncertainty = any(
                 term in err_text.lower()
-                for term in ("timeout", "connect", "network", "readerror", "remoteprotocolerror")
+                for term in (
+                    "timeout",
+                    "connect",
+                    "network",
+                    "readerror",
+                    "remoteprotocolerror",
+                    "resource temporarily unavailable",
+                    "errno 11",
+                    "eagain",
+                )
             )
 
             if is_network_uncertainty:
@@ -1120,7 +1129,11 @@ class ScreeningService:
 
             # Extract evaluation from sanitized final_variables without fabricating recommendations
             call_summary = sanitize_text(str(final_vars.get("call_summary") or "").strip())
-            recommendation = normalize_recommendation(final_vars.get("recommendation"))
+            recommendation = normalize_recommendation(
+                final_vars.get("recommendation")
+                or final_vars.get("final_recommendation")
+                or final_vars.get("recruitment_recommendation")
+            )
 
             raw_score = final_vars.get("match_score")
             if raw_score is None:

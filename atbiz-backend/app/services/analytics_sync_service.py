@@ -345,11 +345,20 @@ class AnalyticsSyncService:
         )
 
         # Ensure screening_results row exists (without touching legacy match_score)
-        output_vars = detail_payload.get("output_variables") or detail_payload.get("variables") or {}
+        output_vars = (
+            detail_payload.get("output_variables")
+            or detail_payload.get("output_agent_variables")
+            or detail_payload.get("final_agent_variables")
+            or detail_payload.get("final_variables")
+            or detail_payload.get("variables")
+            or {}
+        )
         recommendation = (
             output_vars.get("recommendation")
             or output_vars.get("final_recommendation")
+            or output_vars.get("recruitment_recommendation")
             or detail_payload.get("recommendation")
+            or detail_payload.get("recruitment_recommendation")
         )
         notes = output_vars.get("call_summary") or output_vars.get("summary")
 

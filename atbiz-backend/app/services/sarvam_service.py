@@ -1,3 +1,4 @@
+import asyncio
 import io
 import csv
 import glob
@@ -261,33 +262,53 @@ class SarvamService:
             "users": users
         }
 
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                res = await client.post(url, json=payload, headers=headers)
-                if res.status_code >= 400:
-                    err_msg = res.text
-                    try:
-                        err_json = res.json()
-                        err_msg = (
-                            err_json.get("error", {}).get("message")
-                            or err_json.get("error", {}).get("data", {}).get("details")
-                            or err_json.get("message")
-                            or err_msg
-                        )
-                    except Exception:
-                        pass
-                    logger.error(f"Sarvam Stream Cohort API failed ({res.status_code}): {err_msg}")
-                    raise SarvamAPIError(f"Sarvam Stream API returned {res.status_code}: {err_msg}")
+        max_connect_retries = 2
+        backoff_seconds = (0.5, 1.0)
+        for attempt in range(max_connect_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    res = await client.post(url, json=payload, headers=headers)
+                    if res.status_code >= 400:
+                        err_msg = res.text
+                        try:
+                            err_json = res.json()
+                            err_msg = (
+                                err_json.get("error", {}).get("message")
+                                or err_json.get("error", {}).get("data", {}).get("details")
+                                or err_json.get("message")
+                                or err_msg
+                            )
+                        except Exception:
+                            pass
+                        logger.error(f"Sarvam Stream Cohort API failed ({res.status_code}): {err_msg}")
+                        raise SarvamAPIError(f"Sarvam Stream API returned {res.status_code}: {err_msg}")
 
-                data = res.json()
-                logger.info(
-                    f"Successfully streamed cohort '{clean_name}' with {len(users)} contact(s) "
-                    f"to Sarvam Campaign '{target_campaign_id}': cohort_id={data.get('cohort_id')}"
+                    data = res.json()
+                    logger.info(
+                        f"Successfully streamed cohort '{clean_name}' with {len(users)} contact(s) "
+                        f"to Sarvam Campaign '{target_campaign_id}': cohort_id={data.get('cohort_id')}"
+                    )
+                    return data
+            except (httpx.ConnectError, OSError) as exc:
+                err_lower = str(exc).lower()
+                is_transient_connect = isinstance(exc, httpx.ConnectError) or (
+                    getattr(exc, "errno", None) == 11
+                    or "resource temporarily unavailable" in err_lower
+                    or "eagain" in err_lower
                 )
-                return data
-        except httpx.RequestError as exc:
-            logger.error(f"Network error calling Sarvam Stream Cohort API: {exc}")
-            raise SarvamAPIError(f"Network error connecting to Sarvam API: {exc}")
+                if is_transient_connect and attempt < max_connect_retries:
+                    delay = backoff_seconds[attempt]
+                    logger.warning(
+                        f"Transient pre-connection error calling Sarvam Stream Cohort API "
+                        f"(attempt {attempt + 1}/{max_connect_retries + 1}): {exc}. Retrying in {delay}s."
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.error(f"Network error calling Sarvam Stream Cohort API: {exc}")
+                raise SarvamAPIError(f"Network error connecting to Sarvam API: {exc}")
+            except httpx.RequestError as exc:
+                logger.error(f"Network error calling Sarvam Stream Cohort API: {exc}")
+                raise SarvamAPIError(f"Network error connecting to Sarvam API: {exc}")
 
     async def find_cohort_by_name(
         self,
