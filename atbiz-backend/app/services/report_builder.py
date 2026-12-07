@@ -165,6 +165,7 @@ _KNOWN_OUTPUT_KEYS = frozenset({
     "executive_summary",
     "recommendation",
     "final_recommendation",
+    "recruitment_recommendation",
     "requirements_json",
     "requirements",
     "requirement_assessments",
@@ -528,6 +529,7 @@ def build_screening_report(
     recommendation = _clean_text(
         output_vars.get("recommendation")
         or output_vars.get("final_recommendation")
+        or output_vars.get("recruitment_recommendation")
         or existing_recommendation,
         fallback=NOT_AVAILABLE,
     )

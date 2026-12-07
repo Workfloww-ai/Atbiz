@@ -41,11 +41,15 @@ def resolve_next_interaction_status(
 
 RECOMMENDATION_MAP = {
     "shortlist": "shortlist",
+    "ready": "shortlist",
     "proceed": "shortlist",
     "pass": "shortlist",
     "selected": "shortlist",
     "hold": "hold",
     "reject": "reject",
+    "not ready": "reject",
+    "not_ready": "reject",
+    "not-ready": "reject",
     "fail": "reject",
     "rejected": "reject",
 }

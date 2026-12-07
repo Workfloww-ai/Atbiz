@@ -1,10 +1,11 @@
 import asyncio
 import re
 import json
+import time
 import uuid
 import httpx
 import logging
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, List, Optional
 from fastapi import HTTPException, status
@@ -17,6 +18,7 @@ from app.services.sarvam_service import sarvam_service, SarvamService
 from app.services.report_builder import redact_pii_text
 from app.utils.interaction_status import normalize_interaction_status, normalize_recommendation
 from app.utils.pii_sanitizer import SanitizationError, sanitize_sarvam_payload, sanitize_text
+from app.utils.structured_logging import log_event
 
 logger = logging.getLogger("screening_service")
 logger.setLevel(logging.INFO)
@@ -236,6 +238,12 @@ class ScreeningService:
     ):
         self.sarvam = sarvam or client or sarvam_service
         self.supabase = db_client or supabase_client or get_supabase()
+        self._dispatch_locks: Dict[str, asyncio.Lock] = {}
+
+    def _get_dispatch_lock(self, tenant_id: str) -> asyncio.Lock:
+        if tenant_id not in self._dispatch_locks:
+            self._dispatch_locks[tenant_id] = asyncio.Lock()
+        return self._dispatch_locks[tenant_id]
 
     def _get_active_screening_cycle(self, application_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
         """Checks for existing active screening cycle (QUEUED, IN_PROGRESS, RECONCILIATION_PENDING)."""
@@ -384,272 +392,305 @@ class ScreeningService:
         kolkata_tz = ZoneInfo("Asia/Kolkata")
         screening_local_date = datetime.now(kolkata_tz).date()
 
-        logger.info(
-            f"Screening cohort preparation initiated by {auth_user.email} (tenant: {tenant_id}) "
-            f"for {len(application_ids)} application(s) on local date {screening_local_date}. force_rescreen={force_rescreen}"
+        log_event(
+            logger,
+            logging.INFO,
+            "trigger_screening_batch_start",
+            tenant_id=tenant_id,
+            force_rescreen=force_rescreen,
+            requested_count=len(application_ids),
         )
 
-        for app_id in application_ids:
-            try:
-                # 1. Authoritative Job Context & Application Verification
-                context = resolve_job_context(self.supabase, app_id, tenant_id)
-
-                # Site access check for non-admin users
-                if context.get("site_id") and not auth_user.is_admin:
-                    if context["site_id"] not in auth_user.assigned_site_ids:
-                        rejected.append({
-                            "application_id": app_id,
-                            "reason_code": "SITE_ACCESS_DENIED",
-                            "message": "User does not have access to this application's site"
-                        })
-                        continue
-
-                # 2. Candidate Phone and Details
-                cand_res = (
-                    self.supabase.table("candidates")
-                    .select("id, first_name, last_name, phone, last_qualification, experience_years, extracted_attributes")
-                    .eq("id", context["candidate_id"])
-                    .eq("tenant_id", tenant_id)
-                    .single()
-                    .execute()
-                )
-                candidate = cand_res.data
-                if not candidate:
-                    rejected.append({
-                        "application_id": app_id,
-                        "reason_code": "CANDIDATE_NOT_FOUND",
-                        "message": "Candidate record not found"
-                    })
-                    continue
-
-                first_n = (candidate.get("first_name") or "").strip()
-                last_n = (candidate.get("last_name") or "").strip()
-                full_name = f"{first_n} {last_n}".strip() or candidate.get("full_name") or "Candidate"
-
-                # Validate Indian Mobile Phone Number
+        async with self._get_dispatch_lock(tenant_id):
+            for app_id in application_ids:
                 try:
-                    normalized_phone = normalize_indian_phone(candidate.get("phone"))
-                except ValueError as ve:
-                    rejected.append({
-                        "application_id": app_id,
-                        "reason_code": "INVALID_INDIAN_MOBILE_NUMBER",
-                        "message": str(ve)
-                    })
-                    continue
+                    # 1. Authoritative Job Context & Application Verification
+                    context = resolve_job_context(self.supabase, app_id, tenant_id)
 
-                # 3. Daily Duplicate Prevention (Asia/Kolkata Calendar Day)
-                # A candidate must not be scheduled for more than one AI screening call per calendar day,
-                # regardless of recruiter or cohort. Cancelled cycles release the reservation.
-                daily_cycle = self._is_candidate_screened_today(
-                    candidate_id=candidate["id"],
-                    tenant_id=tenant_id,
-                    local_date=screening_local_date
-                )
-                if not force_rescreen and daily_cycle:
-                    rejected.append({
-                        "application_id": app_id,
-                        "candidate_id": candidate["id"],
-                        "candidate_name": full_name,
-                        "reason_code": "ALREADY_SCREENED_TODAY",
-                        "message": (
-                            f"Candidate '{full_name}' was already scheduled for AI screening "
-                            f"today ({screening_local_date}) in cycle #{daily_cycle.get('cycle_number', 1)} ({daily_cycle.get('status', 'QUEUED')}). "
-                            f"Daily duplicate prevention policy allows subsequent calls only on future calendar days."
-                        ),
-                        "cycle_id": daily_cycle["id"]
-                    })
-                    continue
-                elif force_rescreen and daily_cycle:
-                    # Release the daily calendar reservation on superseded cycles for this candidate today
-                    # by clearing screening_local_date (NULL) so it never collides with previous days' cycles.
+                    # Site access check for non-admin users
+                    if context.get("site_id") and not auth_user.is_admin:
+                        if context["site_id"] not in auth_user.assigned_site_ids:
+                            rejected.append({
+                                "application_id": app_id,
+                                "reason_code": "SITE_ACCESS_DENIED",
+                                "message": "User does not have access to this application's site"
+                            })
+                            continue
+
+                    # 2. Candidate Phone and Details
+                    cand_res = (
+                        self.supabase.table("candidates")
+                        .select("id, first_name, last_name, phone, last_qualification, experience_years, extracted_attributes")
+                        .eq("id", context["candidate_id"])
+                        .eq("tenant_id", tenant_id)
+                        .single()
+                        .execute()
+                    )
+                    candidate = cand_res.data
+                    if not candidate:
+                        rejected.append({
+                            "application_id": app_id,
+                            "reason_code": "CANDIDATE_NOT_FOUND",
+                            "message": "Candidate record not found"
+                        })
+                        continue
+
+                    first_n = (candidate.get("first_name") or "").strip()
+                    last_n = (candidate.get("last_name") or "").strip()
+                    full_name = f"{first_n} {last_n}".strip() or candidate.get("full_name") or "Candidate"
+
+                    # Validate Indian Mobile Phone Number
                     try:
-                        self.supabase.table("screening_cycles").update({
-                            "screening_local_date": None
-                        }).eq("tenant_id", tenant_id)\
-                          .eq("candidate_id", candidate["id"])\
-                          .eq("screening_local_date", str(screening_local_date))\
-                          .execute()
-                        logger.info(
-                            f"Released daily reservation for candidate {candidate['id']} "
-                            f"(cleared screening_local_date) due to force_rescreen."
-                        )
-                    except Exception as rel_err:
-                        logger.warning(f"Could not adjust superseded daily cycle date: {rel_err}")
-
-                # 4. Check Active Duplicate Screening Lock
-                active_cycle = self._get_active_screening_cycle(app_id, tenant_id)
-                if active_cycle:
-                    if force_rescreen:
-                        self.supabase.table("screening_cycles").update({
-                            "status": "CANCELLED"
-                        }).eq("id", active_cycle["id"]).execute()
-                        logger.info(f"Cancelled active cycle {active_cycle['id']} due to force_rescreen.")
-                    else:
+                        normalized_phone = normalize_indian_phone(candidate.get("phone"))
+                    except ValueError as ve:
                         rejected.append({
                             "application_id": app_id,
-                            "reason_code": "ALREADY_IN_PROGRESS",
-                            "message": f"An active screening cycle (#{active_cycle['cycle_number']}) is currently {active_cycle['status']}",
-                            "active_cycle_id": active_cycle["id"]
+                            "reason_code": "INVALID_INDIAN_MOBILE_NUMBER",
+                            "message": str(ve)
                         })
                         continue
 
-                # 4. Check Historical Cycles & Max Attempts Ceiling (Max 3 Non-Cancelled Attempts)
-                history = self._get_screening_cycles_history(app_id, tenant_id)
-                non_cancelled_history = [c for c in history if c.get("status") != "CANCELLED"]
-                total_previous_cycles = len(non_cancelled_history)
-
-                if non_cancelled_history:
-                    latest = non_cancelled_history[0]
-                    if not force_rescreen and latest.get("status") in ("COMPLETED", "FAILED"):
+                    # 3. Daily Duplicate Prevention (Asia/Kolkata Calendar Day)
+                    # A candidate must not be scheduled for more than one AI screening call per calendar day,
+                    # regardless of recruiter or cohort. Cancelled cycles release the reservation.
+                    daily_cycle = await asyncio.to_thread(
+                        self._is_candidate_screened_today,
+                        candidate["id"],
+                        tenant_id,
+                        screening_local_date,
+                    )
+                    if not force_rescreen and daily_cycle:
                         rejected.append({
                             "application_id": app_id,
-                            "reason_code": "ALREADY_SCREENED",
-                            "message": f"Application was already screened in cycle #{latest['cycle_number']}. Set force_rescreen=true to re-screen.",
-                            "latest_cycle_id": latest["id"]
+                            "candidate_id": candidate["id"],
+                            "candidate_name": full_name,
+                            "reason_code": "ALREADY_SCREENED_TODAY",
+                            "message": (
+                                f"Candidate '{full_name}' was already scheduled for AI screening "
+                                f"today ({screening_local_date}) in cycle #{daily_cycle.get('cycle_number', 1)} ({daily_cycle.get('status', 'QUEUED')}). "
+                                f"Daily duplicate prevention policy allows subsequent calls only on future calendar days."
+                            ),
+                            "cycle_id": daily_cycle["id"]
                         })
                         continue
+                    elif force_rescreen and daily_cycle:
+                        # Release the daily calendar reservation without touching NOT NULL screening_local_date:
+                        # - Active cycles are cancelled (uq_screening_cycles_daily_candidate excludes CANCELLED)
+                        # - Terminal cycles (COMPLETED/FAILED) are soft-deleted (index excludes deleted_at IS NOT NULL)
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        try:
+                            await asyncio.to_thread(
+                                lambda cid=candidate["id"], sld=str(screening_local_date), niso=now_iso: (
+                                    self.supabase.table("screening_cycles").update({
+                                        "status": "CANCELLED",
+                                        "failure_reason": "Superseded by force re-screen.",
+                                        "completed_at": niso,
+                                    }).eq("tenant_id", tenant_id)
+                                      .eq("candidate_id", cid)
+                                      .eq("screening_local_date", sld)
+                                      .in_("status", ["QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"])
+                                      .is_("deleted_at", "null")
+                                      .execute()
+                                )
+                            )
 
-                    if total_previous_cycles >= settings.MAX_SCREENING_ATTEMPTS:
-                        rejected.append({
-                            "application_id": app_id,
-                            "reason_code": "MAX_ATTEMPTS_EXCEEDED",
-                            "message": f"Maximum screening attempts ({settings.MAX_SCREENING_ATTEMPTS}) reached for this application",
-                            "cycle_count": total_previous_cycles
-                        })
-                        continue
+                            await asyncio.to_thread(
+                                lambda cid=candidate["id"], sld=str(screening_local_date), niso=now_iso: (
+                                    self.supabase.table("screening_cycles").update({
+                                        "deleted_at": niso,
+                                    }).eq("tenant_id", tenant_id)
+                                      .eq("candidate_id", cid)
+                                      .eq("screening_local_date", sld)
+                                      .in_("status", ["COMPLETED", "FAILED"])
+                                      .is_("deleted_at", "null")
+                                      .execute()
+                                )
+                            )
 
-                cycle_numbers = [c.get("cycle_number") or 0 for c in history if isinstance(c, dict)]
-                next_cycle_number = (max(cycle_numbers) + 1) if cycle_numbers else 1
+                            logger.info(
+                                f"Released daily reservation for candidate {candidate['id']} due to force_rescreen."
+                            )
+                        except Exception as rel_err:
+                            logger.warning(f"Could not release superseded daily cycle reservation: {rel_err}")
 
-                # 5. Prepare Sarvam Agent Input Variables (All 5 Input Variables as Strings)
-                cycle_id = str(uuid.uuid4())
-                user_name = full_name
-                qualification = str(candidate.get("last_qualification") or candidate.get("qualification") or "").strip()
-                experience = str(candidate.get("experience_years") or "").strip()
+                    # 4. Check Active Duplicate Screening Lock
+                    active_cycle = await asyncio.to_thread(self._get_active_screening_cycle, app_id, tenant_id)
+                    if active_cycle:
+                        if force_rescreen:
+                            await asyncio.to_thread(
+                                lambda acid=active_cycle["id"]: self.supabase.table("screening_cycles").update({
+                                    "status": "CANCELLED"
+                                }).eq("id", acid).execute()
+                            )
+                            logger.info(f"Cancelled active cycle {active_cycle['id']} due to force_rescreen.")
+                        else:
+                            rejected.append({
+                                "application_id": app_id,
+                                "reason_code": "ALREADY_IN_PROGRESS",
+                                "message": f"An active screening cycle (#{active_cycle['cycle_number']}) is currently {active_cycle['status']}",
+                                "active_cycle_id": active_cycle["id"]
+                            })
+                            continue
 
-                sarvam_inputs = {
-                    "user_name": user_name,
-                    "job_title": context["job_title"],
-                    "job_description": context["job_description"],
-                    "roles_applied": context["job_title"],
-                    "qualification": qualification,
-                    "experience": experience
+                    # 4. Check Historical Cycles & Max Attempts Ceiling (Max 3 Non-Cancelled Attempts)
+                    history = await asyncio.to_thread(self._get_screening_cycles_history, app_id, tenant_id)
+                    non_cancelled_history = [c for c in history if c.get("status") != "CANCELLED"]
+                    total_previous_cycles = len(non_cancelled_history)
+
+                    if non_cancelled_history:
+                        latest = non_cancelled_history[0]
+                        if not force_rescreen and latest.get("status") in ("COMPLETED", "FAILED"):
+                            rejected.append({
+                                "application_id": app_id,
+                                "reason_code": "ALREADY_SCREENED",
+                                "message": f"Application was already screened in cycle #{latest['cycle_number']}. Set force_rescreen=true to re-screen.",
+                                "latest_cycle_id": latest["id"]
+                            })
+                            continue
+
+                        if total_previous_cycles >= settings.MAX_SCREENING_ATTEMPTS:
+                            rejected.append({
+                                "application_id": app_id,
+                                "reason_code": "MAX_ATTEMPTS_EXCEEDED",
+                                "message": f"Maximum screening attempts ({settings.MAX_SCREENING_ATTEMPTS}) reached for this application",
+                                "cycle_count": total_previous_cycles
+                            })
+                            continue
+
+                    cycle_numbers = [c.get("cycle_number") or 0 for c in history if isinstance(c, dict)]
+                    next_cycle_number = (max(cycle_numbers) + 1) if cycle_numbers else 1
+
+                    # 5. Prepare Sarvam Agent Input Variables (All 5 Input Variables as Strings)
+                    cycle_id = str(uuid.uuid4())
+                    user_name = full_name
+                    qualification = str(candidate.get("last_qualification") or candidate.get("qualification") or "").strip()
+                    experience = str(candidate.get("experience_years") or "").strip()
+
+                    sarvam_inputs = {
+                        "user_name": user_name,
+                        "job_title": context["job_title"],
+                        "job_description": context["job_description"],
+                        "roles_applied": context["job_title"],
+                        "qualification": qualification,
+                        "experience": experience
+                    }
+
+                    accepted.append({
+                        "application_id": app_id,
+                        "cycle_id": cycle_id,
+                        "cycle_number": next_cycle_number,
+                        "candidate_id": candidate["id"],
+                        "candidate_name": user_name,
+                        "normalized_phone": normalized_phone,
+                        "job_title": context["job_title"],
+                        "job_description": context["job_description"],
+                        "roles_applied": context["job_title"],
+                        "screening_local_date": str(screening_local_date),
+                        "inputs": sarvam_inputs,
+                        "user_phone_number": normalized_phone,
+                        "user_identifier": cycle_id,
+                        "user_name": user_name,
+                        "qualification": qualification,
+                        "experience": experience
+                    })
+
+                except ValueError as ve:
+                    err_msg = str(ve)
+                    reason_code = err_msg.split(":")[0] if ":" in err_msg else "VALIDATION_ERROR"
+                    rejected.append({
+                        "application_id": app_id,
+                        "reason_code": reason_code,
+                        "message": err_msg
+                    })
+                except Exception as exc:
+                    logger.error(f"Unexpected error validating application {app_id}: {exc}", exc_info=True)
+                    rejected.append({
+                        "application_id": app_id,
+                        "reason_code": "INTERNAL_ERROR",
+                        "message": f"Failed to evaluate application eligibility: {exc}"
+                    })
+
+            # If no applications qualified, return empty cohort summary
+            if not accepted:
+                return {
+                    "cohort_id": None,
+                    "cohort_name": None,
+                    "status": "empty",
+                    "total_requested": len(application_ids),
+                    "accepted_count": 0,
+                    "rejected_count": len(rejected),
+                    "already_screened_today_count": sum(1 for r in rejected if r.get("reason_code") == "ALREADY_SCREENED_TODAY"),
+                    "accepted": [],
+                    "rejected": rejected,
+                    "skipped": rejected,
+                    "csv_content": None,
+                    "csv_filename": None,
+                    "screening_local_date": str(screening_local_date),
+                    "notice": "No candidate applications qualified for screening."
                 }
 
-                accepted.append({
-                    "application_id": app_id,
-                    "cycle_id": cycle_id,
-                    "cycle_number": next_cycle_number,
-                    "candidate_id": candidate["id"],
-                    "candidate_name": user_name,
-                    "normalized_phone": normalized_phone,
-                    "job_title": context["job_title"],
-                    "job_description": context["job_description"],
-                    "roles_applied": context["job_title"],
-                    "screening_local_date": str(screening_local_date),
-                    "inputs": sarvam_inputs,
-                    "user_phone_number": normalized_phone,
-                    "user_identifier": cycle_id,
-                    "user_name": user_name,
-                    "qualification": qualification,
-                    "experience": experience
-                })
+            # 6. Create Screening Cohort Record in Supabase
+            tenant_prefix = str(tenant_id).replace("-", "")[:8]
+            timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            cohort_name = f"atbiz_{tenant_prefix}_{timestamp_str}_{uuid.uuid4().hex[:6]}"
+            cohort_id = str(uuid.uuid4())
 
-            except ValueError as ve:
-                err_msg = str(ve)
-                reason_code = err_msg.split(":")[0] if ":" in err_msg else "VALIDATION_ERROR"
-                rejected.append({
-                    "application_id": app_id,
-                    "reason_code": reason_code,
-                    "message": err_msg
-                })
-            except Exception as exc:
-                logger.error(f"Unexpected error validating application {app_id}: {exc}", exc_info=True)
-                rejected.append({
-                    "application_id": app_id,
-                    "reason_code": "INTERNAL_ERROR",
-                    "message": f"Failed to evaluate application eligibility: {exc}"
-                })
-
-        # If no applications qualified, return empty cohort summary
-        if not accepted:
-            return {
-                "cohort_id": None,
-                "cohort_name": None,
-                "status": "empty",
-                "total_requested": len(application_ids),
-                "accepted_count": 0,
-                "rejected_count": len(rejected),
-                "already_screened_today_count": sum(1 for r in rejected if r.get("reason_code") == "ALREADY_SCREENED_TODAY"),
-                "accepted": [],
-                "rejected": rejected,
-                "skipped": rejected,
-                "csv_content": None,
-                "csv_filename": None,
-                "screening_local_date": str(screening_local_date),
-                "notice": "No candidate applications qualified for screening."
-            }
-
-        # 6. Create Screening Cohort Record in Supabase
-        tenant_prefix = str(tenant_id).replace("-", "")[:8]
-        timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        cohort_name = f"atbiz_{tenant_prefix}_{timestamp_str}_{uuid.uuid4().hex[:6]}"
-        cohort_id = str(uuid.uuid4())
-
-        cohort_record = {
-            "id": cohort_id,
-            "tenant_id": tenant_id,
-            "sarvam_campaign_id": self.sarvam.campaign_id or settings.SARVAM_CAMPAIGN_ID or "pending_upload",
-            "cohort_name": cohort_name,
-            "status": "processing",
-            "total_submitted": len(accepted),
-            "triggered_by_user_id": auth_user.id,
-            "triggered_by_email": auth_user.email,
-            "metadata": {
-                "substatus": "ready_for_upload",
-                "campaign_id": self.sarvam.campaign_id or settings.SARVAM_CAMPAIGN_ID
-            }
-        }
-        self.supabase.table("screening_cohorts").insert(cohort_record).execute()
-
-        # 7. Insert Screening Cycle Records (status = QUEUED)
-        cycle_records = []
-        for item in accepted:
-            cycle_records.append({
-                "id": item["cycle_id"],
+            cohort_record = {
+                "id": cohort_id,
                 "tenant_id": tenant_id,
-                "cohort_id": cohort_id,
-                "application_id": item["application_id"],
-                "candidate_id": item["candidate_id"],
-                "screening_local_date": str(screening_local_date),
-                "cycle_number": item["cycle_number"],
-                "status": "QUEUED",
-                "normalized_phone": item["normalized_phone"],
+                "sarvam_campaign_id": self.sarvam.campaign_id or settings.SARVAM_CAMPAIGN_ID or "pending_upload",
+                "cohort_name": cohort_name,
+                "status": "processing",
+                "total_submitted": len(accepted),
                 "triggered_by_user_id": auth_user.id,
-                "triggered_by_email": auth_user.email
-            })
+                "triggered_by_email": auth_user.email,
+                "metadata": {
+                    "substatus": "ready_for_upload",
+                    "campaign_id": self.sarvam.campaign_id or settings.SARVAM_CAMPAIGN_ID
+                }
+            }
+            await asyncio.to_thread(lambda: self.supabase.table("screening_cohorts").insert(cohort_record).execute())
 
-        try:
-            self.supabase.table("screening_cycles").insert(cycle_records).execute()
-        except Exception as exc:
-            err_msg = str(exc).lower()
-            if "column" in err_msg and ("candidate_id" in err_msg or "screening_local_date" in err_msg):
-                logger.warning(f"Migration 09 columns not yet present on screening_cycles in database. Retrying with baseline columns: {exc}")
-                fallback_records = []
-                for cr in cycle_records:
-                    rec_copy = dict(cr)
-                    rec_copy.pop("candidate_id", None)
-                    rec_copy.pop("screening_local_date", None)
-                    fallback_records.append(rec_copy)
-                self.supabase.table("screening_cycles").insert(fallback_records).execute()
-            elif "uq_screening_cycles_daily_candidate" in err_msg or "23505" in err_msg:
-                logger.warning(f"Database-level daily candidate reservation conflict: {exc}")
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="One or more candidates in this selection were just reserved for screening today by another recruiter."
-                )
-            else:
-                raise exc
+            # 7. Insert Screening Cycle Records (status = QUEUED)
+            cycle_records = []
+            for item in accepted:
+                cycle_records.append({
+                    "id": item["cycle_id"],
+                    "tenant_id": tenant_id,
+                    "cohort_id": cohort_id,
+                    "application_id": item["application_id"],
+                    "candidate_id": item["candidate_id"],
+                    "screening_local_date": str(screening_local_date),
+                    "cycle_number": item["cycle_number"],
+                    "status": "QUEUED",
+                    "normalized_phone": item["normalized_phone"],
+                    "triggered_by_user_id": auth_user.id,
+                    "triggered_by_email": auth_user.email
+                })
+
+            try:
+                await asyncio.to_thread(lambda: self.supabase.table("screening_cycles").insert(cycle_records).execute())
+            except Exception as exc:
+                err_msg = str(exc).lower()
+                if "column" in err_msg and ("candidate_id" in err_msg or "screening_local_date" in err_msg):
+                    logger.warning(f"Migration 09 columns not yet present on screening_cycles in database. Retrying with baseline columns: {exc}")
+                    fallback_records = []
+                    for cr in cycle_records:
+                        rec_copy = dict(cr)
+                        rec_copy.pop("candidate_id", None)
+                        rec_copy.pop("screening_local_date", None)
+                        fallback_records.append(rec_copy)
+                    await asyncio.to_thread(lambda: self.supabase.table("screening_cycles").insert(fallback_records).execute())
+                elif "uq_screening_cycles_daily_candidate" in err_msg or "23505" in err_msg:
+                    logger.warning(f"Database-level daily candidate reservation conflict: {exc}")
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="One or more candidates in this selection were just reserved for screening today by another recruiter."
+                    )
+                else:
+                    raise exc
+
+        dispatch_started = time.monotonic()
 
         # 8. Automated Stream Cohort API Submission (POST /cohorts/stream)
         # Directly injects candidate records into the active Sarvam Campaign dial list.
@@ -668,30 +709,61 @@ class ScreeningService:
             if sarvam_cohort_id:
                 stream_status = "submitted"
                 # Update cohort status to submitted in Supabase
-                self.supabase.table("screening_cohorts").update({
-                    "status": "submitted",
-                    "sarvam_cohort_id": sarvam_cohort_id,
-                    "metadata": {
-                        "substatus": "submitted_via_stream_api",
-                        "campaign_id": self.sarvam.campaign_id,
-                        "stream_result": stream_result
-                    }
-                }).eq("id", cohort_id).execute()
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_cohorts").update({
+                        "status": "submitted",
+                        "sarvam_cohort_id": sarvam_cohort_id,
+                        "metadata": {
+                            "substatus": "submitted_via_stream_api",
+                            "campaign_id": self.sarvam.campaign_id,
+                            "stream_result": stream_result
+                        }
+                    }).eq("id", cohort_id).execute()
+                )
 
                 # Transition queued cycles to IN_PROGRESS as calls are now queued on Sarvam
                 cycle_ids = [item["cycle_id"] for item in accepted]
-                self.supabase.table("screening_cycles").update({
-                    "status": "IN_PROGRESS"
-                }).in_("id", cycle_ids).execute()
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_cycles").update({
+                        "status": "IN_PROGRESS"
+                    }).in_("id", cycle_ids).execute()
+                )
 
                 # Update application stage to interview_scheduled ('AI Call Initiated')
                 app_ids_accepted = [item["application_id"] for item in accepted]
                 try:
-                    self.supabase.table("applications").update({
-                        "stage": "interview_scheduled"
-                    }).in_("id", app_ids_accepted).execute()
+                    await asyncio.to_thread(
+                        lambda: self.supabase.table("applications").update({
+                            "stage": "interview_scheduled"
+                        }).in_("id", app_ids_accepted).execute()
+                    )
                 except Exception as app_upd_err:
                     logger.warning(f"Could not update applications stage: {app_upd_err}")
+            else:
+                stream_status = "failed"
+                err_text = "Invalid or missing cohort_id in stream dispatch response"
+                logger.error(
+                    f"Stream dispatch returned 200 without valid cohort_id for cohort {cohort_id}: {stream_result}"
+                )
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_cohorts").update({
+                        "status": "failed",
+                        "metadata": {
+                            "substatus": "invalid_stream_response",
+                            "campaign_id": self.sarvam.campaign_id,
+                            "stream_error": err_text,
+                        },
+                    }).eq("id", cohort_id).execute()
+                )
+
+                cycle_ids = [item["cycle_id"] for item in accepted]
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_cycles").update({
+                        "status": "CANCELLED",
+                        "failure_reason": "AI screening dispatch could not be completed. Please try again.",
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    }).in_("id", cycle_ids).execute()
+                )
         except Exception as exc:
             err_text = str(exc)
             logger.warning(
@@ -702,7 +774,16 @@ class ScreeningService:
             # Check if error was a timeout or network drop (uncertain submission)
             is_network_uncertainty = any(
                 term in err_text.lower()
-                for term in ("timeout", "connect", "network", "readerror", "remoteprotocolerror")
+                for term in (
+                    "timeout",
+                    "connect",
+                    "network",
+                    "readerror",
+                    "remoteprotocolerror",
+                    "resource temporarily unavailable",
+                    "errno 11",
+                    "eagain",
+                )
             )
 
             if is_network_uncertainty:
@@ -723,20 +804,24 @@ class ScreeningService:
                     logger.info(
                         f"Reconciliation successful: cohort '{cohort_name}' was received by Sarvam (cohort_id={sarvam_cohort_id})."
                     )
-                    self.supabase.table("screening_cohorts").update({
-                        "status": "submitted",
-                        "sarvam_cohort_id": sarvam_cohort_id,
-                        "metadata": {
-                            "substatus": "reconciled_after_network_timeout",
-                            "campaign_id": self.sarvam.campaign_id,
-                            "reconciled_result": reconciled
-                        }
-                    }).eq("id", cohort_id).execute()
+                    await asyncio.to_thread(
+                        lambda: self.supabase.table("screening_cohorts").update({
+                            "status": "submitted",
+                            "sarvam_cohort_id": sarvam_cohort_id,
+                            "metadata": {
+                                "substatus": "reconciled_after_network_timeout",
+                                "campaign_id": self.sarvam.campaign_id,
+                                "reconciled_result": reconciled
+                            }
+                        }).eq("id", cohort_id).execute()
+                    )
 
                     cycle_ids = [item["cycle_id"] for item in accepted]
-                    self.supabase.table("screening_cycles").update({
-                        "status": "IN_PROGRESS"
-                    }).in_("id", cycle_ids).execute()
+                    await asyncio.to_thread(
+                        lambda: self.supabase.table("screening_cycles").update({
+                            "status": "IN_PROGRESS"
+                        }).in_("id", cycle_ids).execute()
+                    )
                 else:
                     # Reconciliation could not confirm whether Sarvam accepted it.
                     # Lock cohort in 'reconciliation_pending' to prevent duplicate candidate calls.
@@ -746,47 +831,73 @@ class ScreeningService:
                         f"Uncertain submission for cohort {cohort_id}: network error cannot be resolved. "
                         f"Locking cohort in 'reconciliation_pending' to prevent duplicate candidate calls."
                     )
-                    self.supabase.table("screening_cohorts").update({
-                        "status": "processing",
-                        "metadata": {
-                            "substatus": "reconciliation_pending",
-                            "campaign_id": self.sarvam.campaign_id,
-                            "error": err_text
-                        }
-                    }).eq("id", cohort_id).execute()
+                    await asyncio.to_thread(
+                        lambda: self.supabase.table("screening_cohorts").update({
+                            "status": "processing",
+                            "metadata": {
+                                "substatus": "reconciliation_pending",
+                                "campaign_id": self.sarvam.campaign_id,
+                                "error": err_text
+                            }
+                        }).eq("id", cohort_id).execute()
+                    )
 
                     cycle_ids = [item["cycle_id"] for item in accepted]
-                    self.supabase.table("screening_cycles").update({
-                        "status": "RECONCILIATION_PENDING"
-                    }).in_("id", cycle_ids).execute()
+                    await asyncio.to_thread(
+                        lambda: self.supabase.table("screening_cycles").update({
+                            "status": "RECONCILIATION_PENDING"
+                        }).in_("id", cycle_ids).execute()
+                    )
             else:
                 # Deterministic client error (e.g. 400 Bad Request, 401 Unauthorized, 422 Invalid Parameter).
                 # Release cycle reservations immediately so candidate is not stuck in QUEUED today.
                 stream_status = "failed"
-                logger.error(f"Deterministic Sarvam Stream Cohort API failure for cohort {cohort_id}: {err_text}")
-                self.supabase.table("screening_cohorts").update({
-                    "status": "failed",
-                    "metadata": {
-                        "substatus": "stream_failed",
-                        "campaign_id": self.sarvam.campaign_id,
-                        "stream_error": err_text
-                    }
-                }).eq("id", cohort_id).execute()
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "trigger_screening_batch",
+                    cohort_id=cohort_id,
+                    tenant_id=tenant_id,
+                    reconciliation_outcome="stream_failed",
+                )
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_cohorts").update({
+                        "status": "failed",
+                        "metadata": {
+                            "substatus": "stream_failed",
+                            "campaign_id": self.sarvam.campaign_id,
+                            "stream_error": err_text
+                        }
+                    }).eq("id", cohort_id).execute()
+                )
 
                 cycle_ids = [item["cycle_id"] for item in accepted]
-                self.supabase.table("screening_cycles").update({
-                    "status": "CANCELLED",
-                    "failure_reason": f"Sarvam Stream API dispatch failed: {err_text}"
-                }).in_("id", cycle_ids).execute()
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_cycles").update({
+                        "status": "CANCELLED",
+                        "failure_reason": "AI screening dispatch could not be completed. Please try again.",
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    }).in_("id", cycle_ids).execute()
+                )
 
         if stream_status == "submitted":
-            notice = f"Screening calls scheduled automatically via Sarvam Stream Cohort API (Cohort ID: {sarvam_cohort_id})."
+            notice = "Screening calls have been scheduled."
         elif stream_status == "reconciliation_pending":
             notice = (
-                "Automated submission outcome is pending network reconciliation with Sarvam."
+                "We're verifying your screening call status to prevent duplicate calls."
             )
         else:
-            notice = f"Failed to dispatch to Sarvam Stream Cohort API: {err_text}"
+            notice = "We couldn't start the screening call. Please try again."
+
+        log_event(
+            logger,
+            logging.INFO if stream_status == "submitted" else logging.WARNING,
+            "trigger_screening_batch",
+            cohort_id=cohort_id,
+            tenant_id=tenant_id,
+            reconciliation_outcome=stream_status,
+            duration_ms=int((time.monotonic() - dispatch_started) * 1000),
+        )
 
         return {
             "cohort_id": cohort_id,
@@ -841,9 +952,16 @@ class ScreeningService:
             webhook_secret_header=webhook_secret_header,
             inline_token=inline_token
         ):
+            log_event(
+                logger,
+                logging.WARNING,
+                "process_webhook",
+                http_status=401,
+                reconciliation_outcome="rejected_unauthorized",
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Unauthorized: Invalid or missing Sarvam webhook authentication"
+                detail="Unauthorized: Invalid or missing webhook authentication"
             )
 
         # 2. Parse JSON Payload
@@ -887,28 +1005,38 @@ class ScreeningService:
         transcript_raw = payload.get("transcript") or payload.get("interaction_transcript") or payload.get("transcript_turns")
 
         if not user_identifier and not user_phone_number:
-            logger.warning(
-                f"Webhook received without cycle identifier: attempt_id={attempt_id or None}, keys={sorted(payload.keys())}"
+            log_event(
+                logger,
+                logging.WARNING,
+                "process_webhook",
+                reconciliation_outcome="ignored_missing_user_identifier",
             )
             return {"status": "ignored", "reason": "missing_user_identifier"}
 
         try:
             call_status = normalize_interaction_status(str(raw_call_status) if raw_call_status is not None else None)
         except ValueError as exc:
-            safe_diag = redact_pii_text(str(exc))
-            logger.warning(f"Unsupported webhook interaction status for attempt_id={attempt_id or None}: {safe_diag}")
+            log_event(
+                logger,
+                logging.WARNING,
+                "process_webhook",
+                reconciliation_outcome="ignored_unsupported_status",
+                error_type=type(exc).__name__,
+            )
             return {"status": "ignored", "reason": "unsupported_status"}
 
         # 4. Locate the screening cycle and verify tenant isolation
         cycle = None
         if user_identifier:
             try:
-                cycle_res = (
-                    self.supabase.table("screening_cycles")
-                    .select("id, tenant_id, application_id, cycle_number, status")
-                    .eq("id", user_identifier)
-                    .single()
-                    .execute()
+                cycle_res = await asyncio.to_thread(
+                    lambda: (
+                        self.supabase.table("screening_cycles")
+                        .select("id, tenant_id, application_id, cycle_number, status")
+                        .eq("id", user_identifier)
+                        .single()
+                        .execute()
+                    )
                 )
                 cycle = cycle_res.data
             except Exception:
@@ -920,13 +1048,15 @@ class ScreeningService:
                 norm_phone = str(user_phone_number).strip()
                 if not norm_phone.startswith("+"):
                     norm_phone = f"+91{norm_phone.lstrip('0')}" if len(norm_phone) == 10 else f"+{norm_phone}"
-                phone_res = (
-                    self.supabase.table("screening_cycles")
-                    .select("id, tenant_id, application_id, cycle_number, status")
-                    .eq("normalized_phone", norm_phone)
-                    .order("created_at", desc=True)
-                    .limit(1)
-                    .execute()
+                phone_res = await asyncio.to_thread(
+                    lambda np=norm_phone: (
+                        self.supabase.table("screening_cycles")
+                        .select("id, tenant_id, application_id, cycle_number, status")
+                        .eq("normalized_phone", np)
+                        .order("created_at", desc=True)
+                        .limit(1)
+                        .execute()
+                    )
                 )
                 if phone_res.data:
                     cycle = phone_res.data[0]
@@ -936,7 +1066,12 @@ class ScreeningService:
                 logger.warning(f"Phone fallback lookup error: {type(pe).__name__}")
 
         if not cycle:
-            logger.warning(f"Webhook received for non-existent screening cycle: attempt_id={attempt_id or None}")
+            log_event(
+                logger,
+                logging.WARNING,
+                "process_webhook",
+                reconciliation_outcome="ignored_cycle_not_found",
+            )
             return {"status": "ignored", "reason": "cycle_not_found"}
 
         tenant_id = cycle["tenant_id"]
@@ -971,19 +1106,29 @@ class ScreeningService:
             attempt_id = f"att_{cycle_id}_{int(datetime.now(timezone.utc).timestamp())}"
 
         # 5. Idempotent Attempt Handling in screening_call_interactions
-        existing_attempt_res = (
-            self.supabase.table("screening_call_interactions")
-            .select("id, interaction_number, status")
-            .eq("tenant_id", tenant_id)
-            .eq("sarvam_interaction_id", attempt_id)
-            .execute()
+        existing_attempt_res = await asyncio.to_thread(
+            lambda: (
+                self.supabase.table("screening_call_interactions")
+                .select("id, interaction_number, status")
+                .eq("tenant_id", tenant_id)
+                .eq("sarvam_interaction_id", attempt_id)
+                .execute()
+            )
         )
         existing_attempt = existing_attempt_res.data[0] if existing_attempt_res.data else None
 
         if existing_attempt:
-            logger.info(f"Duplicate webhook delivery detected for attempt_id '{attempt_id}'. Performing atomic update.")
             is_existing_terminal = existing_attempt.get("status") in ("COMPLETED", "FAILED")
-            new_status = existing_attempt["status"] if (is_existing_terminal and call_status not in ("COMPLETED", "FAILED")) else (call_status if call_status in ('INITIATED', 'RINGING', 'IN_PROGRESS', 'COMPLETED', 'BUSY', 'NO_ANSWER', 'FAILED') else 'IN_PROGRESS')
+            is_out_of_order = is_existing_terminal and call_status not in ("COMPLETED", "FAILED")
+            new_status = existing_attempt["status"] if is_out_of_order else (call_status if call_status in ('INITIATED', 'RINGING', 'IN_PROGRESS', 'COMPLETED', 'BUSY', 'NO_ANSWER', 'FAILED') else 'IN_PROGRESS')
+            log_event(
+                logger,
+                logging.INFO,
+                "process_webhook_attempt",
+                tenant_id=tenant_id,
+                screening_cycle_id=cycle_id,
+                reconciliation_outcome="duplicate_out_of_order_preserved" if is_out_of_order else "duplicate_updated",
+            )
 
             update_data = {
                 "status": new_status,
@@ -996,16 +1141,20 @@ class ScreeningService:
                 update_data["failure_reason"] = sanitized_failure_reason
             if completed_at:
                 update_data["completed_at"] = completed_at
-            self.supabase.table("screening_call_interactions").update(update_data).eq("id", existing_attempt["id"]).execute()
+            await asyncio.to_thread(
+                lambda: self.supabase.table("screening_call_interactions").update(update_data).eq("id", existing_attempt["id"]).execute()
+            )
             interaction_num = existing_attempt["interaction_number"]
         else:
             # Query existing attempts count for this cycle to determine interaction_number
-            existing_cycle_interactions = (
-                self.supabase.table("screening_call_interactions")
-                .select("id")
-                .eq("tenant_id", tenant_id)
-                .eq("cycle_id", cycle_id)
-                .execute()
+            existing_cycle_interactions = await asyncio.to_thread(
+                lambda: (
+                    self.supabase.table("screening_call_interactions")
+                    .select("id")
+                    .eq("tenant_id", tenant_id)
+                    .eq("cycle_id", cycle_id)
+                    .execute()
+                )
             )
             interaction_num = len(existing_cycle_interactions.data or []) + 1
 
@@ -1023,18 +1172,22 @@ class ScreeningService:
                 "completed_at": completed_at
             }
             try:
-                self.supabase.table("screening_call_interactions").insert(new_interaction_record).execute()
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_call_interactions").insert(new_interaction_record).execute()
+                )
             except Exception as exc:
                 err_msg = str(exc).lower()
                 # Handle unique constraint conflict under race conditions (PostgreSQL error 23505)
                 if "duplicate" in err_msg or "unique" in err_msg or "23505" in err_msg or "uq_screening" in err_msg:
                     logger.info(f"Concurrent attempt insertion conflict on attempt_id '{attempt_id}': {exc}. Performing safe atomic update fallback.")
-                    existing_race_res = (
-                        self.supabase.table("screening_call_interactions")
-                        .select("id, interaction_number, status")
-                        .eq("tenant_id", tenant_id)
-                        .eq("sarvam_interaction_id", attempt_id)
-                        .execute()
+                    existing_race_res = await asyncio.to_thread(
+                        lambda: (
+                            self.supabase.table("screening_call_interactions")
+                            .select("id, interaction_number, status")
+                            .eq("tenant_id", tenant_id)
+                            .eq("sarvam_interaction_id", attempt_id)
+                            .execute()
+                        )
                     )
                     if existing_race_res.data:
                         existing_race = existing_race_res.data[0]
@@ -1053,7 +1206,9 @@ class ScreeningService:
                             update_race_data["failure_reason"] = sanitized_failure_reason
                         if completed_at:
                             update_race_data["completed_at"] = completed_at
-                        self.supabase.table("screening_call_interactions").update(update_race_data).eq("id", existing_race["id"]).execute()
+                        await asyncio.to_thread(
+                            lambda: self.supabase.table("screening_call_interactions").update(update_race_data).eq("id", existing_race["id"]).execute()
+                        )
                     else:
                         raise exc
                 else:
@@ -1073,7 +1228,9 @@ class ScreeningService:
                 "payload": sanitized_payload,
                 "processed": True
             }
-            self.supabase.table("screening_webhook_events").insert(webhook_event_record).execute()
+            await asyncio.to_thread(
+                lambda: self.supabase.table("screening_webhook_events").insert(webhook_event_record).execute()
+            )
         except Exception as e:
             logger.warning(f"Error logging webhook event record: {type(e).__name__}")
 
@@ -1100,18 +1257,22 @@ class ScreeningService:
         if is_completed:
             # Update cycle status to COMPLETED (prevent regressing if already completed)
             if cycle.get("status") != "COMPLETED":
-                self.supabase.table("screening_cycles").update({
-                    "status": "COMPLETED",
-                    "completed_at": now_iso
-                }).eq("id", cycle_id).execute()
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_cycles").update({
+                        "status": "COMPLETED",
+                        "completed_at": now_iso
+                    }).eq("id", cycle_id).execute()
+                )
 
             # Advance application stage to 'interviewed' ('AI Call Completed') if still pre-offer
             try:
-                self.supabase.table("applications").update({
-                    "stage": "interviewed"
-                }).eq("id", cycle["application_id"]).eq("tenant_id", tenant_id).in_(
-                    "stage", ["applied", "screened", "interview_scheduled"]
-                ).execute()
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("applications").update({
+                        "stage": "interviewed"
+                    }).eq("id", cycle["application_id"]).eq("tenant_id", tenant_id).in_(
+                        "stage", ["applied", "screened", "interview_scheduled"]
+                    ).execute()
+                )
             except Exception as app_stage_err:
                 logger.warning(f"Could not update application stage to interviewed: {type(app_stage_err).__name__}")
 
@@ -1120,7 +1281,11 @@ class ScreeningService:
 
             # Extract evaluation from sanitized final_variables without fabricating recommendations
             call_summary = sanitize_text(str(final_vars.get("call_summary") or "").strip())
-            recommendation = normalize_recommendation(final_vars.get("recommendation"))
+            recommendation = normalize_recommendation(
+                final_vars.get("recommendation")
+                or final_vars.get("final_recommendation")
+                or final_vars.get("recruitment_recommendation")
+            )
 
             raw_score = final_vars.get("match_score")
             if raw_score is None:
@@ -1135,35 +1300,42 @@ class ScreeningService:
                     match_score = None
 
             # Persist exactly one screening_results record per cycle
-            existing_result = (
-                self.supabase.table("screening_results")
-                .select("id, recommendation")
-                .eq("cycle_id", user_identifier)
-                .execute()
+            existing_result = await asyncio.to_thread(
+                lambda: (
+                    self.supabase.table("screening_results")
+                    .select("id, recommendation")
+                    .eq("cycle_id", user_identifier)
+                    .execute()
+                )
             )
             if not existing_result.data:
-                self.supabase.table("screening_results").insert({
-                    "tenant_id": tenant_id,
-                    "application_id": cycle["application_id"],
-                    "cycle_id": user_identifier,
-                    "match_score": match_score,
-                    "recommendation": recommendation,
-                    "notes": call_summary or "Screening completed by Sarvam Voice Agent"
-                }).execute()
+                await asyncio.to_thread(
+                    lambda: self.supabase.table("screening_results").insert({
+                        "tenant_id": tenant_id,
+                        "application_id": cycle["application_id"],
+                        "cycle_id": user_identifier,
+                        "match_score": match_score,
+                        "recommendation": recommendation,
+                        "notes": call_summary or "Screening completed by AI voice agent"
+                    }).execute()
+                )
             else:
                 update_sr: Dict[str, Any] = {
                     "match_score": match_score,
-                    "notes": call_summary or "Screening completed by Sarvam Voice Agent"
+                    "notes": call_summary or "Screening completed by AI voice agent"
                 }
                 if recommendation is not None:
                     update_sr["recommendation"] = recommendation
-                self.supabase.table("screening_results").update(update_sr).eq("id", existing_result.data[0]["id"]).execute()
+                await asyncio.to_thread(
+                    lambda srid=existing_result.data[0]["id"]: self.supabase.table("screening_results").update(update_sr).eq("id", srid).execute()
+                )
 
             # Non-blocking report generation from stored webhook payload
             try:
                 from app.services.analytics_sync_service import analytics_sync_service
 
-                analytics_sync_service.build_report_for_application(
+                await asyncio.to_thread(
+                    analytics_sync_service.build_report_for_application,
                     tenant_id=tenant_id,
                     application_id=cycle["application_id"],
                 )
@@ -1172,12 +1344,14 @@ class ScreeningService:
 
             # Persist Voice Recording if recording_url or attempt_id present
             if recording_url or attempt_id:
-                app_res = (
-                    self.supabase.table("applications")
-                    .select("candidate_id")
-                    .eq("id", cycle["application_id"])
-                    .single()
-                    .execute()
+                app_res = await asyncio.to_thread(
+                    lambda: (
+                        self.supabase.table("applications")
+                        .select("candidate_id")
+                        .eq("id", cycle["application_id"])
+                        .single()
+                        .execute()
+                    )
                 )
                 candidate_id = app_res.data.get("candidate_id") if app_res.data else None
 
@@ -1187,29 +1361,35 @@ class ScreeningService:
                         (f"https://agents.sarvam.ai/campaigns/{getattr(settings, 'SARVAM_CAMPAIGN_ID', 'test-atbiz-7fa8c7a0-49b9')}")
                     ).strip()
 
-                    existing_rec = (
-                        self.supabase.table("voice_recordings")
-                        .select("id")
-                        .eq("cycle_id", user_identifier)
-                        .execute()
+                    existing_rec = await asyncio.to_thread(
+                        lambda: (
+                            self.supabase.table("voice_recordings")
+                            .select("id")
+                            .eq("cycle_id", user_identifier)
+                            .execute()
+                        )
                     )
                     if not existing_rec.data:
-                        self.supabase.table("voice_recordings").insert({
-                            "tenant_id": tenant_id,
-                            "candidate_id": candidate_id,
-                            "application_id": cycle["application_id"],
-                            "cycle_id": user_identifier,
-                            "storage_url": rec_path,
-                            "duration_seconds": call_duration,
-                            "transcription": readable_transcript,
-                            "sentiment": final_vars.get("sentiment")
-                        }).execute()
+                        await asyncio.to_thread(
+                            lambda: self.supabase.table("voice_recordings").insert({
+                                "tenant_id": tenant_id,
+                                "candidate_id": candidate_id,
+                                "application_id": cycle["application_id"],
+                                "cycle_id": user_identifier,
+                                "storage_url": rec_path,
+                                "duration_seconds": call_duration,
+                                "transcription": readable_transcript,
+                                "sentiment": final_vars.get("sentiment")
+                            }).execute()
+                        )
                     else:
-                        self.supabase.table("voice_recordings").update({
-                            "storage_url": rec_path,
-                            "duration_seconds": call_duration,
-                            "transcription": readable_transcript
-                        }).eq("id", existing_rec.data[0]["id"]).execute()
+                        await asyncio.to_thread(
+                            lambda rid=existing_rec.data[0]["id"]: self.supabase.table("voice_recordings").update({
+                                "storage_url": rec_path,
+                                "duration_seconds": call_duration,
+                                "transcription": readable_transcript
+                            }).eq("id", rid).execute()
+                        )
 
                     if interaction_id and not recording_url and background_tasks is not None:
                         background_tasks.add_task(
@@ -1221,15 +1401,25 @@ class ScreeningService:
                         )
 
         elif is_failed and cycle.get("status") not in ("COMPLETED", "FAILED"):
-            self.supabase.table("screening_cycles").update({
-                "status": "FAILED",
-                "completed_at": now_iso,
-                "error_details": {
-                    "attempt_id": attempt_id,
-                    "failure_reason": sanitized_failure_reason or call_status
-                }
-            }).eq("id", cycle_id).execute()
+            await asyncio.to_thread(
+                lambda: self.supabase.table("screening_cycles").update({
+                    "status": "FAILED",
+                    "completed_at": now_iso,
+                    "error_details": {
+                        "attempt_id": attempt_id,
+                        "failure_reason": sanitized_failure_reason or call_status
+                    }
+                }).eq("id", cycle_id).execute()
+            )
 
+        log_event(
+            logger,
+            logging.INFO,
+            "process_webhook",
+            tenant_id=tenant_id,
+            screening_cycle_id=cycle_id,
+            reconciliation_outcome=f"processed_{call_status.lower()}",
+        )
         return {
             "status": "success",
             "attempt_id": attempt_id,
@@ -1260,7 +1450,14 @@ class ScreeningService:
                     break
 
             if not audio_bytes:
-                logger.warning(f"No audio bytes returned for interaction '{interaction_id}'")
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "recording_download",
+                    tenant_id=tenant_id,
+                    screening_cycle_id=cycle_id,
+                    reconciliation_outcome="recording_unavailable",
+                )
                 return
 
             safe_name = f"{interaction_id.replace('/', '_')}.wav"
@@ -1278,7 +1475,14 @@ class ScreeningService:
                 }).eq("cycle_id", cycle_id).eq("tenant_id", tenant_id).execute()
 
             await asyncio.to_thread(_upload_and_update)
-            logger.info(f"Stored Sarvam audio recording in background for cycle {cycle_id}: {safe_name}")
+            log_event(
+                logger,
+                logging.INFO,
+                "recording_download",
+                tenant_id=tenant_id,
+                screening_cycle_id=cycle_id,
+                reconciliation_outcome="recording_stored",
+            )
         except Exception as exc:
             logger.exception(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
 
@@ -1298,7 +1502,13 @@ class ScreeningService:
                     )
                     signed_url = signed.get("signedURL") or signed.get("signedUrl") if isinstance(signed, dict) else None
                 except Exception as exc:
-                    logger.warning(f"Could not sign recording for record {rec.get('id')}: {type(exc).__name__}")
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "recording_signed_url",
+                        reconciliation_outcome="signed_url_failed",
+                        error_type=type(exc).__name__,
+                    )
                 rec["storage_url"] = signed_url
         return recordings
 
@@ -1749,13 +1959,231 @@ class ScreeningService:
                 "sarvam_details": sarvam_status
             }
         except Exception as exc:
-            logger.warning(f"Error polling cohort status from Sarvam: {exc}")
+            logger.warning(f"Error polling cohort status from calling service: {type(exc).__name__}")
             return {
                 "cohort_id": cohort_id,
                 "sarvam_cohort_id": sarvam_cohort_id,
                 "status": cohort.get("status"),
-                "error": str(exc)
+                "error": "Unable to retrieve cohort status right now."
             }
+
+    async def reconcile_stale_cycles(
+        self,
+        tenant_id: str,
+        stale_minutes: int = 10,
+    ) -> Dict[str, Any]:
+        """
+        Safely recovers stale QUEUED and RECONCILIATION_PENDING cycles older than
+        stale_minutes by verifying whether the cohort was registered on the provider.
+        Never retries POST /cohorts/stream, preventing duplicate calls.
+        """
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)).isoformat()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        stale_res = await asyncio.to_thread(
+            lambda: (
+                self.supabase.table("screening_cycles")
+                .select("id, cohort_id, status, created_at")
+                .eq("tenant_id", tenant_id)
+                .in_("status", ["QUEUED", "RECONCILIATION_PENDING"])
+                .lt("created_at", cutoff_iso)
+                .is_("deleted_at", "null")
+                .execute()
+            )
+        )
+        stale_cycles = stale_res.data or []
+        if not stale_cycles:
+            return {
+                "checked": 0,
+                "recovered_to_in_progress": 0,
+                "cancelled": 0,
+                "errors": 0,
+            }
+
+        cycles_by_cohort: Dict[Optional[str], List[str]] = {}
+        for c in stale_cycles:
+            cycles_by_cohort.setdefault(c.get("cohort_id"), []).append(c["id"])
+
+        recovered = 0
+        cancelled = 0
+        errors = 0
+
+        for cohort_id, cycle_ids in cycles_by_cohort.items():
+            try:
+                if not cohort_id:
+                    await asyncio.to_thread(
+                        lambda cids=cycle_ids: self.supabase.table("screening_cycles").update({
+                            "status": "CANCELLED",
+                            "failure_reason": "AI screening dispatch timed out before confirmation. Please retry.",
+                            "completed_at": now_iso,
+                        }).in_("id", cids).execute()
+                    )
+                    cancelled += len(cycle_ids)
+                    continue
+
+                coh_res = await asyncio.to_thread(
+                    lambda cid=cohort_id: (
+                        self.supabase.table("screening_cohorts")
+                        .select("id, cohort_name, sarvam_cohort_id, sarvam_campaign_id, status, metadata")
+                        .eq("id", cid)
+                        .eq("tenant_id", tenant_id)
+                        .limit(1)
+                        .execute()
+                    )
+                )
+                cohort = (coh_res.data or [None])[0]
+                if not cohort:
+                    await asyncio.to_thread(
+                        lambda cids=cycle_ids: self.supabase.table("screening_cycles").update({
+                            "status": "CANCELLED",
+                            "failure_reason": "AI screening dispatch timed out before confirmation. Please retry.",
+                            "completed_at": now_iso,
+                        }).in_("id", cids).execute()
+                    )
+                    cancelled += len(cycle_ids)
+                    continue
+
+                provider_cohort_id = cohort.get("sarvam_cohort_id")
+                reconciled = None
+                if not provider_cohort_id:
+                    reconciled = await self.sarvam.find_cohort_by_name(
+                        cohort_name=cohort["cohort_name"],
+                        campaign_id=cohort.get("sarvam_campaign_id") or self.sarvam.campaign_id,
+                    )
+                    if reconciled and reconciled.get("cohort_id"):
+                        provider_cohort_id = reconciled["cohort_id"]
+
+                if provider_cohort_id:
+                    await asyncio.to_thread(
+                        lambda cid=cohort_id, coh=cohort, pcid=provider_cohort_id, rec=reconciled: (
+                            self.supabase.table("screening_cohorts").update({
+                                "status": "submitted",
+                                "sarvam_cohort_id": pcid,
+                                "metadata": {
+                                    **(coh.get("metadata") or {}),
+                                    "substatus": "reconciled_stale_recovery",
+                                    **({"reconciled_result": rec} if rec else {}),
+                                },
+                            }).eq("id", cid).execute()
+                        )
+                    )
+
+                    await asyncio.to_thread(
+                        lambda cids=cycle_ids: self.supabase.table("screening_cycles").update({
+                            "status": "IN_PROGRESS",
+                        }).in_("id", cids).execute()
+                    )
+                    recovered += len(cycle_ids)
+                else:
+                    await asyncio.to_thread(
+                        lambda cid=cohort_id, coh=cohort: (
+                            self.supabase.table("screening_cohorts").update({
+                                "status": "failed",
+                                "metadata": {
+                                    **(coh.get("metadata") or {}),
+                                    "substatus": "reconciliation_not_found",
+                                },
+                            }).eq("id", cid).execute()
+                        )
+                    )
+
+                    await asyncio.to_thread(
+                        lambda cids=cycle_ids: self.supabase.table("screening_cycles").update({
+                            "status": "CANCELLED",
+                            "failure_reason": "AI screening dispatch timed out before confirmation. Please retry.",
+                            "completed_at": now_iso,
+                        }).in_("id", cids).execute()
+                    )
+                    cancelled += len(cycle_ids)
+            except Exception as exc:
+                errors += 1
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "reconcile_stale_cycles",
+                    exc_info=True,
+                    cohort_id=cohort_id,
+                    tenant_id=tenant_id,
+                    reconciliation_outcome="lookup_error",
+                    error_type=type(exc).__name__,
+                )
+
+        return {
+            "checked": len(stale_cycles),
+            "recovered_to_in_progress": recovered,
+            "cancelled": cancelled,
+            "errors": errors,
+        }
+
+    async def get_stuck_cycles_summary(
+        self,
+        tenant_id: str,
+        stale_minutes: int = 10,
+    ) -> Dict[str, Any]:
+        """
+        Read-only administrative visibility into stuck QUEUED cycles,
+        RECONCILIATION_PENDING cycles, and failed dispatches (no PII).
+        """
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)).isoformat()
+
+        stale_queued_res = await asyncio.to_thread(
+            lambda: (
+                self.supabase.table("screening_cycles")
+                .select("id, cohort_id, status, created_at")
+                .eq("tenant_id", tenant_id)
+                .eq("status", "QUEUED")
+                .lt("created_at", cutoff_iso)
+                .is_("deleted_at", "null")
+                .execute()
+            )
+        )
+        rec_pending_res = await asyncio.to_thread(
+            lambda: (
+                self.supabase.table("screening_cycles")
+                .select("id, cohort_id, status, created_at")
+                .eq("tenant_id", tenant_id)
+                .eq("status", "RECONCILIATION_PENDING")
+                .is_("deleted_at", "null")
+                .execute()
+            )
+        )
+        failed_cohorts_res = await asyncio.to_thread(
+            lambda: (
+                self.supabase.table("screening_cohorts")
+                .select("id, status, metadata, created_at")
+                .eq("tenant_id", tenant_id)
+                .eq("status", "failed")
+                .is_("deleted_at", "null")
+                .execute()
+            )
+        )
+
+        stale_queued = stale_queued_res.data or []
+        rec_pending = rec_pending_res.data or []
+        failed_cohorts = failed_cohorts_res.data or []
+        network_failure_cohorts = [
+            c for c in failed_cohorts
+            if isinstance(c.get("metadata"), dict)
+            and c["metadata"].get("substatus") in ("stream_failed", "reconciliation_pending", "reconciliation_not_found")
+        ]
+
+        log_event(
+            logger,
+            logging.INFO,
+            "get_stuck_cycles_summary",
+            tenant_id=tenant_id,
+            reconciliation_outcome=f"stale_queued={len(stale_queued)},rec_pending={len(rec_pending)}",
+        )
+
+        return {
+            "stale_minutes": stale_minutes,
+            "stale_queued_count": len(stale_queued),
+            "stale_queued_cycle_ids": [c["id"] for c in stale_queued],
+            "reconciliation_pending_count": len(rec_pending),
+            "reconciliation_pending_cycle_ids": [c["id"] for c in rec_pending],
+            "failed_cohorts_count": len(failed_cohorts),
+            "network_failure_cohorts_count": len(network_failure_cohorts),
+        }
 
 
 screening_service = ScreeningService()

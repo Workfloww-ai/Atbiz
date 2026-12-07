@@ -379,6 +379,36 @@ async def export_cohort_csv(
         )
 
 
+@router.get("/cohorts/stuck")
+async def get_stuck_cohorts_and_cycles(
+    stale_minutes: int = 10,
+    current_user: AuthUser = Depends(require_screening_admin),
+):
+    """
+    Read-only administrative visibility into stale QUEUED cycles,
+    RECONCILIATION_PENDING cycles, and failed dispatches.
+    """
+    return await screening_service.get_stuck_cycles_summary(
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        stale_minutes=max(1, min(stale_minutes, 1440)),
+    )
+
+
+@router.post("/cohorts/reconcile-pending")
+async def reconcile_pending_cohorts(
+    stale_minutes: int = 10,
+    current_user: AuthUser = Depends(require_screening_admin),
+):
+    """
+    Safely recovers stale QUEUED and RECONCILIATION_PENDING screening cycles
+    by checking whether the screening cohort was actually registered.
+    """
+    return await screening_service.reconcile_stale_cycles(
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        stale_minutes=max(1, min(stale_minutes, 1440)),
+    )
+
+
 @router.post("/cohorts/{cohort_id}/cancel")
 def cancel_screening_cohort(
     cohort_id: str,

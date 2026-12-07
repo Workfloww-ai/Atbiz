@@ -1,19 +1,37 @@
+import asyncio
+import logging
 import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, BackgroundTasks
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
+from app.database import get_supabase
 from app.routers import ingest, candidates, whatsapp, users, offers, screening
+from app.services.sarvam_service import sarvam_service
 from app.services.scheduler import scheduler
+from app.utils.structured_logging import (
+    configure_cloud_run_logging,
+    log_event,
+    set_request_id,
+    reset_request_id,
+)
+
+configure_cloud_run_logging()
+_http_logger = logging.getLogger("atbiz.http")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Start automated 6-hour Google Drive sync scheduler
+    # Startup: Initialize shared HTTPX pool and start automated scheduler
+    await sarvam_service.startup()
     scheduler.start()
     print("Automated 6-Hour Google Drive Sync Scheduler Started.")
     yield
-    # Shutdown: Stop scheduler
+    # Shutdown: Stop scheduler and close shared HTTPX pool
     scheduler.stop()
+    await sarvam_service.shutdown()
 
 app = FastAPI(
     title="Sparq API",
@@ -41,6 +59,52 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def request_correlation_middleware(request: Request, call_next):
+    req_id = (request.headers.get("X-Request-Id") or "").strip() or str(uuid.uuid4())
+    token = set_request_id(req_id)
+    started_at = time.monotonic()
+    try:
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = req_id
+        duration_ms = int((time.monotonic() - started_at) * 1000)
+        route_obj = request.scope.get("route")
+        route_tpl = getattr(route_obj, "path", None) or request.url.path
+        if route_tpl != "/health":
+            level = (
+                logging.ERROR
+                if response.status_code >= 500
+                else (logging.WARNING if response.status_code >= 400 else logging.INFO)
+            )
+            log_event(
+                _http_logger,
+                level,
+                "http_request",
+                method=request.method,
+                route=route_tpl,
+                http_status=response.status_code,
+                duration_ms=duration_ms,
+            )
+        return response
+    except Exception as exc:
+        route_obj = request.scope.get("route")
+        route_tpl = getattr(route_obj, "path", None) or request.url.path
+        log_event(
+            _http_logger,
+            logging.ERROR,
+            "http_request",
+            exc_info=True,
+            method=request.method,
+            route=route_tpl,
+            http_status=500,
+            duration_ms=int((time.monotonic() - started_at) * 1000),
+            error_type=type(exc).__name__,
+        )
+        raise
+    finally:
+        reset_request_id(token)
 
 
 
@@ -79,3 +143,34 @@ async def root_post_fallback(request: Request, background_tasks: BackgroundTasks
 @app.get("/health")
 def health():
     return {"status": "healthy"}
+
+
+@app.get("/health/ready")
+async def health_ready():
+    """Verifies essential database connectivity with a short timeout (independent of external voice APIs)."""
+    try:
+        supabase = get_supabase()
+        await asyncio.wait_for(
+            asyncio.to_thread(lambda: supabase.table("tenants").select("id").limit(1).execute()),
+            timeout=3.0,
+        )
+        log_event(
+            _http_logger,
+            logging.INFO,
+            "health_ready",
+            http_status=200,
+            reconciliation_outcome="ready",
+        )
+        return {"status": "ready", "database": "ok"}
+    except Exception as exc:
+        log_event(
+            _http_logger,
+            logging.WARNING,
+            "health_ready",
+            http_status=503,
+            error_type=type(exc).__name__,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "database": "unavailable"},
+        )
