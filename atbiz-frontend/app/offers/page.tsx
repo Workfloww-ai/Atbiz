@@ -2182,57 +2182,71 @@ export default function OffersPage() {
               </div>
             ) : (
               <div className="p-5 overflow-y-auto space-y-5 flex-1 text-xs">
-                {/* Top Summary + PDF Actions */}
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-slate-900 text-sm">
-                        ₹{formatMoney(activeOffer.gross_salary_monthly)}/mo
-                      </span>
-                      <span className="text-slate-400">•</span>
-                      <span className="text-slate-600">CTC ₹{formatMoney(activeOffer.ctc_annual)}/yr</span>
-                      <span
-                        className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).bg
-                          } ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).text} ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).border
-                          }`}
-                      >
-                        {(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).label}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      Joining: <strong>{formatDateOnly(activeOffer.joining_date)}</strong> • Valid Until:{" "}
-                      <strong>{formatDateOnly(activeOffer.valid_until)}</strong> • Template:{" "}
-                      <strong>{activeOffer.template_name}</strong>
-                    </div>
+                {/* Top Summary + Icon-Only PDF Actions (Single Line) */}
+                <div className="px-4 py-3 bg-white border border-slate-200 rounded-xl shadow-2xs flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2.5 flex-wrap min-w-0 text-xs">
+                    <span className="font-bold text-slate-900 text-sm whitespace-nowrap">
+                      ₹{formatMoney(activeOffer.gross_salary_monthly)}/mo
+                    </span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-slate-600 whitespace-nowrap">
+                      CTC ₹{formatMoney(activeOffer.ctc_annual)}/yr
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).bg
+                        } ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).text} ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).border
+                        }`}
+                    >
+                      {(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).label}
+                    </span>
+                    <span className="h-3.5 w-px bg-slate-200 hidden sm:inline-block" />
+                    <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                      Joining: <strong className="text-slate-700">{formatDateOnly(activeOffer.joining_date)}</strong>
+                    </span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                      Valid: <strong className="text-slate-700">{formatDateOnly(activeOffer.valid_until)}</strong>
+                    </span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-[11px] text-slate-500 truncate max-w-[220px]" title={activeOffer.template_name}>
+                      Template: <strong className="text-slate-700">{activeOffer.template_name}</strong>
+                    </span>
                   </div>
 
-                  <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       disabled={actionBusy === "generate"}
                       onClick={() => handleGeneratePdf(activeOffer.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+                      title={activeDocs.length > 0 ? "Regenerate PDF" : "Generate PDF"}
+                      aria-label={activeDocs.length > 0 ? "Regenerate PDF" : "Generate PDF"}
+                      className="w-8 h-8 inline-flex items-center justify-center border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 rounded-lg transition cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${actionBusy === "generate" ? "animate-spin" : ""}`} />
-                      <span>{activeDocs.length > 0 ? "Regenerate PDF" : "Generate PDF"}</span>
                     </button>
                     {activeDocs.length > 0 && (
                       <>
                         <button
                           type="button"
                           onClick={() => setShowPdfPreview((p) => !p)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg cursor-pointer"
+                          title={showPdfPreview ? "Hide Preview" : "Preview PDF"}
+                          aria-label={showPdfPreview ? "Hide Preview" : "Preview PDF"}
+                          className={`w-8 h-8 inline-flex items-center justify-center border rounded-lg transition cursor-pointer ${
+                            showPdfPreview
+                              ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                          }`}
                         >
                           <Eye className="w-3.5 h-3.5" />
-                          <span>{showPdfPreview ? "Hide Preview" : "Preview PDF"}</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDownloadPdf(activeOffer.id)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer"
+                          title="Open / Download PDF"
+                          aria-label="Open / Download PDF"
+                          className="w-8 h-8 inline-flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition cursor-pointer shadow-2xs"
                         >
                           <Download className="w-3.5 h-3.5" />
-                          <span>Open / Download PDF</span>
                         </button>
                       </>
                     )}
@@ -2240,10 +2254,11 @@ export default function OffersPage() {
                       type="button"
                       disabled={actionBusy === `delete-${activeOffer.id}`}
                       onClick={() => handleDeleteOffer(activeOffer)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg cursor-pointer disabled:opacity-50"
+                      title={actionBusy === `delete-${activeOffer.id}` ? "Deleting..." : "Delete Offer"}
+                      aria-label="Delete Offer"
+                      className="w-8 h-8 inline-flex items-center justify-center border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg transition cursor-pointer disabled:opacity-50"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>{actionBusy === `delete-${activeOffer.id}` ? "Deleting..." : "Delete"}</span>
                     </button>
                   </div>
                 </div>
