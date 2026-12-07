@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import AppHeader from "@/src/components/AppHeader";
 import {
   AlertCircle,
   ArrowLeft,
@@ -1321,82 +1322,7 @@ export default function OffersPage() {
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-800 flex flex-col font-sans selection:bg-slate-900 selection:text-white">
       {/* Top Navbar */}
-      <header className="w-full bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <Link href="/" className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-slate-900 flex items-center justify-center text-white shadow-xs">
-                <Building2 className="w-4 h-4 text-white" />
-              </div>
-              <div className="hidden sm:block">
-                <span className="font-bold text-sm text-slate-900 tracking-tight">Sparq</span>
-              </div>
-            </Link>
-
-            <span className="text-slate-300">/</span>
-
-            <nav className="flex items-center gap-1">
-              <Link
-                href="/resume-desk"
-                className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
-              >
-                Resume Desk
-              </Link>
-              <span className="px-2.5 py-1 text-xs font-semibold text-slate-900 bg-slate-100 rounded-md">
-                Offers
-              </span>
-              {isAdmin && (
-                <Link
-                  href="/team"
-                  className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition"
-                >
-                  Team
-                </Link>
-              )}
-            </nav>
-          </div>
-
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setUserDropdownOpen((prev) => !prev)}
-              className="flex items-center gap-2 px-2.5 py-1 rounded-md border border-slate-200 hover:bg-slate-50 transition cursor-pointer"
-            >
-              <div className="w-5 h-5 rounded-full bg-slate-900 text-white flex items-center justify-center font-medium text-[10px]">
-                {profile?.full_name?.charAt(0).toUpperCase() || user.email?.charAt(0).toUpperCase() || "U"}
-              </div>
-              <span className="font-medium text-slate-700 text-xs hidden sm:inline max-w-[130px] truncate">
-                {profile?.full_name || user.email?.split("@")[0]}
-              </span>
-              <ChevronDown className="w-3 h-3 text-slate-400" />
-            </button>
-
-            {userDropdownOpen && (
-              <>
-                <div className="fixed inset-0 z-30" onClick={() => setUserDropdownOpen(false)} />
-                <div className="absolute right-0 mt-1.5 w-52 bg-white border border-slate-200 rounded-md shadow-lg py-1.5 z-40 text-xs">
-                  <div className="px-3 py-2 border-b border-slate-100">
-                    <div className="font-semibold text-slate-900 truncate">{profile?.full_name || "User"}</div>
-                    <div className="text-[11px] text-slate-400 truncate">{user.email}</div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setUserDropdownOpen(false);
-                      await logout();
-                      router.push("/login");
-                    }}
-                    className="w-full text-left px-3 py-1.5 text-rose-600 hover:bg-rose-50 flex items-center gap-2 font-medium transition cursor-pointer"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Sign Out</span>
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      </header>
+      <AppHeader activeNav="offers" />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
         {/* Notifications */}
@@ -1671,7 +1597,7 @@ export default function OffersPage() {
                               type="checkbox"
                               checked={isSelected}
                               onChange={() => toggleSelectOffer(o.id)}
-                              aria-label={`Select offer for ${o.candidate_name}`}
+                              aria-label={["Select offer for", o.candidate_name].join(" ")}
                               className="w-3.5 h-3.5 rounded border-slate-300 accent-slate-900 cursor-pointer align-middle"
                             />
                           </td>

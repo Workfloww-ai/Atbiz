@@ -35,8 +35,8 @@ class Settings:
 
     # Email / Resend Configuration
     RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
-    RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "Sparq <notifications@atbiz.in>")
-    FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+    RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "Sparq <noreply@notifications.atbiz.in>")
+    FRONTEND_URL = os.getenv("FRONTEND_URL", "https://sparq.workfloww.ai")
 
     # Sarvam AI Configuration
     SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "")

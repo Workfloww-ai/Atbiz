@@ -360,7 +360,7 @@ export default function TeamManagementModal({
               Team & Permissions
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : `Client: ${tenantName || "AT BiZ Workforce Solutions"}`} • Sparq Workspace
+              {isDeveloper ? "Developer Mode (Cross-Tenant Admin)" : `Client: ${tenantName || "AT BiZ Workforce Solutions"}`} • sparq Workspace
             </p>
           </div>
           <button
@@ -831,8 +831,12 @@ export default function TeamManagementModal({
                           setAccountTier(tier);
                           if (tier === "developer") {
                             setRoleName("System Developer");
+                            setSelectedModules(AVAILABLE_MODULES.map((m) => m.id));
+                            setSelectedClients(clients.map((c) => c.id));
                           } else if (tier === "tenant_super_admin") {
                             setRoleName("Super Admin / Director");
+                            setSelectedModules(AVAILABLE_MODULES.map((m) => m.id));
+                            setSelectedClients(clients.map((c) => c.id));
                           } else if (tier === "tenant_admin") {
                             setRoleName("HR Operations Manager");
                           } else {

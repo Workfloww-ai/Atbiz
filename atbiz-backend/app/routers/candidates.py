@@ -51,10 +51,124 @@ def _require_candidate_access(supabase, t_id: str, candidate_id: str, user: Auth
         raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
 
 
+def _filter_authorized_applications(
+    apps_data: List[Dict[str, Any]],
+    user: AuthUser,
+) -> List[Dict[str, Any]]:
+    """Return only applications the caller is authorized to access, raising 403 if none."""
+    if user.is_admin:
+        return apps_data
+    authorized = [
+        a for a in apps_data
+        if user.can_access_site(a.get("site_id"), a.get("client_id"))
+    ]
+    if not authorized:
+        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
+    return authorized
+
+
 def _format_stage_display(stage: Optional[str]) -> Optional[str]:
     if not stage:
         return None
     return STAGE_TO_DISPLAY.get(stage, stage)
+
+
+_SUPABASE_BATCH_SIZE = 1000
+_IN_FILTER_CHUNK_SIZE = 200
+
+
+def _fetch_all_rows(build_query, batch_size: int = _SUPABASE_BATCH_SIZE) -> List[Dict[str, Any]]:
+    """Fetch all rows across Supabase/PostgREST row-cap pages using deterministic range pagination."""
+    all_rows: List[Dict[str, Any]] = []
+    offset = 0
+    while True:
+        res = build_query().range(offset, offset + batch_size - 1).execute()
+        batch = res.data or []
+        all_rows.extend(batch)
+        if len(batch) < batch_size:
+            break
+        offset += batch_size
+    return all_rows
+
+
+def _apply_user_scope_to_app_query(app_query, user: AuthUser):
+    """Push non-admin client/site assignment filters to the database query."""
+    if user.is_admin:
+        return app_query
+    if user.assigned_client_ids and user.assigned_site_ids:
+        c_list = ",".join(user.assigned_client_ids)
+        s_list = ",".join(user.assigned_site_ids)
+        return app_query.or_(f"client_id.in.({c_list}),site_id.in.({s_list})")
+    if user.assigned_client_ids:
+        return app_query.in_("client_id", user.assigned_client_ids)
+    if user.assigned_site_ids:
+        return app_query.in_("site_id", user.assigned_site_ids)
+    return app_query
+
+
+def _fetch_latest_screening_cycles(supabase, t_id: str, app_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Fetch the latest non-deleted screening cycle per application ID."""
+    cycles_map: Dict[str, Dict[str, Any]] = {}
+    if not app_ids:
+        return cycles_map
+    try:
+        for i in range(0, len(app_ids), _IN_FILTER_CHUNK_SIZE):
+            chunk = app_ids[i : i + _IN_FILTER_CHUNK_SIZE]
+            rows = _fetch_all_rows(
+                lambda c=chunk: supabase.table("screening_cycles")
+                    .select("id, application_id, status, cycle_number, created_at")
+                    .eq("tenant_id", t_id)
+                    .in_("application_id", c)
+                    .is_("deleted_at", "null")
+                    .order("created_at", desc=True)
+            )
+            for cy in rows:
+                aid = cy.get("application_id")
+                if aid and aid not in cycles_map:
+                    cycles_map[aid] = cy
+    except Exception:
+        pass
+    return cycles_map
+
+
+def _compute_display_status_and_badge(
+    stage: str,
+    cycle_status: Optional[str],
+    default_badge: str = "AI Call",
+) -> tuple[str, str]:
+    """Compute dashboard display status and AI call badge from application stage and screening cycle."""
+    if stage in ("applied", "screened", "interview_scheduled", "interviewed"):
+        if cycle_status in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
+            return "AI Call Initiated", "In Progress"
+        if cycle_status == "COMPLETED":
+            return "AI Call Completed", "Completed"
+        if cycle_status == "FAILED":
+            return "AI Calling Failed", "Failed (Retry)"
+        return STAGE_TO_DISPLAY.get(stage, "New"), default_badge
+
+    badge = "Completed" if cycle_status == "COMPLETED" else default_badge
+    return STAGE_TO_DISPLAY.get(stage, "New"), badge
+
+
+def _application_matches_status(
+    app: Dict[str, Any],
+    cycle: Optional[Dict[str, Any]],
+    requested_status: str,
+) -> bool:
+    """Return True if an application (with optional latest screening cycle) matches the requested status filter."""
+    req = requested_status.strip().lower()
+    if not req or req == "all":
+        return True
+    stage = app.get("stage") or "applied"
+    cycle_status = cycle.get("status") if cycle else None
+    display_status, _ = _compute_display_status_and_badge(stage, cycle_status)
+    stage_display = STAGE_TO_DISPLAY.get(stage, "")
+    return (
+        display_status.lower() == req
+        or stage_display.lower() == req
+        or stage.lower() == req
+        or (app.get("status") or "").lower() == req
+    )
 
 
 def _enrich_status_history(supabase, history_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -301,25 +415,52 @@ def list_candidates(
 
     # Enforce client/site scoping for non-admin users
     if not user.is_admin:
-        if site_id and not user.can_access_site(site_id, client_id):
-            raise HTTPException(status_code=403, detail="Access denied for this site")
         if not user.assigned_client_ids and not user.assigned_site_ids:
             return {"data": [], "count": 0, "page": page, "limit": limit}
+        if site_id:
+            effective_client_id = client_id
+            if not effective_client_id:
+                site_res = supabase.table("client_sites")\
+                    .select("client_id")\
+                    .eq("tenant_id", t_id)\
+                    .eq("id", site_id)\
+                    .execute()
+                if site_res.data:
+                    effective_client_id = site_res.data[0].get("client_id")
+            if not user.can_access_site(site_id, effective_client_id):
+                raise HTTPException(status_code=403, detail="Access denied for this site")
+
+    status_filter = (status or "").strip()
+    has_status_filter = bool(status_filter and status_filter.lower() != "all")
 
     # If site_id, client_id, status, or non-admin scoping is active, join through applications
-    if site_id or client_id or status or not user.is_admin:
-        app_query = supabase.table("applications").select("candidate_id, client_id, site_id, stage, status").eq("tenant_id", t_id)
-        if site_id:
-            app_query = app_query.eq("site_id", site_id)
-        if client_id:
-            app_query = app_query.eq("client_id", client_id)
+    if site_id or client_id or has_status_filter or not user.is_admin:
+        def _build_elig_app_query():
+            q = supabase.table("applications")\
+                .select("id, candidate_id, client_id, site_id, stage, status")\
+                .eq("tenant_id", t_id)\
+                .order("id")
+            if site_id:
+                q = q.eq("site_id", site_id)
+            if client_id:
+                q = q.eq("client_id", client_id)
+            return _apply_user_scope_to_app_query(q, user)
 
-        app_res = app_query.execute()
-        app_rows = app_res.data or []
+        app_rows = _fetch_all_rows(_build_elig_app_query)
         if not user.is_admin:
             app_rows = [
                 row for row in app_rows
                 if user.can_access_site(row.get("site_id"), row.get("client_id"))
+            ]
+        if has_status_filter and app_rows:
+            elig_cycles = _fetch_latest_screening_cycles(
+                supabase,
+                t_id,
+                [row["id"] for row in app_rows if row.get("id")],
+            )
+            app_rows = [
+                row for row in app_rows
+                if _application_matches_status(row, elig_cycles.get(row.get("id")), status_filter)
             ]
         app_cand_ids = set(row["candidate_id"] for row in app_rows)
         if filtered_candidate_ids is not None:
@@ -377,15 +518,37 @@ def list_candidates(
     # Attach application info, contextual location, and notes to candidate objects
     if candidate_list:
         c_ids = [c["id"] for c in candidate_list]
-        apps_res = supabase.table("applications")\
+        apps_query = supabase.table("applications")\
             .select("id, candidate_id, client_id, site_id, stage, status")\
             .eq("tenant_id", t_id)\
-            .in_("candidate_id", c_ids)\
-            .execute()
+            .in_("candidate_id", c_ids)
+        if site_id:
+            apps_query = apps_query.eq("site_id", site_id)
+        if client_id:
+            apps_query = apps_query.eq("client_id", client_id)
+        apps_res = apps_query.execute()
         apps_data = apps_res.data or []
+        if not user.is_admin:
+            apps_data = [
+                a for a in apps_data
+                if user.can_access_site(a.get("site_id"), a.get("client_id"))
+            ]
+
+        cycles_map: Dict[str, Dict[str, Any]] = {}
+        if has_status_filter and apps_data:
+            cycles_map = _fetch_latest_screening_cycles(
+                supabase,
+                t_id,
+                [a["id"] for a in apps_data if a.get("id")],
+            )
+            apps_data = [
+                a for a in apps_data
+                if _application_matches_status(a, cycles_map.get(a.get("id")), status_filter)
+            ]
+
         apps_map = {a["candidate_id"]: a for a in apps_data}
 
-        app_ids = [a["id"] for a in apps_data if a.get("id")]
+        app_ids = [a["id"] for a in apps_map.values() if a.get("id")]
         latest_history_by_app: Dict[str, Dict[str, Any]] = {}
         if app_ids:
             hist_res = supabase.table("application_status_history")\
@@ -406,24 +569,9 @@ def list_candidates(
                 if aid:
                     latest_history_by_app[aid] = enriched_row
 
-        # Fetch active or latest screening cycles for these applications
-        app_ids = [a["id"] for a in apps_map.values() if a.get("id")]
-        cycles_map = {}
-        if app_ids:
-            try:
-                cycles_res = supabase.table("screening_cycles")\
-                    .select("id, application_id, status, cycle_number, created_at")\
-                    .eq("tenant_id", t_id)\
-                    .in_("application_id", app_ids)\
-                    .is_("deleted_at", "null")\
-                    .order("created_at", desc=True)\
-                    .execute()
-                for cy in (cycles_res.data or []):
-                    aid = cy.get("application_id")
-                    if aid and aid not in cycles_map:
-                        cycles_map[aid] = cy
-            except Exception as e:
-                pass
+        # Fetch active or latest screening cycles for these applications (if not already fetched for status filter)
+        if not has_status_filter and app_ids:
+            cycles_map = _fetch_latest_screening_cycles(supabase, t_id, app_ids)
 
         for c in candidate_list:
             app = apps_map.get(c["id"])
@@ -432,34 +580,21 @@ def list_candidates(
             stage = app["stage"] if app else "applied"
             c["stage"] = stage
             c["app_status"] = app["status"] if app else "active"
-            c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
             c["last_status_change"] = latest_history_by_app.get(app["id"]) if app else None
             c["flags"] = attrs.get("flags", [])
             c["is_renamed"] = bool(attrs.get("is_renamed", False))
             c["notes"] = attrs.get("notes", [])
             c["comments_count"] = len(c["notes"])
-            c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
-            
+
             # Check screening cycle state to dynamically show AI Call In Progress / Completed
             cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
             c["screening_status"] = cycle.get("status") if cycle else None
-            
-            if stage in ("applied", "screened", "interview_scheduled", "interviewed"):
-                if cycle and cycle.get("status") in ("QUEUED", "IN_PROGRESS", "RECONCILIATION_PENDING"):
-                    c["display_status"] = "AI Call Initiated"
-                    c["ai_call_badge"] = "In Progress"
-                elif cycle and cycle.get("status") == "COMPLETED":
-                    c["display_status"] = "AI Call Completed"
-                    c["ai_call_badge"] = "Completed"
-                elif cycle and cycle.get("status") == "FAILED":
-                    c["display_status"] = "AI Calling Failed"
-                    c["ai_call_badge"] = "Failed (Retry)"
-                else:
-                    c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                    c["ai_call_badge"] = attrs.get("ai_call_badge", "AI Call")
-            else:
-                c["display_status"] = STAGE_TO_DISPLAY.get(stage, "New")
-                c["ai_call_badge"] = "Completed" if (cycle and cycle.get("status") == "COMPLETED") else attrs.get("ai_call_badge", "AI Call")
+            default_badge = attrs.get("ai_call_badge", "AI Call")
+            c["display_status"], c["ai_call_badge"] = _compute_display_status_and_badge(
+                stage,
+                c["screening_status"],
+                default_badge=default_badge,
+            )
             file_id = c.get("drive_file_id")
             c["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
             
@@ -513,14 +648,23 @@ def update_candidate_status(
     t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
-    new_display_status = (payload.get("status") or "").strip()
-    if not new_display_status:
+    raw_status = payload.get("status")
+    if not isinstance(raw_status, str) or not raw_status.strip():
         raise HTTPException(status_code=400, detail="Status is required")
+    new_display_status = raw_status.strip()
     if new_display_status not in DISPLAY_TO_STAGE:
         raise HTTPException(status_code=400, detail=f"Unsupported status: '{new_display_status}'")
 
-    mapped_stage, mapped_status = DISPLAY_TO_STAGE[new_display_status]
+    raw_remarks = payload.get("remarks")
+    if raw_remarks is not None and not isinstance(raw_remarks, str):
+        raise HTTPException(status_code=400, detail="Remarks must be a string")
+    custom_remarks = (raw_remarks or "").strip()
+
     target_application_id = payload.get("application_id")
+    if target_application_id is not None and not isinstance(target_application_id, str):
+        raise HTTPException(status_code=400, detail="application_id must be a string")
+
+    mapped_stage, mapped_status = DISPLAY_TO_STAGE[new_display_status]
 
     # Fetch active application for candidate
     app_query = supabase.table("applications")\
@@ -535,53 +679,49 @@ def update_candidate_status(
     if not app_res.data:
         raise HTTPException(status_code=404, detail="Application not found for candidate")
 
-    app = app_res.data[0]
-    if not user.is_admin and not user.can_access_site(app.get("site_id"), app.get("client_id")):
-        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
+    authorized_apps = _filter_authorized_applications(app_res.data, user)
+    if len(authorized_apps) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Multiple applications found for candidate; application_id is required.",
+        )
+    app = authorized_apps[0]
 
     old_stage = app["stage"]
-    old_status = app["status"]
     now_iso = datetime.now(timezone.utc).isoformat()
+    changed_by_id = None if user.id == LOCAL_FALLBACK_USER_ID else user.id
+    old_display = _format_stage_display(old_stage) or old_stage
+    default_remarks = f"Updated from '{old_display}' to '{new_display_status}'"
 
-    # Update application
-    supabase.table("applications").update({
-        "stage": mapped_stage,
-        "status": mapped_status,
-        "updated_at": now_iso,
-    }).eq("id", app["id"]).execute()
+    rpc_res = supabase.rpc("update_application_status_atomic", {
+        "p_tenant_id": t_id,
+        "p_application_id": app["id"],
+        "p_new_stage": mapped_stage,
+        "p_new_status": mapped_status,
+        "p_changed_by": changed_by_id,
+        "p_remarks": custom_remarks or None,
+        "p_default_remarks": default_remarks,
+        "p_changed_at": now_iso,
+    }).execute()
 
-    custom_remarks = (payload.get("remarks") or "").strip()
-    status_changed = (old_stage != mapped_stage) or (old_status != mapped_status)
+    rpc_data = rpc_res.data or {}
+    effective_old_stage = rpc_data.get("old_stage") or old_stage
+    effective_old_display = _format_stage_display(effective_old_stage) or effective_old_stage
 
     last_status_change = None
-    if status_changed or custom_remarks:
-        changed_by_id = None if user.id == LOCAL_FALLBACK_USER_ID else user.id
-        old_display = _format_stage_display(old_stage) or old_stage
-        remarks = custom_remarks or f"Updated from '{old_display}' to '{new_display_status}'"
-
-        hist_insert = supabase.table("application_status_history").insert({
-            "tenant_id": t_id,
-            "application_id": app["id"],
-            "from_stage": old_stage,
-            "to_stage": mapped_stage,
-            "changed_by": changed_by_id,
-            "remarks": remarks,
-            "created_at": now_iso,
-        }).execute()
-
-        inserted_row = (hist_insert.data or [{}])[0]
+    if rpc_data.get("history_id"):
         last_status_change = {
-            "id": inserted_row.get("id"),
+            "id": rpc_data.get("history_id"),
             "application_id": app["id"],
-            "from_stage": old_stage,
+            "from_stage": effective_old_stage,
             "to_stage": mapped_stage,
-            "from_status": old_display,
+            "from_status": effective_old_display,
             "to_status": new_display_status,
             "changed_by": changed_by_id,
             "changed_by_name": user.full_name,
             "changed_by_email": user.email,
-            "remarks": remarks,
-            "changed_at": inserted_row.get("created_at") or now_iso,
+            "remarks": rpc_data.get("remarks") or custom_remarks or default_remarks,
+            "changed_at": rpc_data.get("history_created_at") or now_iso,
         }
 
     return {
@@ -597,13 +737,20 @@ def _fetch_enriched_history_for_apps(supabase, t_id: str, app_ids: List[str]) ->
     """Fetch and enrich all status history entries for the given application IDs."""
     if not app_ids:
         return []
-    hist_res = supabase.table("application_status_history")\
-        .select("id, application_id, from_stage, to_stage, changed_by, remarks, created_at")\
-        .eq("tenant_id", t_id)\
-        .in_("application_id", app_ids)\
-        .order("created_at", desc=True)\
-        .execute()
-    return _enrich_status_history(supabase, hist_res.data or [])
+    all_rows: List[Dict[str, Any]] = []
+    for i in range(0, len(app_ids), _IN_FILTER_CHUNK_SIZE):
+        chunk = app_ids[i : i + _IN_FILTER_CHUNK_SIZE]
+        rows = _fetch_all_rows(
+            lambda c=chunk: supabase.table("application_status_history")
+                .select("id, application_id, from_stage, to_stage, changed_by, remarks, created_at")
+                .eq("tenant_id", t_id)
+                .in_("application_id", c)
+                .order("created_at", desc=True)
+                .order("id", desc=True)
+        )
+        all_rows.extend(rows)
+    all_rows.sort(key=lambda r: (r.get("created_at") or "", r.get("id") or ""), reverse=True)
+    return _enrich_status_history(supabase, all_rows)
 
 
 @router.get("/{candidate_id}/status-history")
@@ -625,10 +772,8 @@ def get_candidate_status_history(
     if not apps_data:
         return {"status": "success", "history": []}
 
-    if not user.is_admin and not any(user.can_access_site(a.get("site_id"), a.get("client_id")) for a in apps_data):
-        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
-
-    app_ids = [a["id"] for a in apps_data]
+    apps_data = _filter_authorized_applications(apps_data, user)
+    app_ids = [a["id"] for a in apps_data if a.get("id")]
     return {
         "status": "success",
         "history": _fetch_enriched_history_for_apps(supabase, t_id, app_ids),
@@ -714,9 +859,7 @@ def get_candidate(
         .eq("tenant_id", t_id)\
         .eq("candidate_id", candidate_id)\
         .execute()
-    apps_data = apps_res.data or []
-    if not user.is_admin and (not apps_data or not any(user.can_access_site(a.get("site_id"), a.get("client_id")) for a in apps_data)):
-        raise HTTPException(status_code=403, detail="Access denied for this candidate's client/site")
+    apps_data = _filter_authorized_applications(apps_res.data or [], user)
     candidate["applications"] = apps_data
 
     app_ids = [a["id"] for a in apps_data if a.get("id")]

@@ -227,29 +227,16 @@ export default function LoginPage() {
 
           <div className="absolute inset-0 z-10 flex flex-col justify-between p-8 sm:p-10 pointer-events-none">
             <div className="flex justify-end">
-              <span className="text-[10px] leading-[1.35] text-white/85 font-medium tracking-wide text-right">
-                Automated
-                <br />
-                screening
-              </span>
+              
             </div>
             <div className="flex items-end justify-between pl-6">
-              <span className="text-[10px] leading-[1.35] text-black/55 font-medium tracking-wide">
-                Smart
-                <br />
-                parsing
-              </span>
-              <span className="text-[10px] leading-[1.35] text-white/90 font-medium tracking-wide text-right">
-                Seamless offer
-                <br />
-                &amp; onboarding
-              </span>
+              
             </div>
           </div>
 
           <div className="absolute inset-0 z-20 flex items-center justify-center pl-20 pt-8">
             <span className="text-2xl sm:text-[32px] font-bold tracking-[0.28em] text-white drop-shadow-[0_2px_14px_rgba(127,29,29,0.55)]">
-              SPARq
+              sparq
             </span>
           </div>
         </div>
@@ -262,7 +249,7 @@ export default function LoginPage() {
               href="/"
               className="text-xs sm:text-[13px] font-bold tracking-[0.18em] text-black"
             >
-              SPARq
+              sparq
             </Link>
             <Link
               href="/"
@@ -280,7 +267,7 @@ export default function LoginPage() {
                 ? "ACCESS REQUIRED"
                 : mustReset
                 ? "SET NEW PASSWORD"
-                : "SIGN IN TO SPARq"}
+                : "SIGN IN TO sparq"}
             </h1>
             <p className="text-xs text-black/60 mt-1.5">
               {hasNoModuleAccess

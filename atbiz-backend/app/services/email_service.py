@@ -16,44 +16,69 @@ class EmailService:
         to_email: str,
         full_name: str,
         temporary_password: str,
-        organization_name: str = "AT BiZ Workforce Solutions",
+        organization_name: Optional[str] = None,
         role_name: str = "Team Member",
         assigned_modules: Optional[list] = None
     ) -> bool:
         login_url = f"{settings.FRONTEND_URL}/login"
         modules_str = ", ".join(assigned_modules) if assigned_modules else "Standard Access"
+        org_name = (organization_name or "").strip() or None
+
+        safe_full_name = html.escape(full_name)
+        safe_role_name = html.escape(role_name)
+        safe_email = html.escape(to_email)
+        safe_modules = html.escape(modules_str)
+        safe_password = html.escape(temporary_password)
+
+        if org_name:
+            safe_org = html.escape(org_name)
+            header_subtitle = f"Enterprise Recruitment &amp; Operations &bull; Client Workspace: {safe_org}"
+            invite_line = (
+                f"You have been invited to join <strong>{safe_org}</strong> on the "
+                f"<strong>sparq</strong> platform as <strong>{safe_role_name}</strong>."
+            )
+            footer_line = f"Powered by Workfloww.ai for {safe_org}. This is an automated system notification."
+            subject = f"Welcome to {org_name} - Your sparq Credentials"
+        else:
+            header_subtitle = "Enterprise Recruitment &amp; Operations Platform"
+            invite_line = (
+                f"You have been invited to join the <strong>sparq</strong> platform "
+                f"as <strong>{safe_role_name}</strong>."
+            )
+            footer_line = "Powered by Workfloww.ai. This is an automated system notification."
+            subject = "Welcome to sparq - Your sparq Credentials"
 
         html_content = f"""
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
             <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
-                <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">Sparq</h2>
-                <p style="color: #64748b; margin: 4px 0 0 0; font-size: 13px;">Enterprise Recruitment & Operations • Client Workspace: {organization_name}</p>
+                <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">sparq</h2>
+                <p style="color: #64748b; margin: 4px 0 0 0; font-size: 13px;">{header_subtitle}</p>
             </div>
-            <p style="color: #334155; font-size: 15px;">Hello <strong>{full_name}</strong>,</p>
+            <p style="color: #334155; font-size: 15px;">Hello <strong>{safe_full_name}</strong>,</p>
             <p style="color: #334155; font-size: 14px; line-height: 1.5;">
-                You have been invited to join <strong>{organization_name}</strong> on the <strong>Sparq</strong> platform as <strong>{role_name}</strong>.
+                {invite_line}
             </p>
             
             <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin: 20px 0;">
                 <p style="margin: 0 0 8px 0; font-size: 13px; color: #475569;"><strong>Your Account Credentials:</strong></p>
-                <p style="margin: 4px 0; font-size: 14px; color: #1e293b;"><strong>Email:</strong> {to_email}</p>
-                <p style="margin: 4px 0; font-size: 14px; color: #1e293b;"><strong>Temporary Password:</strong> <code style="background: #e2e8f0; padding: 2px 6px; border-radius: 4px; font-size: 15px; font-weight: 600;">{temporary_password}</code></p>
+                <p style="margin: 4px 0; font-size: 14px; color: #1e293b;"><strong>Email:</strong> {safe_email}</p>
+                <p style="margin: 4px 0; font-size: 14px; color: #1e293b;"><strong>Temporary Password:</strong> <code style="background: #e2e8f0; padding: 2px 6px; border-radius: 4px; font-size: 15px; font-weight: 600;">{safe_password}</code></p>
                 <p style="margin: 8px 0 0 0; font-size: 12px; color: #b45309;">⚠️ You will be prompted to choose a permanent password upon your first sign in.</p>
             </div>
 
             <p style="font-size: 13px; color: #64748b; margin: 12px 0;">
-                <strong>Assigned Modules:</strong> {modules_str}
+                <strong>Assigned Modules:</strong> {safe_modules}
             </p>
 
             <div style="margin: 24px 0;">
                 <a href="{login_url}" style="background-color: #0f172a; color: #ffffff; padding: 10px 20px; text-decoration: none; border-radius: 6px; font-size: 14px; font-weight: 600; display: inline-block;">
-                    Log In to Sparq &rarr;
+                    Log In to sparq &rarr;
                 </a>
             </div>
 
             <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
             <p style="font-size: 11px; color: #94a3b8; margin: 0;">
-                Powered by Workfloww.ai for {organization_name}. This is an automated system notification.
+                {footer_line}
             </p>
         </div>
         """
@@ -69,7 +94,7 @@ class EmailService:
                     json={
                         "from": settings.RESEND_FROM_EMAIL,
                         "to": [to_email],
-                        "subject": f"Welcome to {organization_name} - Your Sparq Credentials",
+                        "subject": subject,
                         "html": html_content
                     },
                     timeout=10.0
@@ -86,7 +111,8 @@ class EmailService:
         print("\n" + "=" * 65)
         print("📧 [SPARQ EMAIL SERVICE - DEVELOPMENT MODE]")
         print(f"To:                 {to_email} ({full_name})")
-        print(f"Organization/Client:{organization_name}")
+        if org_name:
+            print(f"Organization/Client:{org_name}")
         print(f"Role:               {role_name}")
         print(f"Assigned Modules:   {modules_str}")
         print(f"Temporary Password: {temporary_password}")

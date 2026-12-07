@@ -11,6 +11,7 @@ export interface UserProfile {
   phone?: string;
   tenant_id?: string;
   tenant_name?: string;
+  tenant_logo_url?: string | null;
   account_tier: "developer" | "tenant_super_admin" | "tenant_admin" | "tenant_user";
   role_name?: string;
   designation?: string;
@@ -34,6 +35,7 @@ interface AuthContextType {
   logout: () => Promise<void>;
   changePassword: (newPassword: string) => Promise<{ error?: string }>;
   refreshProfile: () => Promise<void>;
+  switchDeveloperTenant: (tenantId: string) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -46,12 +48,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const fetchUserProfile = async (token: string, userId: string, userEmail: string): Promise<UserProfile | null> => {
     try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+      };
+      if (typeof window !== "undefined") {
+        try {
+          const devTenantId = localStorage.getItem("atbiz_dev_tenant_id");
+          if (devTenantId) {
+            headers["X-Tenant-Id"] = devTenantId;
+          }
+        } catch {}
+      }
+
       // Call backend /api/users/me with Bearer token
-      const res = await fetch("/api/users/me", {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
+      const res = await fetch("/api/users/me", { headers });
 
       if (res.ok) {
         const data = await res.json();
@@ -197,9 +207,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     await supabase.auth.signOut();
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.removeItem("atbiz_dev_tenant_id");
+        localStorage.removeItem("atbiz_cached_profile");
+      } catch {}
+    }
     setSession(null);
     setUser(null);
     setProfile(null);
+  };
+
+  const switchDeveloperTenant = async (tenantId: string) => {
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.setItem("atbiz_dev_tenant_id", tenantId);
+        sessionStorage.removeItem("atbiz_cached_tree");
+        sessionStorage.removeItem("atbiz_cached_candidates");
+        sessionStorage.removeItem("atbiz_cached_total_count");
+        sessionStorage.removeItem("atbiz_cached_candidates_count");
+      } catch {}
+    }
+    if (session && user) {
+      const p = await fetchUserProfile(session.access_token, user.id, user.email || "");
+      setProfile(p);
+    }
+    if (typeof window !== "undefined") {
+      window.location.reload();
+    }
   };
 
   const changePassword = async (newPassword: string) => {
@@ -273,6 +308,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         logout,
         changePassword,
         refreshProfile,
+        switchDeveloperTenant,
       }}
     >
       {children}
