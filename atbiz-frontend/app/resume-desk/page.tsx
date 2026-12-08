@@ -450,6 +450,7 @@ export default function ResumeDeskDashboard() {
   const recognitionRef = React.useRef<any>(null);
 
   const fetchScreeningReport = async (candidateId: string) => {
+    if (screeningReportLoading) return;
     setScreeningReportLoading(true);
     setScreeningReportError(null);
     try {

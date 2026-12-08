@@ -1,3 +1,5 @@
+import asyncio
+import asyncio
 import io
 import csv
 import glob
@@ -5,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import time
 import base64
@@ -13,6 +16,7 @@ import httpx
 from urllib.parse import quote
 from typing import Dict, Any, List, Optional
 from app.config import settings
+from app.utils.structured_logging import log_event
 
 logger = logging.getLogger("sarvam_service")
 logger.setLevel(logging.INFO)
@@ -65,6 +69,38 @@ class SarvamService:
         self.webhook_auth_mode = (raw_mode or "inline_token").strip().lower()
         self.base_url = (base_url or getattr(settings, "SARVAM_BASE_URL", "https://apps.sarvam.ai")).rstrip("/")
         self.app_id = getattr(settings, "SARVAM_APP_ID", "atbiz-lobby-e8435ee8-3725")
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Returns a shared pooled AsyncClient with explicit limits and granular timeouts."""
+        if self._client is None or getattr(self._client, "is_closed", False):
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=30.0),
+                timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=5.0),
+            )
+        return self._client
+
+    async def startup(self) -> None:
+        """Initializes the shared HTTPX client on application startup."""
+        self._get_client()
+
+    async def shutdown(self) -> None:
+        """Gracefully closes the shared HTTPX client on application shutdown."""
+        if self._client is not None and not getattr(self._client, "is_closed", False):
+            await self._client.aclose()
+        self._client = None
+
+    @staticmethod
+    def _compute_backoff(attempt: int, retry_after: Optional[str] = None) -> float:
+        """Computes exponential backoff with jitter, respecting Retry-After when numeric."""
+        if retry_after:
+            try:
+                parsed = float(retry_after.strip())
+                return max(0.1, min(parsed, 30.0))
+            except (TypeError, ValueError):
+                pass
+        base = min(2.0 ** attempt, 16.0)
+        return base + random.uniform(0.0, 0.5)
 
     @staticmethod
     def _is_valid_token(token: Optional[str]) -> bool:
@@ -85,10 +121,10 @@ class SarvamService:
                     payload = json.loads(payload_bytes)
                     exp = payload.get("exp")
                     if exp and exp <= (time.time() + 30):
-                        logger.warning(f"Sarvam JWT token has expired (exp: {exp}, now: {int(time.time())}).")
+                        logger.warning(f"Calling service JWT token has expired (exp: {exp}, now: {int(time.time())}).")
                         return False
             except Exception as e:
-                logger.debug(f"Failed to decode Sarvam JWT payload for expiry check: {e}")
+                logger.debug(f"Failed to decode calling service JWT payload for expiry check: {type(e).__name__}")
         return True
 
     @staticmethod
@@ -182,7 +218,7 @@ class SarvamService:
         """
         token = self._resolve_token()
         if not token:
-            raise SarvamAPIError("No Sarvam API Key or Access Token configured.")
+            raise SarvamAPIError("Calling service credentials are not configured.")
 
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if token.startswith("Bearer "):
@@ -214,7 +250,7 @@ class SarvamService:
         """
         target_campaign_id = campaign_id or self.campaign_id
         if not target_campaign_id:
-            raise SarvamAPIError("No Sarvam Campaign ID configured for cohort streaming.")
+            raise SarvamAPIError("Calling service campaign is not configured.")
 
         headers = self._get_headers()
 
@@ -250,7 +286,7 @@ class SarvamService:
                 users.append(user_item)
 
         if not users:
-            raise SarvamAPIError("No candidate records with valid phone numbers provided for cohort streaming.")
+            raise SarvamAPIError("No candidate records with valid phone numbers provided.")
 
         # Format cohort name according to regex ^[\w\- ]{1,50}$
         clean_name = re.sub(r"[^\w\- ]", "_", cohort_name)[:50]
@@ -261,9 +297,27 @@ class SarvamService:
             "users": users
         }
 
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+        max_retries = 2
+        transient_statuses = {429, 502, 503, 504}
+        client = self._get_client()
+        started_at = time.monotonic()
+
+        for attempt in range(max_retries + 1):
+            try:
                 res = await client.post(url, json=payload, headers=headers)
+                if res.status_code in transient_statuses and attempt < max_retries:
+                    delay = self._compute_backoff(attempt, res.headers.get("Retry-After") if hasattr(res, "headers") else None)
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "stream_cohort_users",
+                        retry_attempt=attempt + 1,
+                        http_status=res.status_code,
+                        duration_ms=int((time.monotonic() - started_at) * 1000),
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
                 if res.status_code >= 400:
                     err_msg = res.text
                     try:
@@ -276,18 +330,66 @@ class SarvamService:
                         )
                     except Exception:
                         pass
-                    logger.error(f"Sarvam Stream Cohort API failed ({res.status_code}): {err_msg}")
-                    raise SarvamAPIError(f"Sarvam Stream API returned {res.status_code}: {err_msg}")
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        "stream_cohort_users",
+                        retry_attempt=attempt,
+                        http_status=res.status_code,
+                        duration_ms=int((time.monotonic() - started_at) * 1000),
+                    )
+                    raise SarvamAPIError(f"Calling service returned {res.status_code}: {err_msg}")
 
                 data = res.json()
-                logger.info(
-                    f"Successfully streamed cohort '{clean_name}' with {len(users)} contact(s) "
-                    f"to Sarvam Campaign '{target_campaign_id}': cohort_id={data.get('cohort_id')}"
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "stream_cohort_users",
+                    retry_attempt=attempt,
+                    http_status=res.status_code,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
                 )
                 return data
-        except httpx.RequestError as exc:
-            logger.error(f"Network error calling Sarvam Stream Cohort API: {exc}")
-            raise SarvamAPIError(f"Network error connecting to Sarvam API: {exc}")
+            except (httpx.ConnectError, OSError) as exc:
+                err_lower = str(exc).lower()
+                is_transient_connect = isinstance(exc, httpx.ConnectError) or (
+                    getattr(exc, "errno", None) == 11
+                    or "resource temporarily unavailable" in err_lower
+                    or "eagain" in err_lower
+                )
+                if is_transient_connect and attempt < max_retries:
+                    delay = self._compute_backoff(attempt)
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "stream_cohort_users",
+                        retry_attempt=attempt + 1,
+                        duration_ms=int((time.monotonic() - started_at) * 1000),
+                        reconciliation_outcome="retry_connect_error",
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "stream_cohort_users",
+                    retry_attempt=attempt,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                    reconciliation_outcome="connect_error_exhausted",
+                )
+                raise SarvamAPIError(f"Network error connecting to calling service: {exc}")
+            except httpx.RequestError as exc:
+                # Uncertain post-connect outcomes (ReadTimeout, ReadError, RemoteProtocolError, etc.)
+                # must NOT be blindly retried; escalate to find_cohort_by_name reconciliation.
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "stream_cohort_users",
+                    retry_attempt=attempt,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                    reconciliation_outcome="uncertain_request_error",
+                )
+                raise SarvamAPIError(f"Network error connecting to calling service: {exc}")
 
     async def find_cohort_by_name(
         self,
@@ -295,29 +397,64 @@ class SarvamService:
         campaign_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
         """
-        Queries campaign cohorts to reconcile whether a cohort with the given name
-        was accepted by Sarvam despite a client timeout or network drop.
+        Queries campaign cohorts with pagination to verify whether a cohort with the given
+        name was accepted by Sarvam. Raises SarvamAPIError if lookup fails or is incomplete,
+        and returns None only when a complete paginated lookup confirms absence.
         """
         target_campaign_id = campaign_id or self.campaign_id
         if not target_campaign_id:
-            return None
+            raise SarvamAPIError("Calling service campaign is not configured for cohort lookup.")
 
         clean_name = re.sub(r"[^\w\- ]", "_", cohort_name)[:50]
         url = f"{self.base_url}/api/scheduling/v1/orgs/{self.org_id}/workspaces/{self.workspace_id}/campaigns/{target_campaign_id}/cohorts"
+        headers = self._get_headers()
+        client = self._get_client()
 
-        try:
-            headers = self._get_headers()
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.get(url, headers=headers)
-                if res.status_code == 200:
-                    data = res.json()
-                    items = data.get("items", []) if isinstance(data, dict) else []
-                    for item in items:
-                        if item.get("name") == clean_name:
-                            return item
-        except Exception as exc:
-            logger.warning(f"Failed to reconcile cohort by name from Sarvam API: {exc}")
-        return None
+        offset = 0
+        limit = 100
+        max_pages = 20
+        transient_statuses = {429, 502, 503, 504}
+
+        for _page in range(max_pages):
+            res = None
+            last_exc: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    res = await client.get(url, headers=headers, params={"offset": offset, "limit": limit})
+                    if res.status_code in transient_statuses and attempt < 2:
+                        await asyncio.sleep(self._compute_backoff(attempt, res.headers.get("Retry-After") if hasattr(res, "headers") else None))
+                        continue
+                    break
+                except httpx.RequestError as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(self._compute_backoff(attempt))
+                        continue
+                    raise SarvamAPIError(f"Cohort lookup failed due to network error: {exc}") from exc
+
+            if res is None:
+                raise SarvamAPIError(f"Cohort lookup failed: {last_exc}")
+            if res.status_code != 200:
+                raise SarvamAPIError(f"Cohort lookup returned HTTP {res.status_code}")
+
+            data = res.json()
+            items = data.get("items", []) if isinstance(data, dict) else []
+            for item in items:
+                if item.get("name") == clean_name:
+                    return item
+
+            pagination = data.get("pagination", {}) if isinstance(data, dict) else {}
+            has_more = bool(pagination.get("more"))
+            next_offset = pagination.get("next_offset")
+            if has_more and next_offset is not None:
+                offset = int(next_offset)
+                continue
+            if not pagination and len(items) == limit:
+                offset += limit
+                continue
+            return None
+
+        raise SarvamAPIError("Cohort lookup exceeded pagination cap before completing.")
 
     async def get_cohort_status(
         self,
@@ -331,20 +468,20 @@ class SarvamService:
         """
         target_campaign_id = campaign_id or self.campaign_id
         if not target_campaign_id:
-            raise SarvamAPIError("No Sarvam Campaign ID configured for cohort status.")
+            raise SarvamAPIError("Calling service campaign is not configured for cohort status.")
 
         headers = self._get_headers()
         url = f"{self.base_url}/api/scheduling/v1/orgs/{self.org_id}/workspaces/{self.workspace_id}/campaigns/{target_campaign_id}/cohorts/{cohort_id}"
         params = {"file_type": file_type} if file_type else None
 
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                res = await client.get(url, headers=headers, params=params)
-                if res.status_code >= 400:
-                    raise SarvamAPIError(f"Sarvam Get Cohort API returned {res.status_code}: {res.text}")
-                return res.json()
+            client = self._get_client()
+            res = await client.get(url, headers=headers, params=params)
+            if res.status_code >= 400:
+                raise SarvamAPIError(f"Calling service cohort status returned {res.status_code}")
+            return res.json()
         except httpx.RequestError as exc:
-            raise SarvamAPIError(f"Network error polling Sarvam cohort status: {exc}")
+            raise SarvamAPIError(f"Network error polling calling service cohort status: {exc}")
 
     async def download_recording(
         self,
@@ -372,17 +509,17 @@ class SarvamService:
             headers["X-API-Key"] = token
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                res = await client.get(url, headers=headers)
-                if res.status_code == 200 and len(res.content) > 0:
-                    logger.info(f"Successfully downloaded audio recording for {clean_interaction_id} ({len(res.content)} bytes)")
-                    return res.content
-                else:
-                    logger.warning(
-                        f"Failed to download audio recording for {clean_interaction_id}: "
-                        f"Status {res.status_code}, Response: {res.text[:150]}"
-                    )
-                    return None
+            client = self._get_client()
+            res = await client.get(url, headers=headers)
+            if res.status_code == 200 and len(res.content) > 0:
+                logger.info(f"Successfully downloaded audio recording for {clean_interaction_id} ({len(res.content)} bytes)")
+                return res.content
+            else:
+                logger.warning(
+                    f"Failed to download audio recording for {clean_interaction_id}: "
+                    f"Status {res.status_code}, Response: {res.text[:150]}"
+                )
+                return None
         except Exception as exc:
             logger.error(f"Error fetching audio recording for {clean_interaction_id}: {exc}")
             return None
@@ -424,7 +561,7 @@ class SarvamService:
         """
         configured = (self.webhook_secret or "").strip()
         if not configured:
-            logger.warning("Webhook authentication failed: SARVAM_WEBHOOK_SECRET is not configured.")
+            logger.warning("Webhook authentication failed: webhook secret is not configured.")
             return False
 
         if not provided_secret or not isinstance(provided_secret, str):
@@ -453,40 +590,40 @@ class SarvamService:
         replay window violations (> tolerance_seconds in past or future), or signature mismatches.
         """
         if self.webhook_auth_mode != "signed":
-            logger.warning(f"Webhook authentication failed: Unsupported SARVAM_WEBHOOK_AUTH_MODE '{self.webhook_auth_mode}'.")
+            logger.warning(f"Webhook authentication failed: unsupported auth mode '{self.webhook_auth_mode}'.")
             return False
 
         configured_signing_secret = (self.signing_secret or "").strip()
         if not configured_signing_secret:
-            logger.warning("Webhook authentication failed: SARVAM_SIGNING_SECRET is not configured.")
+            logger.warning("Webhook authentication failed: signing secret is not configured.")
             return False
 
         if not isinstance(raw_body, (bytes, bytearray)):
-            logger.warning("Webhook authentication failed: Raw request body must be bytes.")
+            logger.warning("Webhook authentication failed: raw request body must be bytes.")
             return False
 
         if not timestamp or not isinstance(timestamp, str) or not timestamp.strip():
-            logger.warning("Webhook authentication failed: Missing or invalid Sarvam-Timestamp header.")
+            logger.warning("Webhook authentication failed: missing or invalid timestamp header.")
             return False
 
         try:
             ts_int = int(timestamp.strip())
         except ValueError:
-            logger.warning("Webhook authentication failed: Sarvam-Timestamp is not a valid integer.")
+            logger.warning("Webhook authentication failed: timestamp header is not a valid integer.")
             return False
 
         current_time = time.time() if now is None else float(now)
         if abs(current_time - ts_int) > tolerance_seconds:
-            logger.warning("Webhook authentication failed: Sarvam-Timestamp outside tolerance window.")
+            logger.warning("Webhook authentication failed: timestamp outside tolerance window.")
             return False
 
         if not signature or not isinstance(signature, str):
-            logger.warning("Webhook authentication failed: Missing or invalid Sarvam-Signature header.")
+            logger.warning("Webhook authentication failed: missing or invalid signature header.")
             return False
 
         sig_str = signature.strip()
         if not re.fullmatch(r"sha256=[0-9a-f]{64}", sig_str):
-            logger.warning("Webhook authentication failed: Malformed Sarvam-Signature format.")
+            logger.warning("Webhook authentication failed: malformed signature format.")
             return False
 
         message = f"{timestamp}.".encode("utf-8") + bytes(raw_body)
@@ -498,7 +635,7 @@ class SarvamService:
         expected_signature = f"sha256={expected_hex}"
 
         if not hmac.compare_digest(expected_signature, sig_str):
-            logger.warning("Webhook authentication failed: Sarvam-Signature mismatch.")
+            logger.warning("Webhook authentication failed: signature mismatch.")
             return False
 
         # Optional additional shared-secret check if SARVAM_WEBHOOK_SECRET is configured
@@ -515,7 +652,7 @@ class SarvamService:
         """
         configured_token = (self.webhook_token or "").strip()
         if not configured_token:
-            logger.warning("Webhook authentication failed: SARVAM_WEBHOOK_TOKEN is not configured.")
+            logger.warning("Webhook authentication failed: inline webhook token is not configured.")
             return False
 
         if not provided_token or not isinstance(provided_token, str) or not provided_token.strip():
@@ -545,30 +682,26 @@ class SarvamService:
         if token:
             headers["X-API-Key"] = token
 
+        client = self._get_client()
         for attempt in range(max_retries + 1):
             try:
-                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                    res = await client.get(url, headers=headers, params=params)
+                res = await client.get(url, headers=headers, params=params, timeout=timeout_seconds)
                 if res.status_code == 200:
                     return res.json()
                 if res.status_code == 429 or res.status_code >= 500:
                     if attempt < max_retries:
-                        retry_after = res.headers.get("Retry-After")
-                        try:
-                            delay = min(float(retry_after), 30.0) if retry_after else min(2.0 ** attempt, 16.0)
-                        except (TypeError, ValueError):
-                            delay = min(2.0 ** attempt, 16.0)
+                        delay = self._compute_backoff(attempt, res.headers.get("Retry-After") if hasattr(res, "headers") else None)
                         await asyncio.sleep(delay)
                         continue
-                    raise SarvamAPIError(f"Sarvam Analytics API rate-limited/failed ({res.status_code})")
+                    raise SarvamAPIError(f"Screening analytics rate-limited/failed ({res.status_code})")
                 if res.status_code == 404:
                     return None
-                raise SarvamAPIError(f"Sarvam Analytics API returned {res.status_code}")
+                raise SarvamAPIError(f"Screening analytics returned {res.status_code}")
             except httpx.RequestError as exc:
                 if attempt < max_retries:
-                    await asyncio.sleep(min(2.0 ** attempt, 16.0))
+                    await asyncio.sleep(self._compute_backoff(attempt))
                     continue
-                raise SarvamAPIError(f"Network error calling Sarvam Analytics API: {exc}")
+                raise SarvamAPIError(f"Network error refreshing screening analytics: {exc}")
         return None
 
     async def fetch_analytics_attempts(
@@ -650,7 +783,7 @@ class SarvamService:
                 return self.verify_webhook_secret(webhook_secret_header)
             return True
 
-        logger.warning(f"Webhook authentication failed: Unsupported SARVAM_WEBHOOK_AUTH_MODE '{self.webhook_auth_mode}'.")
+        logger.warning(f"Webhook authentication failed: unsupported auth mode '{self.webhook_auth_mode}'.")
         return False
 
     def verify_webhook_authenticity(

@@ -1,8 +1,9 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Header, Query, status, Response
+from fastapi.security import HTTPAuthorizationCredentials
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
-from app.dependencies.auth import AuthUser, get_current_user
+from app.dependencies.auth import AuthUser, bearer_scheme, get_current_user
 from app.config import settings
 from app.services.analytics_sync_service import analytics_sync_service
 from app.services.report_builder import render_report_pdf
@@ -14,6 +15,7 @@ _LOCAL_AUTH_FALLBACK_ID = "00000000-0000-0000-0000-000000000001"
 
 
 def require_screening_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     authorization: Optional[str] = Header(None),
     current_user: AuthUser = Depends(get_current_user),
 ) -> AuthUser:
@@ -21,15 +23,23 @@ def require_screening_user(
     Requires a real, non-empty Bearer JWT, valid tenant assignment (or developer),
     and screening-module access without modifying shared get_current_user.
     """
-    if not authorization or not authorization.startswith("Bearer ") or not authorization[7:].strip():
+    has_credentials = bool(
+        credentials and credentials.scheme.lower() == "bearer" and credentials.credentials.strip()
+    )
+    has_header = bool(
+        authorization and authorization.startswith("Bearer ") and authorization[7:].strip()
+    )
+    if not has_credentials and not has_header:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required: Bearer token missing",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     if current_user.id == _LOCAL_AUTH_FALLBACK_ID:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required: Valid user session required",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     if not current_user.tenant_id and not current_user.is_developer:
         raise HTTPException(
@@ -44,6 +54,18 @@ def require_screening_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: Screening module permission required",
+        )
+    return current_user
+
+
+def require_screening_admin(
+    current_user: AuthUser = Depends(require_screening_user),
+) -> AuthUser:
+    """Requires an authenticated administrator (or developer) for administrative sync/backfill."""
+    if not current_user.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Administrator privileges required for analytics sync",
         )
     return current_user
 
@@ -249,7 +271,7 @@ def download_application_report_pdf(
 @router.post("/analytics/sync")
 async def trigger_analytics_sync(
     request: AnalyticsSyncRequest,
-    current_user: AuthUser = Depends(require_screening_user),
+    current_user: AuthUser = Depends(require_screening_admin),
 ):
     """
     Manually triggers tenant-scoped Sarvam Analytics synchronization and report generation
@@ -279,7 +301,7 @@ async def trigger_analytics_sync(
 @router.post("/reports/backfill-webhooks")
 def backfill_reports_from_webhooks(
     force_regenerate: bool = False,
-    current_user: AuthUser = Depends(require_screening_user),
+    current_user: AuthUser = Depends(require_screening_admin),
 ):
     """
     Backfills screening reports directly from existing stored webhook/interaction
@@ -355,6 +377,36 @@ async def export_cohort_csv(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Either cohort_id or application_ids must be provided"
         )
+
+
+@router.get("/cohorts/stuck")
+async def get_stuck_cohorts_and_cycles(
+    stale_minutes: int = 10,
+    current_user: AuthUser = Depends(require_screening_admin),
+):
+    """
+    Read-only administrative visibility into stale QUEUED cycles,
+    RECONCILIATION_PENDING cycles, and failed dispatches.
+    """
+    return await screening_service.get_stuck_cycles_summary(
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        stale_minutes=max(1, min(stale_minutes, 1440)),
+    )
+
+
+@router.post("/cohorts/reconcile-pending")
+async def reconcile_pending_cohorts(
+    stale_minutes: int = 10,
+    current_user: AuthUser = Depends(require_screening_admin),
+):
+    """
+    Safely recovers stale QUEUED and RECONCILIATION_PENDING screening cycles
+    by checking whether the screening cohort was actually registered.
+    """
+    return await screening_service.reconcile_stale_cycles(
+        tenant_id=_resolve_screening_tenant_id(current_user),
+        stale_minutes=max(1, min(stale_minutes, 1440)),
+    )
 
 
 @router.post("/cohorts/{cohort_id}/cancel")
