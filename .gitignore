@@ -31,6 +31,7 @@ notes/*
 # Agent instructions
 AGENTS.md
 agent.md
+SKILLS.md
 
 # Python test files
 **/tests/*.py
