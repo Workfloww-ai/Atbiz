@@ -127,7 +127,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // Query assigned clients, modules & role permissions
         const [cRes, mRes, rpRes] = await Promise.all([
           supabase.from("user_client_assignments").select("client_id").eq("user_id", userId).eq("status", "active"),
-          supabase.from("user_module_assignments").select("module_id").eq("user_id", userId),
+          supabase.from("user_module_assignments").select("module_ids, module_id").eq("user_id", userId),
           prof.primary_role_id && resolvedTenantId
             ? supabase
                 .from("role_permissions")
@@ -151,7 +151,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           must_change_password: prof.must_change_password || false,
           assigned_client_ids: (cRes.data || []).map((r: any) => r.client_id),
           assigned_site_ids: [],
-          assigned_modules: (mRes.data || []).map((r: any) => r.module_id),
+          assigned_modules: Array.from(
+            new Set(
+              (mRes.data || []).flatMap((r: any) =>
+                Array.isArray(r.module_ids) && r.module_ids.length > 0
+                  ? r.module_ids
+                  : r.module_id
+                    ? [r.module_id]
+                    : []
+              )
+            )
+          ),
           permissions: (rpRes.data || []).map((r: any) => r.permission_id),
         };
         if (typeof window !== "undefined") {

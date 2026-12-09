@@ -7,6 +7,14 @@ import { useAuth } from "@/src/context/AuthContext";
 import AppHeader from "@/src/components/AppHeader";
 import OfferEmailSettingsModal from "@/src/components/OfferEmailSettingsModal";
 import {
+  AVAILABLE_MODULES,
+  getAllowedSubModulesForModule,
+  getDefaultSubModuleIdsForRole,
+  getSubModuleIdsForModules,
+  toggleModuleWithSubs,
+  toggleSubModuleWithParent,
+} from "@/src/lib/modules";
+import {
   Users,
   UserPlus,
   ShieldCheck,
@@ -46,22 +54,13 @@ interface TeamMember {
   created_at: string;
   assigned_clients?: { id: string; name: string }[];
   assigned_modules?: string[];
+  assigned_permissions?: string[] | null;
 }
 
 interface ClientOption {
   id: string;
   name: string;
 }
-
-const AVAILABLE_MODULES = [
-  { id: "resume_desk", name: "Resume Desk", desc: "Resume intake, search & digital filters" },
-  { id: "pipeline", name: "Pipeline", desc: "Recruitment stages & Kanban board" },
-  { id: "offers", name: "Offer Management", desc: "Offer templates, PDF generation & dispatch" },
-  { id: "attendance", name: "Attendance", desc: "Shift logs, biometrics & site muster" },
-  { id: "onboarding", name: "Onboarding", desc: "Offer acceptance & document verification" },
-  { id: "employees", name: "Employees", desc: "Active workforce & site allocations" },
-  { id: "mis", name: "MIS & Reports", desc: "Analytics & operational reporting" },
-];
 
 export default function TeamPage() {
   const router = useRouter();
@@ -107,7 +106,11 @@ export default function TeamPage() {
   const [roleName, setRoleName] = useState("Recruiter");
   const [selectedClients, setSelectedClients] = useState<string[]>([]);
   const [selectedModules, setSelectedModules] = useState<string[]>(["resume_desk", "pipeline"]);
+  const [selectedPermissions, setSelectedPermissions] = useState<string[]>(() =>
+    getSubModuleIdsForModules(["resume_desk", "pipeline"])
+  );
   const [selectedTenantId, setSelectedTenantId] = useState<string>("");
+  const [roleDefaults, setRoleDefaults] = useState<Record<string, string[]>>({});
   const [submittingInvite, setSubmittingInvite] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
@@ -138,6 +141,7 @@ export default function TeamPage() {
   const [editRoleName, setEditRoleName] = useState<string>("Team Member");
   const [editSelectedClients, setEditSelectedClients] = useState<string[]>([]);
   const [editSelectedModules, setEditSelectedModules] = useState<string[]>([]);
+  const [editSelectedPermissions, setEditSelectedPermissions] = useState<string[]>([]);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [editSuccess, setEditSuccess] = useState<string | null>(null);
@@ -183,6 +187,26 @@ export default function TeamPage() {
       }
     } catch (e) {
       console.error("Failed to fetch client list:", e);
+    }
+  };
+
+  // Fetch role permission defaults for Add User sub-module filtering
+  const fetchRoleDefaults = async (explicitTenantId?: string) => {
+    if (!session?.access_token) return;
+    try {
+      const targetTenant = explicitTenantId || selectedTenantId || "";
+      const qs = isDeveloper && targetTenant ? `?tenant_id=${encodeURIComponent(targetTenant)}` : "";
+      const res = await fetch(`/api/users/roles/defaults${qs}`, {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const map = data.role_permissions || {};
+        setRoleDefaults(map);
+        setSelectedPermissions(getDefaultSubModuleIdsForRole(selectedModules, accountTier, map));
+      }
+    } catch (e) {
+      console.warn("Failed to fetch role permission defaults:", e);
     }
   };
 
@@ -374,9 +398,16 @@ export default function TeamPage() {
     if (session?.access_token) {
       fetchMembers();
       fetchClients();
+      fetchRoleDefaults();
       if (isDeveloper) fetchTenants();
     }
   }, [session?.access_token, isDeveloper]);
+
+  useEffect(() => {
+    if (session?.access_token && isDeveloper && selectedTenantId) {
+      fetchRoleDefaults(selectedTenantId);
+    }
+  }, [selectedTenantId]);
 
   // Filtered members list
   const filteredMembers = useMemo(() => {
@@ -415,15 +446,27 @@ export default function TeamPage() {
     setEditAccountTier(m.account_tier || "tenant_user");
     setEditRoleName(m.role_name || "Team Member");
     setEditSelectedClients((m.assigned_clients || []).map((c) => c.id));
-    setEditSelectedModules(m.assigned_modules || []);
+    const mods = m.assigned_modules || [];
+    setEditSelectedModules(mods);
+    setEditSelectedPermissions(
+      Array.isArray(m.assigned_permissions)
+        ? m.assigned_permissions
+        : getSubModuleIdsForModules(mods)
+    );
     setEditError(null);
     setEditSuccess(null);
   };
 
   const toggleEditModule = (modId: string) => {
-    setEditSelectedModules((prev) =>
-      prev.includes(modId) ? prev.filter((id) => id !== modId) : [...prev, modId]
-    );
+    const next = toggleModuleWithSubs(modId, editSelectedModules, editSelectedPermissions);
+    setEditSelectedModules(next.modules);
+    setEditSelectedPermissions(next.permissions);
+  };
+
+  const toggleEditSubModule = (modId: string, subId: string) => {
+    const next = toggleSubModuleWithParent(modId, subId, editSelectedModules, editSelectedPermissions);
+    setEditSelectedModules(next.modules);
+    setEditSelectedPermissions(next.permissions);
   };
 
   const toggleEditClient = (cid: string) => {
@@ -451,6 +494,7 @@ export default function TeamPage() {
           role_name: editRoleName.trim() || "Team Member",
           client_ids: editSelectedClients,
           modules: editSelectedModules,
+          permissions: editSelectedPermissions,
         }),
       });
 
@@ -477,9 +521,15 @@ export default function TeamPage() {
 
   // Toggle helpers for Invite Form
   const toggleInviteModule = (modId: string) => {
-    setSelectedModules((prev) =>
-      prev.includes(modId) ? prev.filter((id) => id !== modId) : [...prev, modId]
-    );
+    const next = toggleModuleWithSubs(modId, selectedModules, selectedPermissions, accountTier, roleDefaults);
+    setSelectedModules(next.modules);
+    setSelectedPermissions(next.permissions);
+  };
+
+  const toggleInviteSubModule = (modId: string, subId: string) => {
+    const next = toggleSubModuleWithParent(modId, subId, selectedModules, selectedPermissions);
+    setSelectedModules(next.modules);
+    setSelectedPermissions(next.permissions);
   };
 
   const toggleInviteClient = (cid: string) => {
@@ -510,6 +560,7 @@ export default function TeamPage() {
           role_name: roleName.trim() || "Team Member",
           client_ids: selectedClients,
           modules: selectedModules,
+          permissions: selectedPermissions,
           target_tenant_id: isDeveloper ? selectedTenantId || null : null,
         }),
       });
@@ -1252,8 +1303,12 @@ export default function TeamPage() {
                         const tier = e.target.value;
                         setAccountTier(tier);
                         if (tier === "developer" || tier === "tenant_super_admin") {
-                          setSelectedModules(AVAILABLE_MODULES.map((m) => m.id));
+                          const allModIds = AVAILABLE_MODULES.map((m) => m.id);
+                          setSelectedModules(allModIds);
+                          setSelectedPermissions(getDefaultSubModuleIdsForRole(allModIds, tier, roleDefaults));
                           setSelectedClients(clients.map((c) => c.id));
+                        } else {
+                          setSelectedPermissions(getDefaultSubModuleIdsForRole(selectedModules, tier, roleDefaults));
                         }
                       }}
                       className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400"
@@ -1277,33 +1332,65 @@ export default function TeamPage() {
                   </div>
                 </div>
 
-                {/* Module Scopes */}
+                {/* Module & Sub-Module Scopes */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Assigned Workspace Modules
+                    Assigned Workspace Modules &amp; Sub-Modules
                   </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {AVAILABLE_MODULES.map((mod) => {
                       const isChecked = selectedModules.includes(mod.id);
                       return (
                         <div
                           key={mod.id}
-                          onClick={() => toggleInviteModule(mod.id)}
-                          className={`p-2.5 rounded-lg border text-xs cursor-pointer transition flex items-start gap-2.5 ${isChecked
+                          className={`p-2.5 rounded-lg border text-xs transition ${isChecked
                               ? "bg-slate-50 border-slate-900 text-slate-900"
                               : "border-slate-200 text-slate-600 hover:bg-slate-50/50"
                             }`}
                         >
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => { }}
-                            className="mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
-                          />
-                          <div>
-                            <div className="font-semibold">{mod.name}</div>
-                            <div className="text-[11px] text-slate-400">{mod.desc}</div>
+                          <div
+                            onClick={() => toggleInviteModule(mod.id)}
+                            className="flex items-start gap-2.5 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => { }}
+                              className="mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
+                            />
+                            <div>
+                              <div className="font-semibold">{mod.name}</div>
+                              <div className="text-[11px] text-slate-400">{mod.desc}</div>
+                            </div>
                           </div>
+                          {isChecked && (() => {
+                            const allowedSubs = getAllowedSubModulesForModule(mod, accountTier, roleDefaults);
+                            if (allowedSubs.length === 0) return null;
+                            return (
+                              <div className="mt-2 pt-2 border-t border-slate-200/80 pl-6 flex flex-wrap gap-1.5">
+                                {allowedSubs.map((sub) => {
+                                  const subChecked = selectedPermissions.includes(sub.id);
+                                  return (
+                                    <label
+                                      key={sub.id}
+                                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] cursor-pointer transition ${subChecked
+                                          ? "bg-white border-slate-800 text-slate-900 font-medium"
+                                          : "bg-white/60 border-slate-200 text-slate-500 hover:border-slate-300"
+                                        }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={subChecked}
+                                        onChange={() => toggleInviteSubModule(mod.id, sub.id)}
+                                        className="rounded border-slate-300 text-slate-900"
+                                      />
+                                      <span>{sub.label}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })}
@@ -1781,24 +1868,52 @@ export default function TeamPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Module Access</label>
-                <div className="grid grid-cols-2 gap-2">
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Module &amp; Sub-Module Access
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {AVAILABLE_MODULES.map((mod) => {
                     const isChecked = editSelectedModules.includes(mod.id);
                     return (
-                      <label
+                      <div
                         key={mod.id}
-                        className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs cursor-pointer transition ${isChecked ? "bg-slate-50 border-slate-900 font-semibold text-slate-900" : "border-slate-200 text-slate-600"
+                        className={`px-3 py-2 rounded-lg border text-xs transition ${isChecked ? "bg-slate-50 border-slate-900 text-slate-900" : "border-slate-200 text-slate-600"
                           }`}
                       >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => toggleEditModule(mod.id)}
-                          className="rounded border-slate-300 text-slate-900"
-                        />
-                        <span>{mod.name}</span>
-                      </label>
+                        <label className="flex items-center gap-2 cursor-pointer font-semibold">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleEditModule(mod.id)}
+                            className="rounded border-slate-300 text-slate-900"
+                          />
+                          <span>{mod.name}</span>
+                        </label>
+                        {isChecked && mod.subModules.length > 0 && (
+                          <div className="mt-2 pt-1.5 border-t border-slate-200/80 pl-5 flex flex-wrap gap-1.5">
+                            {mod.subModules.map((sub) => {
+                              const subChecked = editSelectedPermissions.includes(sub.id);
+                              return (
+                                <label
+                                  key={sub.id}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] cursor-pointer ${subChecked
+                                      ? "bg-white border-slate-800 text-slate-900 font-medium"
+                                      : "bg-white/60 border-slate-200 text-slate-500"
+                                    }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={subChecked}
+                                    onChange={() => toggleEditSubModule(mod.id, sub.id)}
+                                    className="rounded border-slate-300 text-slate-900"
+                                  />
+                                  <span>{sub.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>

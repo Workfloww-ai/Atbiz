@@ -261,35 +261,50 @@ def _fetch_auth_context_sync(
         s_resp = supabase.table("user_site_assignments").select("site_id").eq("user_id", user_id).eq("status", "active").execute()
         site_ids = [r["site_id"] for r in (s_resp.data or [])]
 
-        m_resp = supabase.table("user_module_assignments").select("module_id").eq("user_id", user_id).execute()
-        modules = [r["module_id"] for r in (m_resp.data or [])]
+        user_custom_permissions: Optional[List[str]] = None
+        m_resp = supabase.table("user_module_assignments").select("module_ids, module_id, permission_ids").eq("user_id", user_id).execute()
+        for r in m_resp.data or []:
+            raw_mods = r.get("module_ids")
+            if isinstance(raw_mods, list) and raw_mods:
+                for mid in raw_mods:
+                    if mid and mid not in modules:
+                        modules.append(mid)
+            elif r.get("module_id"):
+                mid = r["module_id"]
+                if mid not in modules:
+                    modules.append(mid)
+            if r.get("permission_ids") is not None and isinstance(r.get("permission_ids"), list):
+                user_custom_permissions = [p for p in r["permission_ids"] if p]
 
-        if not primary_role_id and tenant_id:
-            expected_role_name = "Tenant Admin" if tier == "tenant_admin" else "User"
-            r_resp = (
-                supabase.table("roles")
-                .select("id")
-                .eq("tenant_id", tenant_id)
-                .eq("name", expected_role_name)
-                .limit(1)
-                .execute()
-            )
-            if r_resp.data:
-                primary_role_id = r_resp.data[0].get("id")
+        if user_custom_permissions is not None:
+            permissions = user_custom_permissions
+        else:
+            if not primary_role_id and tenant_id:
+                expected_role_name = "Tenant Admin" if tier == "tenant_admin" else "User"
+                r_resp = (
+                    supabase.table("roles")
+                    .select("id")
+                    .eq("tenant_id", tenant_id)
+                    .eq("name", expected_role_name)
+                    .limit(1)
+                    .execute()
+                )
+                if r_resp.data:
+                    primary_role_id = r_resp.data[0].get("id")
 
-        if primary_role_id and tenant_id:
-            rp_resp = (
-                supabase.table("role_permissions")
-                .select("permission_id")
-                .eq("tenant_id", tenant_id)
-                .eq("role_id", primary_role_id)
-                .execute()
-            )
-            permissions = [
-                r["permission_id"]
-                for r in (rp_resp.data or [])
-                if r.get("permission_id")
-            ]
+            if primary_role_id and tenant_id:
+                rp_resp = (
+                    supabase.table("role_permissions")
+                    .select("permission_id")
+                    .eq("tenant_id", tenant_id)
+                    .eq("role_id", primary_role_id)
+                    .execute()
+                )
+                permissions = [
+                    r["permission_id"]
+                    for r in (rp_resp.data or [])
+                    if r.get("permission_id")
+                ]
 
     return {
         "id": user_id,

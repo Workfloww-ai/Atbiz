@@ -139,6 +139,7 @@ class InviteUserRequest(BaseModel):
     client_ids: List[str] = []
     site_ids: List[str] = []
     modules: List[str] = ["resume_desk"]
+    permissions: Optional[List[str]] = None
     target_tenant_id: Optional[str] = None
 
 
@@ -157,6 +158,7 @@ class UpdateUserPermissionsRequest(BaseModel):
     client_ids: Optional[List[str]] = None
     site_ids: Optional[List[str]] = None
     modules: Optional[List[str]] = None
+    permissions: Optional[List[str]] = None
 
 
 class CreateTenantRequest(BaseModel):
@@ -217,6 +219,7 @@ def list_tenant_users(
     user_ids = [p["id"] for p in profiles]
     client_assigns = {}
     module_assigns = {}
+    permission_assigns = {}
 
     if user_ids:
         # Fetch client assignments
@@ -228,13 +231,23 @@ def list_tenant_users(
             cname = (r.get("clients") or {}).get("name") or r["client_id"]
             client_assigns.setdefault(uid, []).append({"id": r["client_id"], "name": cname})
 
-        # Fetch module assignments
+        # Fetch module & sub-module permission assignments (single JSONB row per user, with legacy module_id fallback)
         ma_data = supabase.table("user_module_assignments").select(
-            "user_id, module_id"
+            "user_id, module_ids, module_id, permission_ids"
         ).in_("user_id", user_ids).execute().data or []
         for r in ma_data:
             uid = r["user_id"]
-            module_assigns.setdefault(uid, []).append(r["module_id"])
+            raw_mods = r.get("module_ids")
+            if isinstance(raw_mods, list) and raw_mods:
+                for mid in raw_mods:
+                    if mid and mid not in module_assigns.get(uid, []):
+                        module_assigns.setdefault(uid, []).append(mid)
+            elif r.get("module_id"):
+                mid = r["module_id"]
+                if mid not in module_assigns.get(uid, []):
+                    module_assigns.setdefault(uid, []).append(mid)
+            if isinstance(r.get("permission_ids"), list):
+                permission_assigns[uid] = [p for p in r["permission_ids"] if p]
 
     for p in profiles:
         uid = p["id"]
@@ -246,6 +259,7 @@ def list_tenant_users(
         p["tenant_name"] = tenant_obj.get("name") or None
         p["assigned_clients"] = client_assigns.get(uid, [])
         p["assigned_modules"] = module_assigns.get(uid, [])
+        p["assigned_permissions"] = permission_assigns.get(uid)
 
     return {
         "status": "success",
@@ -397,20 +411,26 @@ def invite_user(
             except Exception as e:
                 print(f"Warning: Failed to insert site assignments: {e}")
 
-    # 6. Save Module Assignments
-    if req.modules:
-        module_records = [
-            {
-                "tenant_id": target_tenant_id,
-                "user_id": new_user_id,
-                "module_id": mid,
-                "assigned_by": user.id
-            }
-            for mid in req.modules
-        ]
+    # 6. Save Module & Sub-Module Assignments (single JSONB row per user)
+    if req.modules is not None or req.permissions is not None:
+        clean_modules = list(dict.fromkeys(mid.strip() for mid in (req.modules or []) if mid and mid.strip()))
+        clean_permissions = (
+            list(dict.fromkeys(pid.strip() for pid in req.permissions if pid and pid.strip()))
+            if req.permissions is not None
+            else None
+        )
+        row_payload: Dict[str, Any] = {
+            "tenant_id": target_tenant_id,
+            "user_id": new_user_id,
+            "module_ids": clean_modules,
+            "assigned_by": user.id,
+        }
+        if clean_permissions is not None:
+            row_payload["permission_ids"] = clean_permissions
         try:
             supabase.table("user_module_assignments").upsert(
-                module_records, on_conflict="tenant_id, user_id, module_id"
+                row_payload,
+                on_conflict="tenant_id, user_id",
             ).execute()
         except Exception as e:
             print(f"Warning: Failed to insert module assignments: {e}")
@@ -824,29 +844,28 @@ def update_user_permissions(
     if profile_updates:
         supabase.table("profiles").update(profile_updates).eq("id", target_user_id).execute()
 
-    # 3. Update Module Assignments
-    if req.modules is not None:
+    # 3. Update Module & Sub-Module Assignments (single JSONB row per user)
+    if req.modules is not None or req.permissions is not None:
+        row_payload: Dict[str, Any] = {
+            "tenant_id": target_tenant_id,
+            "user_id": target_user_id,
+            "assigned_by": user.id,
+        }
+        if req.modules is not None:
+            row_payload["module_ids"] = list(
+                dict.fromkeys(mid.strip() for mid in req.modules if mid and mid.strip())
+            )
+        if req.permissions is not None:
+            row_payload["permission_ids"] = list(
+                dict.fromkeys(pid.strip() for pid in req.permissions if pid and pid.strip())
+            )
         try:
-            supabase.table("user_module_assignments").delete().eq("user_id", target_user_id).execute()
+            supabase.table("user_module_assignments").upsert(
+                row_payload,
+                on_conflict="tenant_id, user_id",
+            ).execute()
         except Exception as e:
-            print(f"Warning deleting old module assignments: {e}")
-
-        if req.modules:
-            module_records = [
-                {
-                    "tenant_id": target_tenant_id,
-                    "user_id": target_user_id,
-                    "module_id": mid,
-                    "assigned_by": user.id
-                }
-                for mid in req.modules
-            ]
-            try:
-                supabase.table("user_module_assignments").upsert(
-                    module_records, on_conflict="tenant_id, user_id, module_id"
-                ).execute()
-            except Exception as e:
-                print(f"Warning inserting updated module assignments: {e}")
+            print(f"Warning updating module assignments: {e}")
 
     # 4. Update Client Assignments
     if req.client_ids is not None:
@@ -907,6 +926,7 @@ def update_user_permissions(
         "message": f"Permissions updated successfully for user {target_user_id}",
         "user_id": target_user_id,
         "modules": req.modules,
+        "permissions": req.permissions,
         "client_ids": req.client_ids,
         "site_ids": req.site_ids,
         "account_tier": req.account_tier,
@@ -917,6 +937,60 @@ def update_user_permissions(
 class UpdateRolePermissionsRequest(BaseModel):
     permission_ids: List[str]
     tenant_id: Optional[str] = None
+
+
+@router.get("/roles/defaults")
+def get_tenant_role_permission_defaults(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
+):
+    """
+    Returns permission_ids grouped by account_tier ('tenant_user', 'tenant_admin',
+    'tenant_super_admin') for the active tenant so the Add User form only shows
+    sub-modules allowed by the selected role.
+    """
+    target_tenant_id = resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    roles_res = (
+        supabase.table("roles")
+        .select("id, name")
+        .eq("tenant_id", target_tenant_id)
+        .execute()
+    )
+    role_id_to_tier: Dict[str, str] = {}
+    name_to_tier = {
+        "Tenant Super Admin": "tenant_super_admin",
+        "Tenant Admin": "tenant_admin",
+        "User": "tenant_user",
+    }
+    for r in roles_res.data or []:
+        tier = name_to_tier.get(r.get("name", ""))
+        if tier and r.get("id"):
+            role_id_to_tier[r["id"]] = tier
+
+    rp_res = (
+        supabase.table("role_permissions")
+        .select("role_id, permission_id")
+        .eq("tenant_id", target_tenant_id)
+        .execute()
+    )
+    grouped: Dict[str, List[str]] = {
+        "tenant_user": [],
+        "tenant_admin": [],
+        "tenant_super_admin": [],
+    }
+    for row in rp_res.data or []:
+        tier = role_id_to_tier.get(row.get("role_id", ""))
+        pid = row.get("permission_id")
+        if tier and pid and pid not in grouped[tier]:
+            grouped[tier].append(pid)
+
+    return {
+        "status": "success",
+        "tenant_id": target_tenant_id,
+        "role_permissions": grouped,
+    }
 
 
 @router.get("/roles/permissions")
