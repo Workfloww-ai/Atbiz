@@ -146,8 +146,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (cached) setProfile(JSON.parse(cached));
     } catch {}
 
-    // 1. Check existing session
-    supabase.auth.getSession().then(async ({ data: { session } }) => {
+    // 1. Handle recovery token_hash in URL (from Resend password reset link), then check session
+    const initAuth = async () => {
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        const tokenHash = params.get("token_hash");
+        const linkType = params.get("type");
+        if (tokenHash && linkType === "recovery") {
+          const { data, error } = await supabase.auth.verifyOtp({
+            token_hash: tokenHash,
+            type: "recovery",
+          });
+          if (!error && data?.session) {
+            setIsPasswordRecovery(true);
+          }
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+      }
+
+      const { data: { session } } = await supabase.auth.getSession();
       setSession(session);
       setUser(session?.user ?? null);
       if (session?.user) {
@@ -160,7 +177,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (p) setProfile(p);
       }
       setLoading(false);
-    });
+    };
+    initAuth();
 
     // 2. Listen for auth changes
     const {

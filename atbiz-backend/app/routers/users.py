@@ -1,6 +1,7 @@
 import base64
 import secrets
 import string
+import urllib.parse
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, status, Body, UploadFile, File
 from typing import Optional, List, Dict, Any
@@ -81,6 +82,10 @@ class InviteUserRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     new_password: str
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
 
 
 class UpdateUserPermissionsRequest(BaseModel):
@@ -415,6 +420,77 @@ def change_user_password(
     return {
         "status": "success",
         "message": "Password changed successfully. Your account is now fully active."
+    }
+
+
+@router.post("/forgot-password")
+def forgot_password(req: ForgotPasswordRequest):
+    """
+    Generates a Supabase recovery token via Admin API and sends the reset link
+    using the platform's Resend email service (settings.RESEND_FROM_EMAIL + settings.FRONTEND_URL)
+    instead of Supabase Auth's built-in mailer.
+    """
+    target_email = (req.email or "").strip().lower()
+    if not target_email or "@" not in target_email or "\r" in target_email or "\n" in target_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a valid work email address.",
+        )
+
+    frontend_url = (settings.FRONTEND_URL or "https://sparq.workfloww.ai").strip().rstrip("/")
+    supabase = get_supabase()
+
+    try:
+        link_res = supabase.auth.admin.generate_link(
+            {
+                "type": "recovery",
+                "email": target_email,
+                "options": {"redirect_to": f"{frontend_url}/login"},
+            }
+        )
+    except Exception as e:
+        print(f"Password reset link generation skipped/failed for {target_email}: {e}")
+        return {
+            "status": "success",
+            "message": "If an account exists for that email, a password reset link has been sent.",
+        }
+
+    props = getattr(link_res, "properties", None)
+    hashed_token = getattr(props, "hashed_token", None) if props else None
+    action_link = getattr(props, "action_link", None) if props else None
+
+    if hashed_token:
+        reset_url = f"{frontend_url}/login?token_hash={urllib.parse.quote(hashed_token)}&type=recovery"
+    elif action_link:
+        reset_url = action_link
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate password reset link.",
+        )
+
+    full_name: Optional[str] = None
+    try:
+        prof = supabase.table("profiles").select("full_name").eq("email", target_email).limit(1).execute()
+        if prof.data:
+            full_name = prof.data[0].get("full_name")
+    except Exception:
+        pass
+
+    sent = EmailService.send_password_reset_email(
+        to_email=target_email,
+        reset_url=reset_url,
+        full_name=full_name,
+    )
+    if not sent:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to send password reset email. Please try again.",
+        )
+
+    return {
+        "status": "success",
+        "message": "If an account exists for that email, a password reset link has been sent.",
     }
 
 

@@ -131,6 +131,75 @@ class EmailService:
         return True
 
     @staticmethod
+    def send_password_reset_email(
+        to_email: str,
+        reset_url: str,
+        full_name: Optional[str] = None,
+    ) -> bool:
+        safe_name = html.escape((full_name or "").strip() or "there")
+        safe_url = html.escape(reset_url, quote=True)
+        subject = "Reset your sparq password"
+
+        html_content = f"""
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
+            <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
+                <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">sparq</h2>
+                <p style="color: #64748b; margin: 4px 0 0 0; font-size: 13px;">Enterprise Recruitment &amp; Operations Platform</p>
+            </div>
+            <p style="color: #334155; font-size: 15px;">Hello <strong>{safe_name}</strong>,</p>
+            <p style="color: #334155; font-size: 14px; line-height: 1.5;">
+                We received a request to reset the password for your <strong>sparq</strong> account.
+                Click the button below to choose a new password:
+            </p>
+            <div style="margin: 24px 0;">
+                <a href="{safe_url}" style="background-color: #0f172a; color: #ffffff; padding: 10px 20px; text-decoration: none; border-radius: 6px; font-size: 14px; font-weight: 600; display: inline-block;">
+                    Reset Password &rarr;
+                </a>
+            </div>
+            <p style="font-size: 12px; color: #64748b; line-height: 1.5;">
+                If you didn&apos;t request a password reset, you can safely ignore this email.
+            </p>
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+            <p style="font-size: 11px; color: #94a3b8; margin: 0;">
+                Powered by Workfloww.ai. This is an automated system notification.
+            </p>
+        </div>
+        """
+
+        if settings.RESEND_API_KEY:
+            try:
+                res = httpx.post(
+                    "https://api.resend.com/emails",
+                    headers={
+                        "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "from": settings.RESEND_FROM_EMAIL,
+                        "to": [to_email],
+                        "subject": subject,
+                        "html": html_content,
+                    },
+                    timeout=10.0,
+                )
+                if res.status_code in (200, 201):
+                    print(f"✅ Password reset email sent via Resend to: {to_email}")
+                    return True
+                else:
+                    print(f"❌ Resend API error ({res.status_code}): {res.text}")
+                    return False
+            except Exception as e:
+                print(f"❌ Failed to dispatch password reset email via Resend: {e}")
+                return False
+
+        print("\n" + "=" * 65)
+        print("📧 [SPARQ PASSWORD RESET - DEVELOPMENT MODE]")
+        print(f"To:        {to_email}")
+        print(f"Reset URL: {reset_url}")
+        print("=" * 65 + "\n")
+        return True
+
+    @staticmethod
     def _format_sender(from_email: str, from_name: Optional[str] = None) -> str:
         clean_email = (from_email or "").strip()
         clean_name = (from_name or "").strip()
