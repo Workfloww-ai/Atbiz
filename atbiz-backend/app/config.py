@@ -23,6 +23,7 @@ class Settings:
     GOOGLE_DRIVE_ROOT_FOLDER_ID = os.getenv("GOOGLE_DRIVE_ROOT_FOLDER_ID", "")
     TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
     OFFER_GMAIL_TOKEN_FILE = os.getenv("OFFER_GMAIL_TOKEN_FILE", os.path.join(BASE_DIR, "token_offer_gmail.json"))
+    GMAIL_DELEGATION_TENANT_MAP = os.getenv("GMAIL_DELEGATION_TENANT_MAP", "")
     OAUTH_CLIENT_FILE = os.path.join(BASE_DIR, "credentials.json")
     MAX_RESUME_SIZE_MB = int(os.getenv("MAX_RESUME_SIZE_MB", "15"))
 

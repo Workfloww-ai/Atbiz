@@ -38,25 +38,13 @@ ALTER TABLE public.offer_email_logs
 CREATE INDEX IF NOT EXISTS idx_offer_email_settings_tenant_active
     ON public.offer_email_settings(tenant_id, is_active);
 
--- Restrict offer_email_settings to developers and tenant admins only (contains SMTP config)
+-- Restrict offer_email_settings to backend service_role only (contains raw SMTP passwords and OAuth tokens)
 ALTER TABLE public.offer_email_settings ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS offer_email_settings_select_policy ON public.offer_email_settings;
-CREATE POLICY offer_email_settings_select_policy ON public.offer_email_settings
-FOR SELECT USING (
-    public.is_developer()
-    OR (tenant_id = public.get_current_tenant_id() AND public.is_tenant_admin())
-);
-
 DROP POLICY IF EXISTS offer_email_settings_write_policy ON public.offer_email_settings;
-CREATE POLICY offer_email_settings_write_policy ON public.offer_email_settings
-FOR ALL USING (
-    public.is_developer()
-    OR (tenant_id = public.get_current_tenant_id() AND public.is_tenant_admin())
-)
-WITH CHECK (
-    public.is_developer()
-    OR (tenant_id = public.get_current_tenant_id() AND public.is_tenant_admin())
-);
+
+REVOKE ALL ON public.offer_email_settings FROM PUBLIC, anon, authenticated;
+GRANT ALL ON public.offer_email_settings TO service_role;
 
 COMMIT;

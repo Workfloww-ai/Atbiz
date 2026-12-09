@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
@@ -427,6 +427,17 @@ export default function OffersPage() {
 
   // Offer Detail Drawer / Modal
   const [activeOfferId, setActiveOfferId] = useState<string | null>(null);
+  const activeOfferIdRef = useRef<string | null>(null);
+  const copyVerifyAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    activeOfferIdRef.current = activeOfferId;
+    if (copyVerifyAbortRef.current) {
+      copyVerifyAbortRef.current.abort();
+      copyVerifyAbortRef.current = null;
+    }
+    setCcVerifying(false);
+    setBccVerifying(false);
+  }, [activeOfferId]);
   const [activeOffer, setActiveOffer] = useState<OfferRecord | null>(null);
   const [activeDocs, setActiveDocs] = useState<OfferDocumentItem[]>([]);
   const [activeStatusHistory, setActiveStatusHistory] = useState<OfferStatusHistoryItem[]>([]);
@@ -912,14 +923,25 @@ export default function OffersPage() {
       return;
     }
 
+    const requestOfferId = activeOfferId;
+    if (!requestOfferId) return;
+
+    if (copyVerifyAbortRef.current) {
+      copyVerifyAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    copyVerifyAbortRef.current = controller;
+
     setVerifying(true);
     try {
       const res = await fetch("/api/offers/verify-email", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ email: raw }),
+        signal: controller.signal,
       });
       const data = await res.json();
+      if (activeOfferIdRef.current !== requestOfferId) return;
       if (!res.ok) {
         setError(data.detail || "Could not verify email address.");
         return;
@@ -928,12 +950,24 @@ export default function OffersPage() {
         setError(data.reason || "Email address does not exist or is invalid.");
         return;
       }
-      setList([...list, { email: data.email || raw, exists: data.exists ?? null }]);
+      const verifiedEmail = data.email || raw;
+      setList((prev) =>
+        prev.some((item) => item.email === verifiedEmail)
+          ? prev
+          : [...prev, { email: verifiedEmail, exists: data.exists ?? null }]
+      );
       setInput("");
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (activeOfferIdRef.current !== requestOfferId) return;
       setError("Failed to verify email address. Please try again.");
     } finally {
-      setVerifying(false);
+      if (copyVerifyAbortRef.current === controller) {
+        copyVerifyAbortRef.current = null;
+      }
+      if (activeOfferIdRef.current === requestOfferId) {
+        setVerifying(false);
+      }
     }
   };
 

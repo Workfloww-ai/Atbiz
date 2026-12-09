@@ -1,8 +1,10 @@
 import base64
 import html
+import ipaddress
 import json
 import os
 import smtplib
+import socket
 import ssl
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
@@ -137,6 +139,82 @@ class EmailService:
         return clean_email
 
     @staticmethod
+    def _validate_single_line_header(value: str, field_name: str) -> str:
+        if "\r" in value or "\n" in value:
+            raise ValueError(f"Invalid {field_name}: header must not contain newlines.")
+        return value
+
+    @staticmethod
+    def _is_disallowed_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+        return (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+
+    @staticmethod
+    def _validate_smtp_destination(smtp_host: str, smtp_port: int) -> Optional[str]:
+        host = (smtp_host or "").strip().lower().rstrip(".")
+        if not host:
+            return "Offer email settings missing smtp_host."
+        if smtp_port <= 0 or smtp_port > 65535:
+            return "Invalid SMTP port."
+        if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+            return f"SMTP host '{smtp_host}' is not allowed."
+
+        try:
+            ip_literal = ipaddress.ip_address(host)
+            if EmailService._is_disallowed_ip(ip_literal):
+                return f"SMTP host '{smtp_host}' resolves to a restricted network address."
+            return None
+        except ValueError:
+            pass
+
+        try:
+            addr_info = socket.getaddrinfo(host, smtp_port, type=socket.SOCK_STREAM)
+            for _, _, _, _, sockaddr in addr_info:
+                ip_str = sockaddr[0].split("%", 1)[0]
+                ip_obj = ipaddress.ip_address(ip_str)
+                if EmailService._is_disallowed_ip(ip_obj):
+                    return f"SMTP host '{smtp_host}' resolves to a restricted network address."
+        except socket.gaierror:
+            pass
+        return None
+
+    @staticmethod
+    def _is_gmail_sender_authorized(from_email: str, email_config: Dict[str, Any]) -> bool:
+        tenant_id = str(email_config.get("tenant_id") or "").strip()
+        raw_map = (getattr(settings, "GMAIL_DELEGATION_TENANT_MAP", "") or "").strip()
+        if raw_map:
+            try:
+                tenant_map = json.loads(raw_map)
+            except json.JSONDecodeError:
+                return False
+            allowed = tenant_map.get(tenant_id, [])
+            if isinstance(allowed, str):
+                allowed = [allowed]
+            norm_email = from_email.strip().lower()
+            for entry in allowed:
+                rule = str(entry).strip().lower()
+                if not rule:
+                    continue
+                if rule.startswith("@") and norm_email.endswith(rule):
+                    return True
+                if norm_email == rule:
+                    return True
+            return False
+
+        # Without an explicit delegation map, prevent non-default tenants from using
+        # the deployment-wide service account / shared OAuth token to impersonate arbitrary mailboxes.
+        if tenant_id and tenant_id != settings.DEFAULT_TENANT_ID:
+            allowed_default = (getattr(settings, "OFFER_FROM_EMAIL", "") or "").strip().lower()
+            return bool(allowed_default and from_email.strip().lower() == allowed_default)
+        return True
+
+    @staticmethod
     def _build_offer_mime_message(
         *,
         from_email: str,
@@ -150,6 +228,18 @@ class EmailService:
         cc_emails: Optional[List[str]] = None,
         bcc_emails: Optional[List[str]] = None,
     ) -> Tuple[EmailMessage, str]:
+        EmailService._validate_single_line_header(from_email, "from_email")
+        if from_name:
+            EmailService._validate_single_line_header(from_name, "from_name")
+        EmailService._validate_single_line_header(to_email, "to_email")
+        EmailService._validate_single_line_header(subject, "subject")
+        if reply_to:
+            EmailService._validate_single_line_header(reply_to, "reply_to")
+        for addr in (cc_emails or []):
+            EmailService._validate_single_line_header(addr, "cc")
+        for addr in (bcc_emails or []):
+            EmailService._validate_single_line_header(addr, "bcc")
+
         msg = EmailMessage()
         msg_id = make_msgid(domain=from_email.split("@", 1)[1])
         msg["Subject"] = subject
@@ -200,6 +290,10 @@ class EmailService:
                     scopes=GMAIL_SEND_SCOPES,
                 )
             elif os.path.exists(settings.OFFER_GMAIL_TOKEN_FILE):
+                if not EmailService._is_gmail_sender_authorized(from_email, email_config):
+                    raise RuntimeError(
+                        f"Sender '{from_email}' is not authorized for shared Google OAuth credentials."
+                    )
                 creds = Credentials.from_authorized_user_file(settings.OFFER_GMAIL_TOKEN_FILE, GMAIL_SEND_SCOPES)
 
             if not creds:
@@ -224,6 +318,10 @@ class EmailService:
                 raise RuntimeError(
                     "Google Service Account credentials not found for Gmail API "
                     "(set GOOGLE_SERVICE_ACCOUNT_JSON or place service_account.json)."
+                )
+            if not EmailService._is_gmail_sender_authorized(from_email, email_config):
+                raise RuntimeError(
+                    f"Sender '{from_email}' is not authorized for Google Workspace service-account delegation."
                 )
             creds = base_creds.with_subject(from_email)
 
@@ -256,21 +354,20 @@ class EmailService:
                 "error": "Offer email settings missing a valid from_email.",
             }
 
-        msg, _ = EmailService._build_offer_mime_message(
-            from_email=from_email,
-            from_name=from_name,
-            to_email=to_email,
-            reply_to=reply_to,
-            subject=subject,
-            html_content=html_content,
-            pdf_bytes=pdf_bytes,
-            pdf_filename=pdf_filename,
-            cc_emails=cc_emails,
-            bcc_emails=bcc_emails,
-        )
-        raw_message = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
-
         try:
+            msg, _ = EmailService._build_offer_mime_message(
+                from_email=from_email,
+                from_name=from_name,
+                to_email=to_email,
+                reply_to=reply_to,
+                subject=subject,
+                html_content=html_content,
+                pdf_bytes=pdf_bytes,
+                pdf_filename=pdf_filename,
+                cc_emails=cc_emails,
+                bcc_emails=bcc_emails,
+            )
+            raw_message = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
             gmail = EmailService._build_gmail_service(from_email, email_config)
             sent = gmail.users().messages().send(userId="me", body={"raw": raw_message}).execute()
             gmail_msg_id = sent.get("id")
@@ -315,7 +412,7 @@ class EmailService:
         smtp_host = (email_config.get("smtp_host") or "").strip()
         smtp_port = int(email_config.get("smtp_port") or 587)
         smtp_username = (email_config.get("smtp_username") or from_email).strip()
-        smtp_password = email_config.get("smtp_password") or settings.OFFER_SMTP_PASSWORD or ""
+        smtp_password = (email_config.get("smtp_password") or "").strip()
         use_ssl = bool(email_config.get("smtp_use_ssl", False))
         use_tls = bool(email_config.get("smtp_use_tls", True))
 
@@ -330,7 +427,8 @@ class EmailService:
                 "error": "Offer email settings missing a valid from_email.",
             }
 
-        if not smtp_host:
+        dest_error = EmailService._validate_smtp_destination(smtp_host, smtp_port)
+        if dest_error:
             return {
                 "success": False,
                 "delivery_status": "failed",
@@ -338,7 +436,18 @@ class EmailService:
                 "from_email": from_email,
                 "provider_message_id": None,
                 "subject": subject,
-                "error": "Offer email settings missing smtp_host.",
+                "error": dest_error,
+            }
+
+        if not use_ssl and not use_tls:
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "smtp",
+                "from_email": from_email,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": "SMTP requires either SSL or TLS (STARTTLS) to be enabled.",
             }
 
         if smtp_username and not smtp_password:
@@ -349,23 +458,22 @@ class EmailService:
                 "from_email": from_email,
                 "provider_message_id": None,
                 "subject": subject,
-                "error": "SMTP password is not configured (set smtp_password in DB or OFFER_SMTP_PASSWORD in .env).",
+                "error": "SMTP password is not configured for this tenant.",
             }
 
-        msg, msg_id = EmailService._build_offer_mime_message(
-            from_email=from_email,
-            from_name=from_name,
-            to_email=to_email,
-            reply_to=reply_to,
-            subject=subject,
-            html_content=html_content,
-            pdf_bytes=pdf_bytes,
-            pdf_filename=pdf_filename,
-            cc_emails=cc_emails,
-            bcc_emails=bcc_emails,
-        )
-
         try:
+            msg, msg_id = EmailService._build_offer_mime_message(
+                from_email=from_email,
+                from_name=from_name,
+                to_email=to_email,
+                reply_to=reply_to,
+                subject=subject,
+                html_content=html_content,
+                pdf_bytes=pdf_bytes,
+                pdf_filename=pdf_filename,
+                cc_emails=cc_emails,
+                bcc_emails=bcc_emails,
+            )
             ssl_ctx = ssl.create_default_context()
             if use_ssl:
                 with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15, context=ssl_ctx) as server:

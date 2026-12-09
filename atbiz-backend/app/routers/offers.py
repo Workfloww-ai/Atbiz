@@ -503,8 +503,17 @@ def _fetch_active_offer_email_config(supabase, tenant_id: str) -> Optional[Dict[
             .execute()
         )
         return res.data[0] if res.data else None
-    except Exception:
-        return None
+    except Exception as exc:
+        err_text = str(exc).lower()
+        if "pgrst205" in err_text or (
+            "offer_email_settings" in err_text
+            and ("does not exist" in err_text or "not find the table" in err_text)
+        ):
+            return None
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to load offer email settings; please retry.",
+        ) from exc
 
 
 def _sanitize_email_settings(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -515,7 +524,7 @@ def _sanitize_email_settings(row: Optional[Dict[str, Any]]) -> Optional[Dict[str
         for k, v in row.items()
         if k not in ("smtp_password", "google_oauth_refresh_token")
     }
-    sanitized["has_smtp_password"] = bool(row.get("smtp_password")) or bool(settings.OFFER_SMTP_PASSWORD)
+    sanitized["has_smtp_password"] = bool(row.get("smtp_password"))
     sanitized["has_google_oauth_refresh_token"] = bool(row.get("google_oauth_refresh_token"))
     return sanitized
 
@@ -620,11 +629,14 @@ def _verify_email_deliverability(raw_email: str) -> Dict[str, Any]:
         }
 
 
+_MAX_COPY_RECIPIENTS = 25
+
+
 def _normalize_verified_email_list(emails: Optional[List[str]], field_label: str) -> List[str]:
     if not emails:
         return []
     seen = set()
-    cleaned: List[str] = []
+    unique_raw: List[str] = []
     for raw in emails:
         addr = (raw or "").strip()
         if not addr:
@@ -632,14 +644,34 @@ def _normalize_verified_email_list(emails: Optional[List[str]], field_label: str
         norm = addr.lower()
         if norm in seen:
             continue
-        check = _verify_email_deliverability(addr)
+        seen.add(norm)
+        unique_raw.append(addr)
+
+    if len(unique_raw) > _MAX_COPY_RECIPIENTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many {field_label} recipients (maximum {_MAX_COPY_RECIPIENTS}).",
+        )
+
+    cleaned: List[str] = []
+    domain_cache: Dict[str, Dict[str, Any]] = {}
+    for addr in unique_raw:
+        norm = addr.lower()
+        if "@" not in norm or len(norm) > 255 or ".." in norm or not _EMAIL_SYNTAX_RE.match(norm):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid {field_label} email '{addr}': Invalid email address format.",
+            )
+        domain = norm.split("@", 1)[1]
+        if domain not in domain_cache:
+            domain_cache[domain] = _verify_email_deliverability(norm)
+        check = domain_cache[domain]
         if not check["valid"]:
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid {field_label} email '{addr}': {check['reason']}",
             )
-        seen.add(norm)
-        cleaned.append(check["email"])
+        cleaned.append(norm)
     return cleaned
 
 
@@ -704,11 +736,22 @@ def upsert_offer_email_settings(
         raise HTTPException(status_code=400, detail="google_auth_mode must be 'service_account' or 'oauth'.")
 
     from_email = req.from_email.strip()
-    if "@" not in from_email:
-        raise HTTPException(status_code=400, detail="A valid from_email is required.")
+    if "@" not in from_email or "\r" in from_email or "\n" in from_email:
+        raise HTTPException(status_code=400, detail="A valid single-line from_email is required.")
+    if "\r" in (req.from_name or "") or "\n" in (req.from_name or ""):
+        raise HTTPException(status_code=400, detail="from_name must not contain newlines.")
+    if "\r" in (req.reply_to_email or "") or "\n" in (req.reply_to_email or ""):
+        raise HTTPException(status_code=400, detail="reply_to_email must not contain newlines.")
 
-    if provider == "smtp" and not (req.smtp_host or "").strip():
-        raise HTTPException(status_code=400, detail="smtp_host is required when provider is 'smtp'.")
+    if provider == "smtp":
+        smtp_host = (req.smtp_host or "").strip()
+        if not smtp_host:
+            raise HTTPException(status_code=400, detail="smtp_host is required when provider is 'smtp'.")
+        if not req.smtp_use_tls and not req.smtp_use_ssl:
+            raise HTTPException(status_code=400, detail="SMTP requires either TLS (STARTTLS) or SSL to be enabled.")
+        dest_error = EmailService._validate_smtp_destination(smtp_host, req.smtp_port)
+        if dest_error:
+            raise HTTPException(status_code=400, detail=dest_error)
 
     t_id = _resolve_tenant_id(user, req.tenant_id)
     supabase = get_supabase()
