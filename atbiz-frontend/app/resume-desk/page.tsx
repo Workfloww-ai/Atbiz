@@ -920,7 +920,11 @@ export default function ResumeDeskDashboard() {
       if (session?.access_token) {
         headers["Authorization"] = `Bearer ${session.access_token}`;
       }
-      const url = force ? `${API_BASE}/api/ingest/sync?force=true` : `${API_BASE}/api/ingest/sync`;
+      const syncParams = new URLSearchParams();
+      if (force) syncParams.append("force", "true");
+      if (isDeveloper && profile?.tenant_id) syncParams.append("tenant_id", profile.tenant_id);
+      const qs = syncParams.toString();
+      const url = qs ? `${API_BASE}/api/ingest/sync?${qs}` : `${API_BASE}/api/ingest/sync`;
       const res = await fetch(url, { method: "POST", headers });
       if (res.status === 409) {
         pollUntilDone("Sync already active in background. Syncing Google Drive resumes and folder structure...");
@@ -944,7 +948,7 @@ export default function ResumeDeskDashboard() {
     if (!authLoading && user && (isAdmin || canAccessModule("resume_desk") || canAccessModule("pipeline"))) {
       fetchMetaAndStatus();
     }
-  }, [authLoading, user, isAdmin]);
+  }, [authLoading, user, isAdmin, profile?.tenant_id]);
 
   const fetchDriveChanges = async () => {
     try {
@@ -1012,7 +1016,7 @@ export default function ResumeDeskDashboard() {
     if (!authLoading && user && (isAdmin || canAccessModule("resume_desk") || canAccessModule("pipeline"))) {
       fetchCandidates();
     }
-  }, [authLoading, user, isAdmin, selectedClientId, selectedSiteId, selectedRole, statusFilter, searchQuery, page, limit, sortBy, sortOrder, activeTab]);
+  }, [authLoading, user, isAdmin, profile?.tenant_id, selectedClientId, selectedSiteId, selectedRole, statusFilter, searchQuery, page, limit, sortBy, sortOrder, activeTab]);
 
   // Helper to determine the job role for which a candidate has applied
   const getCandidateJobRole = (c: Candidate): string => {

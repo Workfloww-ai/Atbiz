@@ -32,7 +32,8 @@ class EmailService:
         from_email: Optional[str] = None,
         from_name: Optional[str] = None,
     ) -> bool:
-        login_url = f"{settings.FRONTEND_URL}/login"
+        base_url = (settings.FRONTEND_URL or "https://sparq.workfloww.ai").strip().rstrip("/")
+        login_url = f"{base_url}/login"
         modules_str = ", ".join(assigned_modules) if assigned_modules else "Standard Access"
         org_name = (organization_name or "").strip() or None
 
