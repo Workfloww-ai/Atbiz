@@ -81,13 +81,14 @@ export default function LoginPage() {
 
     setIsSubmitting(true);
     try {
-      const redirectTo =
-        typeof window !== "undefined" ? `${window.location.origin}/login` : undefined;
-      const { error } = await supabase.auth.resetPasswordForEmail(targetEmail, {
-        redirectTo,
+      const res = await fetch("/api/users/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: targetEmail }),
       });
-      if (error) {
-        setErrorMessage(error.message);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMessage(data.detail || "Failed to send reset link. Please try again.");
       } else {
         setForgotSent(true);
       }
