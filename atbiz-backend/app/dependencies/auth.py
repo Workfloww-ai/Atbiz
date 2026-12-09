@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+import uuid
 import jwt
 from jwt import PyJWKClient
 from fastapi import Header, HTTPException, status, Depends
@@ -84,8 +85,38 @@ def resolve_tenant_id(user: AuthUser, requested_tenant_id: Optional[str] = None)
 bearer_scheme = HTTPBearer(auto_error=False)
 
 _JWKS_CLIENT: Optional[PyJWKClient] = None
-# In-process short-TTL cache keyed by (user_id, requested_tenant_id)
+# In-process bounded short-TTL cache keyed by (user_id, effective_requested_tenant_id)
 _AUTH_CONTEXT_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_AUTH_CACHE_MAX_SIZE = 2048
+
+
+def _normalize_tenant_uuid(raw_tenant_id: Optional[str]) -> str:
+    """Return canonical UUID string if valid, otherwise empty string."""
+    if not raw_tenant_id:
+        return ""
+    candidate = raw_tenant_id.strip()
+    if not candidate:
+        return ""
+    try:
+        return str(uuid.UUID(candidate))
+    except ValueError:
+        return ""
+
+
+def _prune_auth_cache(now: float, ttl: int, max_size: int) -> None:
+    """Evict expired entries and bound cache size to prevent unbounded memory growth."""
+    if ttl <= 0:
+        _AUTH_CONTEXT_CACHE.clear()
+        return
+    expired_keys = [k for k, (ts, _) in _AUTH_CONTEXT_CACHE.items() if (now - ts) >= ttl]
+    for k in expired_keys:
+        _AUTH_CONTEXT_CACHE.pop(k, None)
+    if len(_AUTH_CONTEXT_CACHE) >= max_size:
+        # Evict oldest entries first
+        overflow = len(_AUTH_CONTEXT_CACHE) - max_size + 1
+        oldest_keys = sorted(_AUTH_CONTEXT_CACHE.keys(), key=lambda k: _AUTH_CONTEXT_CACHE[k][0])[:overflow]
+        for k in oldest_keys:
+            _AUTH_CONTEXT_CACHE.pop(k, None)
 
 
 def _get_jwks_client() -> Optional[PyJWKClient]:
@@ -265,7 +296,7 @@ def _fetch_auth_context_sync(
         m_resp = supabase.table("user_module_assignments").select("module_ids, module_id, permission_ids").eq("user_id", user_id).execute()
         for r in m_resp.data or []:
             raw_mods = r.get("module_ids")
-            if isinstance(raw_mods, list) and raw_mods:
+            if isinstance(raw_mods, list):
                 for mid in raw_mods:
                     if mid and mid not in modules:
                         modules.append(mid)
@@ -371,15 +402,23 @@ async def get_current_user(
                 user_id = str(user_resp.user.id)
                 user_email = str(user_resp.user.email)
 
-            req_tid = x_tenant_id.strip() if (x_tenant_id and x_tenant_id.strip()) else ""
-            cache_key = (user_id, req_tid)
+            req_tid = _normalize_tenant_uuid(x_tenant_id)
             ttl = max(0, int(getattr(settings, "AUTH_CACHE_TTL_SECONDS", 45)))
+            max_size = max(1, int(getattr(settings, "AUTH_CACHE_MAX_SIZE", _AUTH_CACHE_MAX_SIZE)))
             now = time.monotonic()
-            cached_entry = _AUTH_CONTEXT_CACHE.get(cache_key) if ttl > 0 else None
 
-            if cached_entry and (now - cached_entry[0]) < ttl:
-                ctx = cached_entry[1]
-            else:
+            ctx: Optional[Dict[str, Any]] = None
+            if ttl > 0:
+                cached_entry = _AUTH_CONTEXT_CACHE.get((user_id, req_tid))
+                if cached_entry and (now - cached_entry[0]) < ttl:
+                    ctx = cached_entry[1]
+                elif req_tid:
+                    # Non-developers ignore tenant overrides; reuse their base cache entry if present
+                    base_entry = _AUTH_CONTEXT_CACHE.get((user_id, ""))
+                    if base_entry and (now - base_entry[0]) < ttl and base_entry[1].get("account_tier") != "developer":
+                        ctx = base_entry[1]
+
+            if ctx is None:
                 ctx = await asyncio.to_thread(
                     _fetch_auth_context_sync,
                     supabase,
@@ -388,7 +427,9 @@ async def get_current_user(
                     req_tid or None,
                 )
                 if ttl > 0:
-                    _AUTH_CONTEXT_CACHE[cache_key] = (now, ctx)
+                    _prune_auth_cache(now, ttl, max_size)
+                    effective_tid = req_tid if ctx.get("account_tier") == "developer" else ""
+                    _AUTH_CONTEXT_CACHE[(user_id, effective_tid)] = (now, ctx)
 
             if ctx.get("status") == "suspended":
                 raise HTTPException(

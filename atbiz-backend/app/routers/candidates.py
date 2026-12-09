@@ -243,13 +243,17 @@ def get_clients_and_sites_tree(
             "p_assigned_site_ids": user.assigned_site_ids or None,
         }).execute()
         if isinstance(rpc_res.data, dict):
-            total_count = int(rpc_res.data.get("total_count") or 0)
-            client_counts = {k: int(v) for k, v in (rpc_res.data.get("client_counts") or {}).items()}
-            site_counts = {k: int(v) for k, v in (rpc_res.data.get("site_counts") or {}).items()}
-            site_roles = {
+            rpc_total_count = int(rpc_res.data.get("total_count") or 0)
+            rpc_client_counts = {k: int(v) for k, v in (rpc_res.data.get("client_counts") or {}).items()}
+            rpc_site_counts = {k: int(v) for k, v in (rpc_res.data.get("site_counts") or {}).items()}
+            rpc_site_roles = {
                 s_id: {r_name: int(r_cnt) for r_name, r_cnt in (roles_obj or {}).items()}
                 for s_id, roles_obj in (rpc_res.data.get("site_roles") or {}).items()
             }
+            total_count = rpc_total_count
+            client_counts = rpc_client_counts
+            site_counts = rpc_site_counts
+            site_roles = rpc_site_roles
             used_tree_rpc = True
     except Exception:
         used_tree_rpc = False

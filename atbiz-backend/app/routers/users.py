@@ -238,7 +238,7 @@ def list_tenant_users(
         for r in ma_data:
             uid = r["user_id"]
             raw_mods = r.get("module_ids")
-            if isinstance(raw_mods, list) and raw_mods:
+            if isinstance(raw_mods, list):
                 for mid in raw_mods:
                     if mid and mid not in module_assigns.get(uid, []):
                         module_assigns.setdefault(uid, []).append(mid)
@@ -865,14 +865,20 @@ def update_user_permissions(
                 on_conflict="tenant_id, user_id",
             ).execute()
         except Exception as e:
-            print(f"Warning updating module assignments: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to update module and permission assignments: {e}",
+            )
 
     # 4. Update Client Assignments
     if req.client_ids is not None:
         try:
             supabase.table("user_client_assignments").delete().eq("user_id", target_user_id).execute()
         except Exception as e:
-            print(f"Warning deleting old client assignments: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to clear previous client assignments: {e}",
+            )
 
         if req.client_ids:
             client_records = [
@@ -890,14 +896,20 @@ def update_user_permissions(
                     client_records, on_conflict="tenant_id, user_id, client_id"
                 ).execute()
             except Exception as e:
-                print(f"Warning inserting updated client assignments: {e}")
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to update client assignments: {e}",
+                )
 
     # 5. Update Site Assignments
     if req.site_ids is not None:
         try:
             supabase.table("user_site_assignments").delete().eq("user_id", target_user_id).execute()
         except Exception as e:
-            print(f"Warning deleting old site assignments: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to clear previous site assignments: {e}",
+            )
 
         if req.site_ids:
             site_records = [
@@ -917,7 +929,10 @@ def update_user_permissions(
                         site_records, on_conflict="tenant_id, user_id, site_id"
                     ).execute()
                 except Exception as e:
-                    print(f"Warning inserting updated site assignments: {e}")
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to update site assignments: {e}",
+                    )
 
     invalidate_auth_cache(user_id=target_user_id)
 
