@@ -17,10 +17,12 @@ class Settings:
     # Default Organization Tenant (from Phase 1 seed data)
     DEFAULT_TENANT_ID = os.getenv("DEFAULT_TENANT_ID", "a0000000-0000-0000-0000-000000000001")
 
-    # Google Drive Configuration (Absolute Paths)
+    # Google Drive & Google Workspace Configuration (Absolute Paths)
     GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", os.path.join(BASE_DIR, "service_account.json"))
+    GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
     GOOGLE_DRIVE_ROOT_FOLDER_ID = os.getenv("GOOGLE_DRIVE_ROOT_FOLDER_ID", "")
     TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
+    OFFER_GMAIL_TOKEN_FILE = os.getenv("OFFER_GMAIL_TOKEN_FILE", os.path.join(BASE_DIR, "token_offer_gmail.json"))
     OAUTH_CLIENT_FILE = os.path.join(BASE_DIR, "credentials.json")
     MAX_RESUME_SIZE_MB = int(os.getenv("MAX_RESUME_SIZE_MB", "15"))
 
@@ -33,9 +35,12 @@ class Settings:
     DOVESOFT_DOWNLOAD_URL = os.getenv("DOVESOFT_DOWNLOAD_URL", "https://api.dovesoft.io/REST/directApi/downloadAttachmentFile")
     DOVESOFT_SEND_URL = os.getenv("DOVESOFT_SEND_URL") or os.getenv("DOVESOFT_WHATSAPP_URL") or "https://api.dovesoft.io/REST/directApi/message"
 
-    # Email / Resend Configuration
+    # Email / Resend Configuration (used for user welcome emails & Resend fallback)
     RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
     RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "Sparq <noreply@notifications.atbiz.in>")
+    OFFER_FROM_EMAIL = os.getenv("OFFER_FROM_EMAIL", "").strip()
+    OFFER_REPLY_TO_EMAIL = os.getenv("OFFER_REPLY_TO_EMAIL", "").strip()
+    OFFER_SMTP_PASSWORD = os.getenv("OFFER_SMTP_PASSWORD", "")
     FRONTEND_URL = os.getenv("FRONTEND_URL", "https://sparq.workfloww.ai")
 
     # Sarvam AI Configuration

@@ -1,8 +1,16 @@
 import base64
 import html
+import json
+import os
+import smtplib
+import ssl
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid
 import httpx
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from app.config import settings
+
+GMAIL_SEND_SCOPES = ["https://www.googleapis.com/auth/gmail.send"]
 
 class EmailService:
     """
@@ -121,6 +129,281 @@ class EmailService:
         return True
 
     @staticmethod
+    def _format_sender(from_email: str, from_name: Optional[str] = None) -> str:
+        clean_email = (from_email or "").strip()
+        clean_name = (from_name or "").strip()
+        if clean_name and "<" not in clean_email:
+            return formataddr((clean_name, clean_email))
+        return clean_email
+
+    @staticmethod
+    def _build_offer_mime_message(
+        *,
+        from_email: str,
+        from_name: Optional[str],
+        to_email: str,
+        reply_to: Optional[str],
+        subject: str,
+        html_content: str,
+        pdf_bytes: Optional[bytes] = None,
+        pdf_filename: str = "Offer_Letter.pdf",
+        cc_emails: Optional[List[str]] = None,
+        bcc_emails: Optional[List[str]] = None,
+    ) -> Tuple[EmailMessage, str]:
+        msg = EmailMessage()
+        msg_id = make_msgid(domain=from_email.split("@", 1)[1])
+        msg["Subject"] = subject
+        msg["From"] = EmailService._format_sender(from_email, from_name)
+        msg["To"] = to_email
+        if cc_emails:
+            msg["Cc"] = ", ".join(cc_emails)
+        if bcc_emails:
+            msg["Bcc"] = ", ".join(bcc_emails)
+        msg["Message-ID"] = msg_id
+        if reply_to:
+            msg["Reply-To"] = reply_to
+
+        msg.set_content("Please view this offer letter in an HTML-capable email client.")
+        msg.add_alternative(html_content, subtype="html")
+
+        if pdf_bytes:
+            msg.add_attachment(
+                pdf_bytes,
+                maintype="application",
+                subtype="pdf",
+                filename=pdf_filename,
+            )
+        return msg, msg_id
+
+    @staticmethod
+    def _build_gmail_service(from_email: str, email_config: Dict[str, Any]):
+        from google.auth.transport.requests import Request
+        from google.oauth2 import service_account
+        from google.oauth2.credentials import Credentials
+        from googleapiclient.discovery import build
+
+        auth_mode = (email_config.get("google_auth_mode") or "service_account").strip().lower()
+        creds = None
+
+        if auth_mode == "oauth":
+            refresh_token = (email_config.get("google_oauth_refresh_token") or "").strip()
+            if refresh_token and os.path.exists(settings.OAUTH_CLIENT_FILE):
+                with open(settings.OAUTH_CLIENT_FILE, "r", encoding="utf-8") as f:
+                    client_cfg = json.load(f)
+                oauth_section = client_cfg.get("installed") or client_cfg.get("web") or {}
+                creds = Credentials(
+                    token=None,
+                    refresh_token=refresh_token,
+                    token_uri=oauth_section.get("token_uri", "https://oauth2.googleapis.com/token"),
+                    client_id=oauth_section.get("client_id"),
+                    client_secret=oauth_section.get("client_secret"),
+                    scopes=GMAIL_SEND_SCOPES,
+                )
+            elif os.path.exists(settings.OFFER_GMAIL_TOKEN_FILE):
+                creds = Credentials.from_authorized_user_file(settings.OFFER_GMAIL_TOKEN_FILE, GMAIL_SEND_SCOPES)
+
+            if not creds:
+                raise RuntimeError(
+                    "Google OAuth credentials for offer email are not configured "
+                    "(provide google_oauth_refresh_token + credentials.json, or token_offer_gmail.json)."
+                )
+            if not creds.valid and creds.refresh_token:
+                creds.refresh(Request())
+        else:
+            sa_json_env = (getattr(settings, "GOOGLE_SERVICE_ACCOUNT_JSON", "") or "").strip()
+            if sa_json_env:
+                sa_info = json.loads(sa_json_env)
+                base_creds = service_account.Credentials.from_service_account_info(
+                    sa_info, scopes=GMAIL_SEND_SCOPES
+                )
+            elif os.path.exists(settings.GOOGLE_SERVICE_ACCOUNT_FILE):
+                base_creds = service_account.Credentials.from_service_account_file(
+                    settings.GOOGLE_SERVICE_ACCOUNT_FILE, scopes=GMAIL_SEND_SCOPES
+                )
+            else:
+                raise RuntimeError(
+                    "Google Service Account credentials not found for Gmail API "
+                    "(set GOOGLE_SERVICE_ACCOUNT_JSON or place service_account.json)."
+                )
+            creds = base_creds.with_subject(from_email)
+
+        return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+    @staticmethod
+    def _send_offer_via_gmail(
+        *,
+        to_email: str,
+        subject: str,
+        html_content: str,
+        email_config: Dict[str, Any],
+        pdf_bytes: Optional[bytes] = None,
+        pdf_filename: str = "Offer_Letter.pdf",
+        cc_emails: Optional[List[str]] = None,
+        bcc_emails: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        from_email = (email_config.get("from_email") or "").strip()
+        from_name = (email_config.get("from_name") or "").strip() or None
+        reply_to = (email_config.get("reply_to_email") or "").strip() or None
+
+        if not from_email or "@" not in from_email:
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "gmail",
+                "from_email": from_email or None,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": "Offer email settings missing a valid from_email.",
+            }
+
+        msg, _ = EmailService._build_offer_mime_message(
+            from_email=from_email,
+            from_name=from_name,
+            to_email=to_email,
+            reply_to=reply_to,
+            subject=subject,
+            html_content=html_content,
+            pdf_bytes=pdf_bytes,
+            pdf_filename=pdf_filename,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+        raw_message = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+        try:
+            gmail = EmailService._build_gmail_service(from_email, email_config)
+            sent = gmail.users().messages().send(userId="me", body={"raw": raw_message}).execute()
+            gmail_msg_id = sent.get("id")
+            print(f"✅ Offer email sent via Google Workspace Gmail API ({from_email}) to: {to_email} (id={gmail_msg_id})")
+            return {
+                "success": True,
+                "delivery_status": "sent",
+                "provider": "gmail",
+                "from_email": from_email,
+                "provider_message_id": gmail_msg_id,
+                "subject": subject,
+                "error": None,
+            }
+        except Exception as e:
+            err_text = f"Failed to dispatch offer email via Gmail API: {e}"
+            print(f"❌ {err_text}")
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "gmail",
+                "from_email": from_email,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": err_text,
+            }
+
+    @staticmethod
+    def _send_offer_via_smtp(
+        *,
+        to_email: str,
+        subject: str,
+        html_content: str,
+        email_config: Dict[str, Any],
+        pdf_bytes: Optional[bytes] = None,
+        pdf_filename: str = "Offer_Letter.pdf",
+        cc_emails: Optional[List[str]] = None,
+        bcc_emails: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        from_email = (email_config.get("from_email") or "").strip()
+        from_name = (email_config.get("from_name") or "").strip() or None
+        reply_to = (email_config.get("reply_to_email") or "").strip() or None
+        smtp_host = (email_config.get("smtp_host") or "").strip()
+        smtp_port = int(email_config.get("smtp_port") or 587)
+        smtp_username = (email_config.get("smtp_username") or from_email).strip()
+        smtp_password = email_config.get("smtp_password") or settings.OFFER_SMTP_PASSWORD or ""
+        use_ssl = bool(email_config.get("smtp_use_ssl", False))
+        use_tls = bool(email_config.get("smtp_use_tls", True))
+
+        if not from_email or "@" not in from_email:
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "smtp",
+                "from_email": from_email or None,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": "Offer email settings missing a valid from_email.",
+            }
+
+        if not smtp_host:
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "smtp",
+                "from_email": from_email,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": "Offer email settings missing smtp_host.",
+            }
+
+        if smtp_username and not smtp_password:
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "smtp",
+                "from_email": from_email,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": "SMTP password is not configured (set smtp_password in DB or OFFER_SMTP_PASSWORD in .env).",
+            }
+
+        msg, msg_id = EmailService._build_offer_mime_message(
+            from_email=from_email,
+            from_name=from_name,
+            to_email=to_email,
+            reply_to=reply_to,
+            subject=subject,
+            html_content=html_content,
+            pdf_bytes=pdf_bytes,
+            pdf_filename=pdf_filename,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+
+        try:
+            ssl_ctx = ssl.create_default_context()
+            if use_ssl:
+                with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15, context=ssl_ctx) as server:
+                    if smtp_username and smtp_password:
+                        server.login(smtp_username, smtp_password)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                    if use_tls:
+                        server.starttls(context=ssl_ctx)
+                    if smtp_username and smtp_password:
+                        server.login(smtp_username, smtp_password)
+                    server.send_message(msg)
+
+            print(f"✅ Offer email sent via SMTP ({from_email}) to: {to_email} (id={msg_id})")
+            return {
+                "success": True,
+                "delivery_status": "sent",
+                "provider": "smtp",
+                "from_email": from_email,
+                "provider_message_id": msg_id,
+                "subject": subject,
+                "error": None,
+            }
+        except Exception as e:
+            err_text = f"Failed to dispatch offer email via SMTP: {e}"
+            print(f"❌ {err_text}")
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "smtp",
+                "from_email": from_email,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": err_text,
+            }
+
+    @staticmethod
     def send_offer_email(
         to_email: str,
         candidate_name: str,
@@ -136,9 +419,14 @@ class EmailService:
         pdf_filename: str = "Offer_Letter.pdf",
         custom_subject: Optional[str] = None,
         custom_message: Optional[str] = None,
+        email_config: Optional[Dict[str, Any]] = None,
+        cc_emails: Optional[List[str]] = None,
+        bcc_emails: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
-        Dispatches an offer letter email with PDF attachment via Resend.
+        Dispatches an offer letter email with PDF attachment.
+        Uses tenant DB email_config (SMTP or Resend) when active, otherwise falls back
+        to OFFER_FROM_EMAIL / RESEND_FROM_EMAIL via Resend or dev console logging.
         Returns structured delivery metadata for offer_email_logs.
         """
         subject = (custom_subject or "").strip() or (
@@ -187,13 +475,67 @@ class EmailService:
         </div>
         """
 
+        clean_cc = [e.strip() for e in (cc_emails or []) if e and e.strip()]
+        clean_bcc = [e.strip() for e in (bcc_emails or []) if e and e.strip()]
+
+        active_cfg = email_config if (email_config and email_config.get("is_active", True)) else None
+        active_provider = (active_cfg.get("provider") or "gmail").lower() if active_cfg else None
+        if active_cfg and active_provider == "gmail":
+            return EmailService._send_offer_via_gmail(
+                to_email=to_email,
+                subject=subject,
+                html_content=html_content,
+                email_config=active_cfg,
+                pdf_bytes=pdf_bytes,
+                pdf_filename=pdf_filename,
+                cc_emails=clean_cc,
+                bcc_emails=clean_bcc,
+            )
+        if active_cfg and active_provider == "smtp":
+            return EmailService._send_offer_via_smtp(
+                to_email=to_email,
+                subject=subject,
+                html_content=html_content,
+                email_config=active_cfg,
+                pdf_bytes=pdf_bytes,
+                pdf_filename=pdf_filename,
+                cc_emails=clean_cc,
+                bcc_emails=clean_bcc,
+            )
+
+        if active_cfg and active_cfg.get("from_email"):
+            from_email_raw = active_cfg["from_email"].strip()
+            from_header = EmailService._format_sender(from_email_raw, active_cfg.get("from_name"))
+            reply_to = (active_cfg.get("reply_to_email") or "").strip() or None
+        else:
+            from_header = settings.OFFER_FROM_EMAIL or settings.RESEND_FROM_EMAIL
+            from_email_raw = from_header
+            reply_to = settings.OFFER_REPLY_TO_EMAIL or None
+
+        if active_cfg and active_provider == "resend" and not settings.RESEND_API_KEY:
+            return {
+                "success": False,
+                "delivery_status": "failed",
+                "provider": "resend",
+                "from_email": from_email_raw,
+                "provider_message_id": None,
+                "subject": subject,
+                "error": "RESEND_API_KEY is not configured in backend .env.",
+            }
+
         if settings.RESEND_API_KEY:
             payload: Dict[str, Any] = {
-                "from": settings.RESEND_FROM_EMAIL,
+                "from": from_header,
                 "to": [to_email],
                 "subject": subject,
                 "html": html_content,
             }
+            if clean_cc:
+                payload["cc"] = clean_cc
+            if clean_bcc:
+                payload["bcc"] = clean_bcc
+            if reply_to:
+                payload["reply_to"] = reply_to
             if pdf_bytes:
                 payload["attachments"] = [
                     {
@@ -214,10 +556,12 @@ class EmailService:
                 if res.status_code in (200, 201):
                     resp_json = res.json() if res.content else {}
                     msg_id = resp_json.get("id")
-                    print(f"✅ Offer email sent via Resend to: {to_email} (id={msg_id})")
+                    print(f"✅ Offer email sent via Resend ({from_header}) to: {to_email} (id={msg_id})")
                     return {
                         "success": True,
                         "delivery_status": "sent",
+                        "provider": "resend",
+                        "from_email": from_email_raw,
                         "provider_message_id": msg_id,
                         "subject": subject,
                         "error": None,
@@ -227,6 +571,8 @@ class EmailService:
                 return {
                     "success": False,
                     "delivery_status": "failed",
+                    "provider": "resend",
+                    "from_email": from_email_raw,
                     "provider_message_id": None,
                     "subject": subject,
                     "error": err_text,
@@ -237,6 +583,8 @@ class EmailService:
                 return {
                     "success": False,
                     "delivery_status": "failed",
+                    "provider": "resend",
+                    "from_email": from_email_raw,
                     "provider_message_id": None,
                     "subject": subject,
                     "error": err_text,
@@ -245,13 +593,20 @@ class EmailService:
         # Development Fallback when RESEND_API_KEY is not configured
         print("\n" + "=" * 65)
         print("📧 [SPARQ OFFER EMAIL - DEVELOPMENT MODE]")
+        print(f"From:        {from_header}")
         print(f"To:          {to_email} ({candidate_name})")
+        if clean_cc:
+            print(f"CC:          {', '.join(clean_cc)}")
+        if clean_bcc:
+            print(f"BCC:         {', '.join(clean_bcc)}")
         print(f"Subject:     {subject}")
         print(f"Attachment:  {pdf_filename} ({len(pdf_bytes or b'')} bytes)")
         print("=" * 65 + "\n")
         return {
             "success": True,
             "delivery_status": "dev_logged",
+            "provider": "resend",
+            "from_email": from_email_raw,
             "provider_message_id": None,
             "subject": subject,
             "error": None,

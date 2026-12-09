@@ -26,6 +26,8 @@ interface AuthContextType {
   session: Session | null;
   profile: UserProfile | null;
   loading: boolean;
+  isPasswordRecovery: boolean;
+  clearPasswordRecovery: () => void;
   isDeveloper: boolean;
   isSuperAdmin: boolean;
   isAdmin: boolean;
@@ -45,6 +47,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
 
   const fetchUserProfile = async (token: string, userId: string, userEmail: string): Promise<UserProfile | null> => {
     try {
@@ -162,7 +165,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // 2. Listen for auth changes
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (event === "PASSWORD_RECOVERY") {
+        setIsPasswordRecovery(true);
+      }
       setSession(session);
       setUser(session?.user ?? null);
       if (session?.user) {
@@ -262,6 +268,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (profile) {
         setProfile({ ...profile, must_change_password: false });
       }
+      setIsPasswordRecovery(false);
 
       return {};
     } catch (err: any) {
@@ -299,6 +306,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         session,
         profile,
         loading,
+        isPasswordRecovery,
+        clearPasswordRecovery: () => setIsPasswordRecovery(false),
         isDeveloper,
         isSuperAdmin,
         isAdmin,
