@@ -138,6 +138,8 @@ class OfferEmailSettingsUpsertRequest(BaseModel):
     smtp_use_tls: bool = True
     smtp_use_ssl: bool = False
     is_active: bool = True
+    welcome_from_email: Optional[str] = Field(default=None, max_length=255)
+    welcome_from_name: Optional[str] = Field(default=None, max_length=255)
     tenant_id: Optional[str] = None
 
 
@@ -757,6 +759,12 @@ def upsert_offer_email_settings(
         raise HTTPException(status_code=400, detail="from_name must not contain newlines.")
     if "\r" in (req.reply_to_email or "") or "\n" in (req.reply_to_email or ""):
         raise HTTPException(status_code=400, detail="reply_to_email must not contain newlines.")
+    welcome_from_email = (req.welcome_from_email or "").strip() or None
+    welcome_from_name = (req.welcome_from_name or "").strip() or None
+    if welcome_from_email and ("@" not in welcome_from_email or "\r" in welcome_from_email or "\n" in welcome_from_email):
+        raise HTTPException(status_code=400, detail="welcome_from_email must be a valid single-line email address.")
+    if welcome_from_name and ("\r" in welcome_from_name or "\n" in welcome_from_name):
+        raise HTTPException(status_code=400, detail="welcome_from_name must not contain newlines.")
 
     if provider == "smtp":
         smtp_host = (req.smtp_host or "").strip()
@@ -793,6 +801,8 @@ def upsert_offer_email_settings(
         "smtp_use_tls": req.smtp_use_tls,
         "smtp_use_ssl": req.smtp_use_ssl,
         "is_active": req.is_active,
+        "welcome_from_email": welcome_from_email,
+        "welcome_from_name": welcome_from_name,
         "updated_by": _changed_by_id(user),
         "updated_at": now_iso,
     }
@@ -1945,6 +1955,11 @@ def send_offer_letter_email(
 ):
     """Generates PDF if needed, sends the offer letter via Resend with attachment, and logs history."""
     _require_offers_access(user)
+    if not user.has_permission("offers:send"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: 'offers:send' permission required to dispatch offer letters.",
+        )
     t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 

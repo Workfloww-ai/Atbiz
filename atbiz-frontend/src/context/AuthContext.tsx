@@ -13,12 +13,14 @@ export interface UserProfile {
   tenant_name?: string;
   tenant_logo_url?: string | null;
   account_tier: "developer" | "tenant_super_admin" | "tenant_admin" | "tenant_user";
+  primary_role_id?: string | null;
   role_name?: string;
   designation?: string;
   must_change_password: boolean;
   assigned_client_ids: string[];
   assigned_site_ids: string[];
   assigned_modules: string[];
+  permissions?: string[];
 }
 
 interface AuthContextType {
@@ -33,6 +35,7 @@ interface AuthContextType {
   isAdmin: boolean;
   canAccessClient: (clientId: string) => boolean;
   canAccessModule: (moduleId: string) => boolean;
+  hasPermission: (permissionId: string) => boolean;
   login: (email: string, password: string) => Promise<{ error?: string; mustChangePassword?: boolean; profile?: UserProfile | null }>;
   logout: () => Promise<void>;
   changePassword: (newPassword: string) => Promise<{ error?: string }>;
@@ -72,6 +75,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (prof && typeof window !== "undefined") {
           try {
             localStorage.setItem("atbiz_cached_profile", JSON.stringify(prof));
+            if (prof.account_tier === "developer" && prof.tenant_id && !localStorage.getItem("atbiz_dev_tenant_id")) {
+              localStorage.setItem("atbiz_dev_tenant_id", prof.tenant_id);
+            }
           } catch {}
         }
         return prof;
@@ -89,10 +95,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         .single();
 
       if (prof) {
-        // Query assigned clients & modules
-        const [cRes, mRes] = await Promise.all([
+        let resolvedTenantId = prof.tenant_id;
+        let resolvedTenantName: string | undefined;
+        if (prof.account_tier === "developer" && !resolvedTenantId) {
+          let storedDevTenant: string | null = null;
+          if (typeof window !== "undefined") {
+            try {
+              storedDevTenant = localStorage.getItem("atbiz_dev_tenant_id");
+            } catch {}
+          }
+          if (storedDevTenant) {
+            resolvedTenantId = storedDevTenant;
+          } else {
+            const { data: firstTenants } = await supabase
+              .from("tenants")
+              .select("id, name")
+              .order("created_at")
+              .limit(1);
+            if (firstTenants && firstTenants.length > 0) {
+              resolvedTenantId = firstTenants[0].id;
+              resolvedTenantName = firstTenants[0].name;
+              if (typeof window !== "undefined" && resolvedTenantId) {
+                try {
+                  localStorage.setItem("atbiz_dev_tenant_id", resolvedTenantId);
+                } catch {}
+              }
+            }
+          }
+        }
+
+        // Query assigned clients, modules & role permissions
+        const [cRes, mRes, rpRes] = await Promise.all([
           supabase.from("user_client_assignments").select("client_id").eq("user_id", userId).eq("status", "active"),
-          supabase.from("user_module_assignments").select("module_id").eq("user_id", userId),
+          supabase.from("user_module_assignments").select("module_ids, module_id").eq("user_id", userId),
+          prof.primary_role_id && resolvedTenantId
+            ? supabase
+                .from("role_permissions")
+                .select("permission_id")
+                .eq("tenant_id", resolvedTenantId)
+                .eq("role_id", prof.primary_role_id)
+            : Promise.resolve({ data: [] as any[] }),
         ]);
 
         const fullProf: UserProfile = {
@@ -100,14 +142,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           email: userEmail,
           full_name: prof.full_name || userEmail.split("@")[0],
           phone: prof.phone,
-          tenant_id: prof.tenant_id,
+          tenant_id: resolvedTenantId,
+          tenant_name: resolvedTenantName,
           account_tier: prof.account_tier || "tenant_user",
+          primary_role_id: prof.primary_role_id || null,
           role_name: prof.designation || undefined,
           designation: prof.designation || undefined,
           must_change_password: prof.must_change_password || false,
           assigned_client_ids: (cRes.data || []).map((r: any) => r.client_id),
           assigned_site_ids: [],
-          assigned_modules: (mRes.data || []).map((r: any) => r.module_id),
+          assigned_modules: Array.from(
+            new Set(
+              (mRes.data || []).flatMap((r: any) =>
+                Array.isArray(r.module_ids) && r.module_ids.length > 0
+                  ? r.module_ids
+                  : r.module_id
+                    ? [r.module_id]
+                    : []
+              )
+            )
+          ),
+          permissions: (rpRes.data || []).map((r: any) => r.permission_id),
         };
         if (typeof window !== "undefined") {
           try {
@@ -317,6 +372,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return false;
   };
 
+  const hasPermission = (permissionId: string) => {
+    if (isSuperAdmin) return true;
+    return (profile?.permissions || []).includes(permissionId);
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -331,6 +391,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isAdmin,
         canAccessClient,
         canAccessModule,
+        hasPermission,
         login,
         logout,
         changePassword,

@@ -11,10 +11,11 @@ interface TenantOption {
 
 interface OfferEmailSettingsModalProps {
   isOpen: boolean;
-  onClose: () => void;
+  onClose?: () => void;
   accessToken?: string;
   defaultTenantId?: string;
   onSaved?: (message: string) => void;
+  inline?: boolean;
 }
 
 export default function OfferEmailSettingsModal({
@@ -23,6 +24,7 @@ export default function OfferEmailSettingsModal({
   accessToken,
   defaultTenantId,
   onSaved,
+  inline = false,
 }: OfferEmailSettingsModalProps) {
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [selectedTenantId, setSelectedTenantId] = useState<string>(defaultTenantId || "");
@@ -35,6 +37,8 @@ export default function OfferEmailSettingsModal({
   const [fromEmail, setFromEmail] = useState("");
   const [fromName, setFromName] = useState("AT BiZ HR");
   const [replyToEmail, setReplyToEmail] = useState("");
+  const [welcomeFromEmail, setWelcomeFromEmail] = useState("");
+  const [welcomeFromName, setWelcomeFromName] = useState("");
   const [isActive, setIsActive] = useState(true);
 
   const [googleAuthMode, setGoogleAuthMode] = useState<"service_account" | "oauth">("service_account");
@@ -111,6 +115,8 @@ export default function OfferEmailSettingsModal({
           setFromEmail(cfg.from_email || "");
           setFromName(cfg.from_name || `${tenantName} HR`);
           setReplyToEmail(cfg.reply_to_email || "");
+          setWelcomeFromEmail(cfg.welcome_from_email || "");
+          setWelcomeFromName(cfg.welcome_from_name || "");
           setIsActive(cfg.is_active !== false);
           setGoogleAuthMode(
             (cfg.google_auth_mode as "service_account" | "oauth") || "service_account"
@@ -125,6 +131,8 @@ export default function OfferEmailSettingsModal({
           setFromEmail("");
           setFromName(`${tenantName} HR`);
           setReplyToEmail("");
+          setWelcomeFromEmail("");
+          setWelcomeFromName("");
           setIsActive(true);
           setGoogleAuthMode("service_account");
           setSmtpHost("");
@@ -171,6 +179,8 @@ export default function OfferEmailSettingsModal({
         from_email: fromEmail.trim(),
         from_name: fromName.trim() || "AT BiZ HR",
         reply_to_email: replyToEmail.trim() || null,
+        welcome_from_email: welcomeFromEmail.trim() || null,
+        welcome_from_name: welcomeFromName.trim() || null,
         google_auth_mode: googleAuthMode,
         is_active: isActive,
       };
@@ -240,21 +250,27 @@ export default function OfferEmailSettingsModal({
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-lg shadow-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Mail className="w-4 h-4 text-slate-700" />
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">
-                Client Offer Email Settings
-              </h3>
-              <p className="text-[11px] text-slate-500">
-                Configure the Resend sender email per tenant for Offer Letters.
-              </p>
-            </div>
+  const card = (
+    <div
+      className={
+        inline
+          ? "bg-white border border-slate-200 rounded-xl w-full shadow-xs overflow-hidden"
+          : "bg-white border border-slate-200 rounded-2xl w-full max-w-lg shadow-xl overflow-hidden max-h-[90vh] overflow-y-auto"
+      }
+    >
+      <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Mail className="w-4 h-4 text-slate-700" />
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">
+              Tenant Email Settings (Offers & Welcome)
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              Configure per-tenant sender emails for Offer Letters and User Welcome Emails.
+            </p>
           </div>
+        </div>
+        {!inline && onClose && (
           <button
             type="button"
             onClick={onClose}
@@ -262,7 +278,8 @@ export default function OfferEmailSettingsModal({
           >
             <X className="w-4 h-4" />
           </button>
-        </div>
+        )}
+      </div>
 
         <form onSubmit={handleSave} className="p-5 space-y-4 text-xs">
           {errorMsg && (
@@ -380,6 +397,41 @@ export default function OfferEmailSettingsModal({
                 </div>
               </div>
 
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                <div>
+                  <div className="font-semibold text-slate-800">User Welcome Email Sender (Resend)</div>
+                  <p className="text-[11px] text-slate-500">
+                    Optional sender email used when inviting new users for this tenant (uses the shared Resend API key).
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Welcome From Email
+                    </label>
+                    <input
+                      type="email"
+                      value={welcomeFromEmail}
+                      onChange={(e) => setWelcomeFromEmail(e.target.value)}
+                      placeholder="welcome@clientdomain.com"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Welcome Sender Name
+                    </label>
+                    <input
+                      type="text"
+                      value={welcomeFromName}
+                      onChange={(e) => setWelcomeFromName(e.target.value)}
+                      placeholder="Client HR Team"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-slate-900"
+                    />
+                  </div>
+                </div>
+              </div>
+
               {provider === "smtp" && (
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
                   <div className="grid grid-cols-3 gap-2">
@@ -465,13 +517,15 @@ export default function OfferEmailSettingsModal({
           )}
 
           <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
-            >
-              Close
-            </button>
+            {!inline && onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            )}
             <button
               type="submit"
               disabled={saving || loadingSettings}
@@ -482,6 +536,15 @@ export default function OfferEmailSettingsModal({
           </div>
         </form>
       </div>
+  );
+
+  if (inline) {
+    return card;
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+      {card}
     </div>
   );
 }

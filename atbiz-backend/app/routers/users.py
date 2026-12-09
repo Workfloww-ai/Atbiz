@@ -9,8 +9,11 @@ from pydantic import BaseModel
 from app.dependencies.auth import (
     AuthUser,
     get_current_user,
+    invalidate_auth_cache,
     require_admin,
-    require_developer
+    require_developer,
+    require_super_admin,
+    resolve_tenant_id,
 )
 from app.database import get_supabase
 from app.config import settings
@@ -46,6 +49,65 @@ def _validate_tier_assignment(caller: AuthUser, target_tier: str) -> None:
         )
 
 
+def _validate_tenant_clients_and_sites(
+    supabase: Any,
+    target_tenant_id: Optional[str],
+    client_ids: Optional[List[str]],
+    site_ids: Optional[List[str]],
+) -> Dict[str, str]:
+    """
+    Verifies that all requested client_ids and site_ids belong to target_tenant_id.
+    Returns a {site_id: client_id} mapping for validated sites.
+    """
+    clean_client_ids = list(dict.fromkeys(cid.strip() for cid in (client_ids or []) if cid and cid.strip()))
+    clean_site_ids = list(dict.fromkeys(sid.strip() for sid in (site_ids or []) if sid and sid.strip()))
+
+    if (clean_client_ids or clean_site_ids) and not target_tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A valid tenant_id is required for client or site assignments.",
+        )
+
+    if clean_client_ids:
+        c_res = (
+            supabase.table("clients")
+            .select("id")
+            .eq("tenant_id", target_tenant_id)
+            .in_("id", clean_client_ids)
+            .execute()
+        )
+        valid_client_ids = {r["id"] for r in (c_res.data or []) if r.get("id")}
+        invalid_clients = [cid for cid in clean_client_ids if cid not in valid_client_ids]
+        if invalid_clients:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="One or more client_ids do not belong to the target tenant.",
+            )
+
+    site_client_map: Dict[str, str] = {}
+    if clean_site_ids:
+        s_res = (
+            supabase.table("client_sites")
+            .select("id, client_id")
+            .eq("tenant_id", target_tenant_id)
+            .in_("id", clean_site_ids)
+            .execute()
+        )
+        site_client_map = {
+            r["id"]: r["client_id"]
+            for r in (s_res.data or [])
+            if r.get("id")
+        }
+        invalid_sites = [sid for sid in clean_site_ids if sid not in site_client_map]
+        if invalid_sites:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="One or more site_ids do not belong to the target tenant.",
+            )
+
+    return site_client_map
+
+
 def _resolve_canonical_role_id(
     supabase: Any,
     account_tier: str,
@@ -77,6 +139,7 @@ class InviteUserRequest(BaseModel):
     client_ids: List[str] = []
     site_ids: List[str] = []
     modules: List[str] = ["resume_desk"]
+    permissions: Optional[List[str]] = None
     target_tenant_id: Optional[str] = None
 
 
@@ -95,6 +158,7 @@ class UpdateUserPermissionsRequest(BaseModel):
     client_ids: Optional[List[str]] = None
     site_ids: Optional[List[str]] = None
     modules: Optional[List[str]] = None
+    permissions: Optional[List[str]] = None
 
 
 class CreateTenantRequest(BaseModel):
@@ -155,6 +219,7 @@ def list_tenant_users(
     user_ids = [p["id"] for p in profiles]
     client_assigns = {}
     module_assigns = {}
+    permission_assigns = {}
 
     if user_ids:
         # Fetch client assignments
@@ -166,13 +231,23 @@ def list_tenant_users(
             cname = (r.get("clients") or {}).get("name") or r["client_id"]
             client_assigns.setdefault(uid, []).append({"id": r["client_id"], "name": cname})
 
-        # Fetch module assignments
+        # Fetch module & sub-module permission assignments (single JSONB row per user, with legacy module_id fallback)
         ma_data = supabase.table("user_module_assignments").select(
-            "user_id, module_id"
+            "user_id, module_ids, module_id, permission_ids"
         ).in_("user_id", user_ids).execute().data or []
         for r in ma_data:
             uid = r["user_id"]
-            module_assigns.setdefault(uid, []).append(r["module_id"])
+            raw_mods = r.get("module_ids")
+            if isinstance(raw_mods, list):
+                for mid in raw_mods:
+                    if mid and mid not in module_assigns.get(uid, []):
+                        module_assigns.setdefault(uid, []).append(mid)
+            elif r.get("module_id"):
+                mid = r["module_id"]
+                if mid not in module_assigns.get(uid, []):
+                    module_assigns.setdefault(uid, []).append(mid)
+            if isinstance(r.get("permission_ids"), list):
+                permission_assigns[uid] = [p for p in r["permission_ids"] if p]
 
     for p in profiles:
         uid = p["id"]
@@ -184,6 +259,7 @@ def list_tenant_users(
         p["tenant_name"] = tenant_obj.get("name") or None
         p["assigned_clients"] = client_assigns.get(uid, [])
         p["assigned_modules"] = module_assigns.get(uid, [])
+        p["assigned_permissions"] = permission_assigns.get(uid)
 
     return {
         "status": "success",
@@ -222,6 +298,14 @@ def invite_user(
 
     # Permission check: enforce 4-tier hierarchy
     _validate_tier_assignment(user, req.account_tier)
+
+    # Validate client_ids and site_ids belong to target_tenant_id before creating user
+    site_map = _validate_tenant_clients_and_sites(
+        supabase,
+        target_tenant_id,
+        req.client_ids,
+        req.site_ids,
+    )
 
     # Determine designation (stored on profiles.designation)
     designation = (req.designation or req.role_name or "").strip() or None
@@ -308,19 +392,16 @@ def invite_user(
 
     # 5. Save Site Assignments (if provided)
     if req.site_ids:
-        # Resolve client_id for each site
-        site_data = supabase.table("client_sites").select("id, client_id").in_("id", req.site_ids).execute().data or []
-        site_map = {s["id"]: s["client_id"] for s in site_data}
         site_records = [
             {
                 "tenant_id": target_tenant_id,
                 "user_id": new_user_id,
-                "client_id": site_map.get(sid, req.client_ids[0] if req.client_ids else None),
+                "client_id": site_map[sid],
                 "site_id": sid,
                 "assigned_by": user.id,
                 "status": "active"
             }
-            for sid in req.site_ids if site_map.get(sid) or req.client_ids
+            for sid in req.site_ids if sid in site_map
         ]
         if site_records:
             try:
@@ -330,31 +411,54 @@ def invite_user(
             except Exception as e:
                 print(f"Warning: Failed to insert site assignments: {e}")
 
-    # 6. Save Module Assignments
-    if req.modules:
-        module_records = [
-            {
-                "tenant_id": target_tenant_id,
-                "user_id": new_user_id,
-                "module_id": mid,
-                "assigned_by": user.id
-            }
-            for mid in req.modules
-        ]
+    # 6. Save Module & Sub-Module Assignments (single JSONB row per user)
+    if req.modules is not None or req.permissions is not None:
+        clean_modules = list(dict.fromkeys(mid.strip() for mid in (req.modules or []) if mid and mid.strip()))
+        clean_permissions = (
+            list(dict.fromkeys(pid.strip() for pid in req.permissions if pid and pid.strip()))
+            if req.permissions is not None
+            else None
+        )
+        row_payload: Dict[str, Any] = {
+            "tenant_id": target_tenant_id,
+            "user_id": new_user_id,
+            "module_ids": clean_modules,
+            "assigned_by": user.id,
+        }
+        if clean_permissions is not None:
+            row_payload["permission_ids"] = clean_permissions
         try:
             supabase.table("user_module_assignments").upsert(
-                module_records, on_conflict="tenant_id, user_id, module_id"
+                row_payload,
+                on_conflict="tenant_id, user_id",
             ).execute()
         except Exception as e:
             print(f"Warning: Failed to insert module assignments: {e}")
 
-    # 7. Fetch tenant organization name only when provisioned under a tenant
+    # 7. Fetch tenant organization name & welcome sender settings when provisioned under a tenant
     tenant_name: Optional[str] = None
+    welcome_from_email: Optional[str] = None
+    welcome_from_name: Optional[str] = None
     if target_tenant_id:
         try:
             t_resp = supabase.table("tenants").select("name").eq("id", target_tenant_id).execute()
             if t_resp.data:
                 tenant_name = t_resp.data[0].get("name") or None
+        except Exception:
+            pass
+        try:
+            es_resp = (
+                supabase.table("offer_email_settings")
+                .select("welcome_from_email, welcome_from_name, is_active")
+                .eq("tenant_id", target_tenant_id)
+                .limit(1)
+                .execute()
+            )
+            if es_resp.data:
+                es_row = es_resp.data[0]
+                if es_row.get("is_active", True) and es_row.get("welcome_from_email"):
+                    welcome_from_email = es_row.get("welcome_from_email")
+                    welcome_from_name = es_row.get("welcome_from_name")
         except Exception:
             pass
 
@@ -367,7 +471,9 @@ def invite_user(
         temporary_password=temp_password,
         organization_name=tenant_name,
         role_name=effective_role_name,
-        assigned_modules=req.modules
+        assigned_modules=req.modules,
+        from_email=welcome_from_email,
+        from_name=welcome_from_name,
     )
 
     return {
@@ -715,6 +821,14 @@ def update_user_permissions(
     if req.account_tier:
         _validate_tier_assignment(user, req.account_tier)
 
+    # Validate client_ids and site_ids belong to target_tenant_id before mutating assignments
+    site_map = _validate_tenant_clients_and_sites(
+        supabase,
+        target_tenant_id,
+        req.client_ids,
+        req.site_ids,
+    )
+
     # 2. Update profiles table
     profile_updates: Dict[str, Any] = {}
     if req.account_tier:
@@ -730,36 +844,41 @@ def update_user_permissions(
     if profile_updates:
         supabase.table("profiles").update(profile_updates).eq("id", target_user_id).execute()
 
-    # 3. Update Module Assignments
-    if req.modules is not None:
+    # 3. Update Module & Sub-Module Assignments (single JSONB row per user)
+    if req.modules is not None or req.permissions is not None:
+        row_payload: Dict[str, Any] = {
+            "tenant_id": target_tenant_id,
+            "user_id": target_user_id,
+            "assigned_by": user.id,
+        }
+        if req.modules is not None:
+            row_payload["module_ids"] = list(
+                dict.fromkeys(mid.strip() for mid in req.modules if mid and mid.strip())
+            )
+        if req.permissions is not None:
+            row_payload["permission_ids"] = list(
+                dict.fromkeys(pid.strip() for pid in req.permissions if pid and pid.strip())
+            )
         try:
-            supabase.table("user_module_assignments").delete().eq("user_id", target_user_id).execute()
+            supabase.table("user_module_assignments").upsert(
+                row_payload,
+                on_conflict="tenant_id, user_id",
+            ).execute()
         except Exception as e:
-            print(f"Warning deleting old module assignments: {e}")
-
-        if req.modules:
-            module_records = [
-                {
-                    "tenant_id": target_tenant_id,
-                    "user_id": target_user_id,
-                    "module_id": mid,
-                    "assigned_by": user.id
-                }
-                for mid in req.modules
-            ]
-            try:
-                supabase.table("user_module_assignments").upsert(
-                    module_records, on_conflict="tenant_id, user_id, module_id"
-                ).execute()
-            except Exception as e:
-                print(f"Warning inserting updated module assignments: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to update module and permission assignments: {e}",
+            )
 
     # 4. Update Client Assignments
     if req.client_ids is not None:
         try:
             supabase.table("user_client_assignments").delete().eq("user_id", target_user_id).execute()
         except Exception as e:
-            print(f"Warning deleting old client assignments: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to clear previous client assignments: {e}",
+            )
 
         if req.client_ids:
             client_records = [
@@ -777,14 +896,256 @@ def update_user_permissions(
                     client_records, on_conflict="tenant_id, user_id, client_id"
                 ).execute()
             except Exception as e:
-                print(f"Warning inserting updated client assignments: {e}")
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to update client assignments: {e}",
+                )
+
+    # 5. Update Site Assignments
+    if req.site_ids is not None:
+        try:
+            supabase.table("user_site_assignments").delete().eq("user_id", target_user_id).execute()
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to clear previous site assignments: {e}",
+            )
+
+        if req.site_ids:
+            site_records = [
+                {
+                    "tenant_id": target_tenant_id,
+                    "user_id": target_user_id,
+                    "client_id": site_map[sid],
+                    "site_id": sid,
+                    "assigned_by": user.id,
+                    "status": "active"
+                }
+                for sid in req.site_ids if sid in site_map
+            ]
+            if site_records:
+                try:
+                    supabase.table("user_site_assignments").upsert(
+                        site_records, on_conflict="tenant_id, user_id, site_id"
+                    ).execute()
+                except Exception as e:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to update site assignments: {e}",
+                    )
+
+    invalidate_auth_cache(user_id=target_user_id)
 
     return {
         "status": "success",
         "message": f"Permissions updated successfully for user {target_user_id}",
         "user_id": target_user_id,
         "modules": req.modules,
+        "permissions": req.permissions,
         "client_ids": req.client_ids,
+        "site_ids": req.site_ids,
         "account_tier": req.account_tier,
         "role_name": req.role_name
+    }
+
+
+class UpdateRolePermissionsRequest(BaseModel):
+    permission_ids: List[str]
+    tenant_id: Optional[str] = None
+
+
+@router.get("/roles/defaults")
+def get_tenant_role_permission_defaults(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
+):
+    """
+    Returns permission_ids grouped by account_tier ('tenant_user', 'tenant_admin',
+    'tenant_super_admin') for the active tenant so the Add User form only shows
+    sub-modules allowed by the selected role.
+    """
+    target_tenant_id = resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    roles_res = (
+        supabase.table("roles")
+        .select("id, name")
+        .eq("tenant_id", target_tenant_id)
+        .execute()
+    )
+    role_id_to_tier: Dict[str, str] = {}
+    name_to_tier = {
+        "Tenant Super Admin": "tenant_super_admin",
+        "Tenant Admin": "tenant_admin",
+        "User": "tenant_user",
+    }
+    for r in roles_res.data or []:
+        tier = name_to_tier.get(r.get("name", ""))
+        if tier and r.get("id"):
+            role_id_to_tier[r["id"]] = tier
+
+    rp_res = (
+        supabase.table("role_permissions")
+        .select("role_id, permission_id")
+        .eq("tenant_id", target_tenant_id)
+        .execute()
+    )
+    grouped: Dict[str, List[str]] = {
+        "tenant_user": [],
+        "tenant_admin": [],
+        "tenant_super_admin": [],
+    }
+    for row in rp_res.data or []:
+        tier = role_id_to_tier.get(row.get("role_id", ""))
+        pid = row.get("permission_id")
+        if tier and pid and pid not in grouped[tier]:
+            grouped[tier].append(pid)
+
+    return {
+        "status": "success",
+        "tenant_id": target_tenant_id,
+        "role_permissions": grouped,
+    }
+
+
+@router.get("/roles/permissions")
+def get_role_permissions_matrix(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_developer),
+):
+    """
+    Returns the tenant's roles, all granular permissions, and current role_permissions mappings.
+    Restricted to Developers only.
+    """
+    target_tenant_id = resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    roles_res = (
+        supabase.table("roles")
+        .select("id, name, description, is_system_default")
+        .eq("tenant_id", target_tenant_id)
+        .execute()
+    )
+    roles_data = roles_res.data or []
+
+    perms_res = (
+        supabase.table("permissions")
+        .select("id, module_id, action, description")
+        .order("module_id")
+        .execute()
+    )
+    perms_data = perms_res.data or []
+
+    modules_res = (
+        supabase.table("modules")
+        .select("id, name, sort_order")
+        .order("sort_order")
+        .execute()
+    )
+    modules_data = modules_res.data or []
+
+    rp_res = (
+        supabase.table("role_permissions")
+        .select("role_id, permission_id")
+        .eq("tenant_id", target_tenant_id)
+        .execute()
+    )
+    rp_map: Dict[str, List[str]] = {}
+    for row in rp_res.data or []:
+        rid = row.get("role_id")
+        pid = row.get("permission_id")
+        if rid and pid:
+            rp_map.setdefault(rid, []).append(pid)
+
+    role_order = {"Tenant Super Admin": 0, "Tenant Admin": 1, "User": 2}
+    roles_out = sorted(
+        [
+            {
+                **r,
+                "permission_ids": sorted(rp_map.get(r["id"], [])),
+            }
+            for r in roles_data
+        ],
+        key=lambda r: role_order.get(r.get("name", ""), 99),
+    )
+
+    return {
+        "status": "success",
+        "tenant_id": target_tenant_id,
+        "roles": roles_out,
+        "permissions": perms_data,
+        "modules": modules_data,
+    }
+
+
+@router.put("/roles/{role_id}/permissions")
+def update_role_permissions(
+    role_id: str,
+    req: UpdateRolePermissionsRequest,
+    user: AuthUser = Depends(require_developer),
+):
+    """
+    Replaces the granted permission_ids for a role within the target tenant.
+    Restricted to Developers only.
+    """
+    target_tenant_id = resolve_tenant_id(user, req.tenant_id)
+    supabase = get_supabase()
+
+    role_res = (
+        supabase.table("roles")
+        .select("id, name, tenant_id")
+        .eq("id", role_id)
+        .eq("tenant_id", target_tenant_id)
+        .limit(1)
+        .execute()
+    )
+    if not role_res.data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Role not found for this tenant.",
+        )
+
+    role_row = role_res.data[0]
+    if role_row.get("name") == "Tenant Super Admin":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tenant Super Admin always retains all permissions.",
+        )
+
+    requested_ids = sorted({pid.strip() for pid in req.permission_ids if pid and pid.strip()})
+    if requested_ids:
+        valid_res = (
+            supabase.table("permissions")
+            .select("id")
+            .in_("id", requested_ids)
+            .execute()
+        )
+        valid_ids = {r["id"] for r in (valid_res.data or [])}
+        invalid_ids = [pid for pid in requested_ids if pid not in valid_ids]
+        if invalid_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown permission IDs: {', '.join(invalid_ids)}",
+            )
+
+    supabase.table("role_permissions").delete().eq("tenant_id", target_tenant_id).eq("role_id", role_id).execute()
+
+    if requested_ids:
+        rows = [
+            {
+                "tenant_id": target_tenant_id,
+                "role_id": role_id,
+                "permission_id": pid,
+            }
+            for pid in requested_ids
+        ]
+        supabase.table("role_permissions").insert(rows).execute()
+
+    invalidate_auth_cache(tenant_id=target_tenant_id)
+
+    return {
+        "status": "success",
+        "message": f"Updated permissions for role '{role_row.get('name')}'.",
+        "role_id": role_id,
+        "permission_ids": requested_ids,
     }

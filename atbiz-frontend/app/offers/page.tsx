@@ -327,10 +327,12 @@ export default function OffersPage() {
     isAdmin,
     isDeveloper,
     canAccessModule,
+    hasPermission,
     logout,
   } = useAuth();
 
   const hasAccess = isAdmin || canAccessModule("offers") || canAccessModule("onboarding");
+  const canSendOffers = hasPermission("offers:send");
 
   // Navigation & Tabs
   const [activeTab, setActiveTab] = useState<"offers" | "templates">("offers");
@@ -2399,7 +2401,8 @@ export default function OffersPage() {
                 {/* Send Offer Email Panel */}
                 {activeOffer.offer_status !== "rejected" &&
                   activeOffer.offer_status !== "expired" &&
-                  activeOffer.offer_status !== "cancelled" && (
+                  activeOffer.offer_status !== "cancelled" &&
+                  canSendOffers && (
                     <form onSubmit={handleSendOfferEmail} className="p-4 border border-slate-200 rounded-xl space-y-3">
                       <div className="font-bold text-slate-900 flex items-center gap-1.5">
                         <Mail className="w-4 h-4 text-slate-700" />
