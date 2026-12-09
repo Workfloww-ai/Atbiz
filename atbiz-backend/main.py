@@ -40,21 +40,35 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Enable CORS for Next.js frontend (local dev, Vercel deployments, and configured origins)
-cors_origins = [
-    origin.strip().rstrip("/")
-    for origin in os.getenv("CORS_ORIGINS", "").split(",")
-    if origin.strip()
-]
-if settings.FRONTEND_URL:
-    frontend_origin = settings.FRONTEND_URL.strip().rstrip("/")
-    if frontend_origin and frontend_origin not in cors_origins:
-        cors_origins.append(frontend_origin)
+def build_cors_config() -> dict:
+    """Build strict CORS configuration from CORS_ORIGINS, FRONTEND_URL, and ENVIRONMENT."""
+    cors_origins = [
+        origin.strip().rstrip("/")
+        for origin in os.getenv("CORS_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+    if settings.FRONTEND_URL:
+        frontend_origin = settings.FRONTEND_URL.strip().rstrip("/")
+        if frontend_origin and frontend_origin not in cors_origins:
+            cors_origins.append(frontend_origin)
 
+    is_local = os.getenv("ENVIRONMENT", "").strip().lower() == "local"
+    allow_origin_regex = (
+        r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?$"
+        if is_local
+        else None
+    )
+    return {
+        "allow_origins": cors_origins,
+        "allow_origin_regex": allow_origin_regex,
+    }
+
+
+_cors_cfg = build_cors_config()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?$|^https://([a-zA-Z0-9-]+\.)+vercel\.app$",
+    allow_origins=_cors_cfg["allow_origins"],
+    allow_origin_regex=_cors_cfg["allow_origin_regex"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

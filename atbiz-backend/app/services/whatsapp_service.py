@@ -1,25 +1,132 @@
+import json
 import re
 import time
 import base64
 import requests
 from typing import Dict, Any, Optional, Tuple
 from app.config import settings
+from app.database import get_supabase
 from app.services.gdrive_service import GoogleDriveService
 from app.services.ingestion_service import IngestionService
 
 GRAPH_API_URL = "https://graph.facebook.com/v21.0"
 
-# In-memory deduplication cache: stores processed msg_ids for 24 hours
+# Fallback in-memory deduplication cache if Postgres table is not yet migrated
 _PROCESSED_MESSAGES: Dict[str, float] = {}
 
+
 class WhatsAppService:
-    def __init__(self):
+    def __init__(self, tenant_id: Optional[str] = None):
+        self.tenant_id = tenant_id
         self.api_token = settings.WHATSAPP_API_TOKEN
         self.phone_number_id = settings.WHATSAPP_PHONE_NUMBER_ID
         self.dovesoft_key = settings.DOVESOFT_API_KEY
         self.dovesoft_waba = settings.DOVESOFT_WABA_NUMBER
         self.gdrive = GoogleDriveService()
-        self.ingestion = IngestionService()
+
+    def _normalize_digits(self, value: Optional[str]) -> str:
+        return re.sub(r"\D", "", str(value or ""))
+
+    def _extract_event_routing_keys(self, event_data: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+        """Extract (phone_number_id, waba_number) from Meta or Dovesoft webhook payloads."""
+        phone_number_id: Optional[str] = None
+        waba_number: Optional[str] = None
+
+        for entry in event_data.get("entry") or []:
+            for change in entry.get("changes") or []:
+                metadata = (change.get("value") or {}).get("metadata") or {}
+                if not phone_number_id and metadata.get("phone_number_id"):
+                    phone_number_id = str(metadata["phone_number_id"]).strip()
+                if not waba_number and metadata.get("display_phone_number"):
+                    waba_number = self._normalize_digits(metadata["display_phone_number"])
+
+        if not phone_number_id:
+            raw_pid = event_data.get("phone_number_id") or event_data.get("phoneNumberId")
+            if raw_pid:
+                phone_number_id = str(raw_pid).strip()
+
+        if not waba_number:
+            raw_waba = (
+                event_data.get("wabaNumber")
+                or event_data.get("waba_number")
+                or event_data.get("businessNumber")
+                or event_data.get("to")
+            )
+            if raw_waba:
+                waba_number = self._normalize_digits(raw_waba)
+
+        return phone_number_id, waba_number
+
+    def _resolve_tenant_for_event(self, event_data: Dict[str, Any]) -> str:
+        """Map incoming WhatsApp WABA number or phone_number_id to its tenant_id."""
+        if self.tenant_id:
+            return self.tenant_id
+
+        phone_number_id, waba_number = self._extract_event_routing_keys(event_data)
+
+        # 1. Check optional env mapping WHATSAPP_TENANT_MAP
+        raw_map = (getattr(settings, "WHATSAPP_TENANT_MAP", "") or "").strip()
+        if raw_map:
+            try:
+                env_map = json.loads(raw_map)
+                if isinstance(env_map, dict):
+                    if phone_number_id and phone_number_id in env_map:
+                        return str(env_map[phone_number_id])
+                    if waba_number and waba_number in env_map:
+                        return str(env_map[waba_number])
+            except Exception:
+                pass
+
+        # 2. Check active tenants' settings in Postgres
+        if phone_number_id or waba_number:
+            try:
+                supabase = get_supabase()
+                res = (
+                    supabase.table("tenants")
+                    .select("id, settings")
+                    .eq("status", "active")
+                    .execute()
+                )
+                for row in res.data or []:
+                    t_id = row.get("id")
+                    t_settings = row.get("settings") or {}
+                    cfg_pid = str(t_settings.get("whatsapp_phone_number_id") or "").strip()
+                    cfg_waba = self._normalize_digits(
+                        t_settings.get("whatsapp_waba_number")
+                        or t_settings.get("dovesoft_waba_number")
+                    )
+                    if phone_number_id and cfg_pid and phone_number_id == cfg_pid:
+                        return t_id
+                    if waba_number and cfg_waba and waba_number == cfg_waba:
+                        return t_id
+            except Exception as e:
+                print(f"[WhatsApp] Tenant routing lookup warning: {type(e).__name__}")
+
+        return settings.DEFAULT_TENANT_ID
+
+    def _is_duplicate_and_mark(self, msg_id: str, tenant_id: str) -> bool:
+        """Atomically record msg_id in Postgres; returns True if already processed."""
+        now = time.time()
+        try:
+            supabase = get_supabase()
+            supabase.table("whatsapp_processed_messages").insert({
+                "message_id": msg_id,
+                "tenant_id": tenant_id,
+            }).execute()
+            return False
+        except Exception as e:
+            err_lower = str(e).lower()
+            if "duplicate" in err_lower or "unique" in err_lower or "23505" in err_lower:
+                return True
+
+        # Fallback if Postgres deduplication table is not yet applied
+        stale_keys = [k for k, t in _PROCESSED_MESSAGES.items() if now - t > 86400]
+        for k in stale_keys:
+            _PROCESSED_MESSAGES.pop(k, None)
+        if msg_id in _PROCESSED_MESSAGES:
+            return True
+        _PROCESSED_MESSAGES[msg_id] = now
+        return False
 
     def send_text_message(self, to_phone: str, message: str) -> Dict[str, Any]:
         """Send a WhatsApp text message to a sender (Meta Cloud API or Dovesoft)."""
@@ -38,15 +145,15 @@ class WhatsAppService:
                 "text": {"body": message}
             }
             try:
-                print(f"[WhatsApp] Sending reply to {clean_phone} via Dovesoft ({settings.DOVESOFT_SEND_URL})...")
+                print("[WhatsApp] Sending reply via Dovesoft...")
                 resp = requests.post(settings.DOVESOFT_SEND_URL, headers=headers, json=payload, timeout=10)
-                print(f"[WhatsApp] Send response: HTTP {resp.status_code} - {resp.text}")
+                print(f"[WhatsApp] Dovesoft send response: HTTP {resp.status_code}")
                 try:
                     return resp.json()
                 except Exception:
                     return {"status": resp.status_code, "text": resp.text}
             except Exception as e:
-                print(f"[Dovesoft] Error sending reply to {to_phone}: {e}")
+                print(f"[Dovesoft] Error sending reply: {type(e).__name__}")
                 return {"error": str(e)}
 
         # 2. Otherwise send via Meta Cloud API
@@ -70,7 +177,7 @@ class WhatsAppService:
             resp = requests.post(url, headers=headers, json=payload, timeout=10)
             return resp.json()
         except Exception as e:
-            print(f"[WhatsApp] Error sending message to {to_phone}: {e}")
+            print(f"[WhatsApp] Error sending message: {type(e).__name__}")
             return {"error": str(e)}
 
     def download_dovesoft_media(self, media_id: str) -> Tuple[Optional[bytes], Optional[str]]:
@@ -90,7 +197,7 @@ class WhatsAppService:
             "wabaNumber": self.dovesoft_waba,
         }
         params = {"mediaId": media_id}
-        print(f"[Dovesoft] Requesting media download from {url} (mediaId={media_id})...")
+        print("[Dovesoft] Requesting media download...")
 
         for attempt in range(1, 4):
             try:
@@ -156,7 +263,7 @@ class WhatsAppService:
         target_url = direct_url if (direct_url and direct_url.startswith("http")) else (media_id if (media_id and media_id.startswith("http")) else None)
         if target_url:
             try:
-                print(f"[WhatsApp] Downloading media from direct URL: {target_url}")
+                print("[WhatsApp] Downloading media from direct URL...")
                 res = requests.get(target_url, timeout=30)
                 if res.status_code == 200:
                     mime_type = res.headers.get("Content-Type", "application/pdf")
@@ -200,10 +307,8 @@ class WhatsAppService:
         Saves files directly into Google Drive 'WhatsApp' folder without touching Supabase.
         """
         now = time.time()
-        # Clean up deduplication cache older than 24 hours
-        stale_keys = [k for k, t in _PROCESSED_MESSAGES.items() if now - t > 86400]
-        for k in stale_keys:
-            _PROCESSED_MESSAGES.pop(k, None)
+        resolved_tenant_id = self._resolve_tenant_for_event(event_data)
+        self.ingestion = IngestionService(tenant_id=resolved_tenant_id)
 
         entries = event_data.get("entry") or []
         results = []
@@ -272,11 +377,9 @@ class WhatsAppService:
                 for msg in messages:
                     msg_id = msg.get("id")
                     # Deduplication: ignore if message ID was already processed
-                    if msg_id:
-                        if msg_id in _PROCESSED_MESSAGES:
-                            print(f"[WhatsApp Webhook] Skipping duplicate message {msg_id}")
-                            continue
-                        _PROCESSED_MESSAGES[msg_id] = now
+                    if msg_id and self._is_duplicate_and_mark(msg_id, resolved_tenant_id):
+                        print("[WhatsApp Webhook] Skipping duplicate message.")
+                        continue
 
                     sender_wa_id = msg.get("from")
                     sender_name = contacts.get(sender_wa_id) or "Team Member"
@@ -292,7 +395,7 @@ class WhatsAppService:
                         clean_filename = re.sub(r'[^\w\.\-]', '_', orig_filename)
                         safe_file_name = f"{sender_wa_id}_{clean_filename}"
 
-                        print(f"[WhatsApp] Processing incoming document: {clean_filename} (media_id: {media_id}, url: {doc_url}) from {sender_wa_id}")
+                        print("[WhatsApp] Processing incoming document...")
                         file_bytes, mime_or_err = self.download_media_bytes(media_id, direct_url=doc_url)
                         if not file_bytes:
                             print(f"❌ [WhatsApp] Media download failed: {mime_or_err}")
@@ -307,7 +410,7 @@ class WhatsAppService:
                         drive_file_id = None
                         try:
                             whatsapp_folder_id = self.gdrive.get_whatsapp_folder_id()
-                            print(f"[WhatsApp] Uploading to Google Drive folder '{whatsapp_folder_id}' as '{safe_file_name}'...")
+                            print(f"[WhatsApp] Uploading to Google Drive folder '{whatsapp_folder_id}'...")
                             drive_file = self.gdrive.upload_file(
                                 folder_id=whatsapp_folder_id,
                                 file_name=safe_file_name,
@@ -315,7 +418,7 @@ class WhatsAppService:
                                 mime_type=mime_or_err or "application/pdf"
                             )
                             drive_file_id = drive_file.get("id")
-                            print(f"✅ [WhatsApp] Resume successfully saved to Drive 'WhatsApp' folder: {safe_file_name} (ID: {drive_file_id})")
+                            print(f"✅ [WhatsApp] Resume successfully saved to Drive 'WhatsApp' folder (ID: {drive_file_id})")
                         except Exception as drive_err:
                             print(f"❌ [WhatsApp] Failed to save to Drive: {drive_err}")
                             results.append({"status": "drive_upload_failed", "error": str(drive_err)})

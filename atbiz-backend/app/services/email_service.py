@@ -28,7 +28,9 @@ class EmailService:
         temporary_password: str,
         organization_name: Optional[str] = None,
         role_name: str = "Team Member",
-        assigned_modules: Optional[list] = None
+        assigned_modules: Optional[list] = None,
+        from_email: Optional[str] = None,
+        from_name: Optional[str] = None,
     ) -> bool:
         login_url = f"{settings.FRONTEND_URL}/login"
         modules_str = ", ".join(assigned_modules) if assigned_modules else "Standard Access"
@@ -94,6 +96,16 @@ class EmailService:
         """
 
         if settings.RESEND_API_KEY:
+            custom_from_email = (from_email or "").strip()
+            custom_from_name = (from_name or "").strip()
+            if custom_from_email and "@" in custom_from_email and "\r" not in custom_from_email and "\n" not in custom_from_email:
+                from_header = (
+                    formataddr((custom_from_name, custom_from_email))
+                    if custom_from_name and "\r" not in custom_from_name and "\n" not in custom_from_name
+                    else custom_from_email
+                )
+            else:
+                from_header = settings.RESEND_FROM_EMAIL
             try:
                 res = httpx.post(
                     "https://api.resend.com/emails",
@@ -102,7 +114,7 @@ class EmailService:
                         "Content-Type": "application/json"
                     },
                     json={
-                        "from": settings.RESEND_FROM_EMAIL,
+                        "from": from_header,
                         "to": [to_email],
                         "subject": subject,
                         "html": html_content

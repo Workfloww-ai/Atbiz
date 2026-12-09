@@ -70,23 +70,39 @@ def get_sync_status(
     # Query live candidate count, duplicates count, and tenant-scoped sync_runs
     try:
         sb = get_supabase()
-        res = sb.table("candidates").select("id, created_at, extracted_attributes", count="exact").eq("tenant_id", t_id).order("created_at", desc=True).execute()
-        cands_data = res.data or []
-        total_unique = len(cands_data)
-
-        # Count duplicate resume files and candidates with duplicates
+        total_unique = 0
         duplicate_files_count = 0
         candidates_with_duplicates = 0
-        for c in cands_data:
-            attrs = c.get("extracted_attributes") or {}
-            dup_files = attrs.get("duplicate_files") or []
-            flags = attrs.get("flags") or []
-            if dup_files:
-                duplicate_files_count += len(dup_files)
-                candidates_with_duplicates += 1
-            elif "duplicate_resume_uploaded" in flags:
-                duplicate_files_count += 1
-                candidates_with_duplicates += 1
+        latest_cand_time = None
+
+        used_rpc = False
+        try:
+            cnt_res = sb.rpc("get_ingest_candidate_counts", {"p_tenant_id": t_id}).execute()
+            if isinstance(cnt_res.data, dict):
+                total_unique = int(cnt_res.data.get("total_candidates") or 0)
+                duplicate_files_count = int(cnt_res.data.get("duplicate_files_count") or 0)
+                candidates_with_duplicates = int(cnt_res.data.get("candidates_with_duplicates") or 0)
+                latest_cand_time = cnt_res.data.get("latest_created_at")
+                used_rpc = True
+        except Exception:
+            used_rpc = False
+
+        if not used_rpc:
+            res = sb.table("candidates").select("id, created_at, extracted_attributes", count="exact").eq("tenant_id", t_id).order("created_at", desc=True).execute()
+            cands_data = res.data or []
+            total_unique = res.count if res.count is not None else len(cands_data)
+            latest_cand_time = cands_data[0].get("created_at") if cands_data else None
+
+            for c in cands_data:
+                attrs = c.get("extracted_attributes") or {}
+                dup_files = attrs.get("duplicate_files") or []
+                flags = attrs.get("flags") or []
+                if dup_files:
+                    duplicate_files_count += len(dup_files)
+                    candidates_with_duplicates += 1
+                elif "duplicate_resume_uploaded" in flags:
+                    duplicate_files_count += 1
+                    candidates_with_duplicates += 1
 
         latest_completed = None
         try:
@@ -125,10 +141,8 @@ def get_sync_status(
         status["candidates_with_duplicates"] = candidates_with_duplicates
         status["last_synced_resumes_count"] = total_scanned
 
-        if not status["last_synced_at"] and cands_data:
-            latest_cand_time = cands_data[0].get("created_at")
-            if latest_cand_time:
-                status["last_synced_at"] = latest_cand_time
+        if not status["last_synced_at"] and latest_cand_time:
+            status["last_synced_at"] = latest_cand_time
 
         if status["last_synced_at"]:
             try:
@@ -169,7 +183,7 @@ def trigger_sync(
     t_id = resolve_tenant_id(user, tenant_id)
     effective_root_folder_id = _resolve_authorized_drive_root(get_supabase(), t_id, user, root_folder_id)
     stale_mins = 0 if force else 10
-    run_id = scheduler._acquire_db_lock(triggered_by="manual", stale_minutes=stale_mins)
+    run_id = scheduler._acquire_db_lock(tenant_id=t_id, triggered_by="manual", stale_minutes=stale_mins)
     if not run_id:
         raise HTTPException(
             status_code=409,

@@ -13,6 +13,8 @@ class Settings:
         SUPABASE_URL = "https://lhmcqiwjdgtszxyjvtuj.supabase.co"
     
     SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY", "")
+    SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")
+    AUTH_CACHE_TTL_SECONDS = int(os.getenv("AUTH_CACHE_TTL_SECONDS", "45"))
 
     # Default Organization Tenant (from Phase 1 seed data)
     DEFAULT_TENANT_ID = os.getenv("DEFAULT_TENANT_ID", "a0000000-0000-0000-0000-000000000001")
@@ -28,11 +30,14 @@ class Settings:
     MAX_RESUME_SIZE_MB = int(os.getenv("MAX_RESUME_SIZE_MB", "15"))
 
     # WhatsApp Configuration (Meta Cloud API & Dovesoft)
-    WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "atbiz_whatsapp_verify_token_2026")
+    WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
+    WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "") or os.getenv("META_APP_SECRET", "")
     WHATSAPP_API_TOKEN = os.getenv("WHATSAPP_API_TOKEN", "")
     WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
     DOVESOFT_API_KEY = os.getenv("DOVESOFT_API_KEY", "")
     DOVESOFT_WABA_NUMBER = os.getenv("DOVESOFT_WABA_NUMBER", os.getenv("WABA_NUMBER", ""))
+    DOVESOFT_WEBHOOK_SECRET = os.getenv("DOVESOFT_WEBHOOK_SECRET", "")
+    WHATSAPP_TENANT_MAP = os.getenv("WHATSAPP_TENANT_MAP", "")
     DOVESOFT_DOWNLOAD_URL = os.getenv("DOVESOFT_DOWNLOAD_URL", "https://api.dovesoft.io/REST/directApi/downloadAttachmentFile")
     DOVESOFT_SEND_URL = os.getenv("DOVESOFT_SEND_URL") or os.getenv("DOVESOFT_WHATSAPP_URL") or "https://api.dovesoft.io/REST/directApi/message"
 

@@ -223,42 +223,72 @@ def get_clients_and_sites_tree(
     # 2. Fetch sites
     sites = supabase.table("client_sites").select("id, client_id, state, site_name, site_code").eq("tenant_id", t_id).execute().data or []
 
-    # 3. Fetch applications and candidates to compute candidate counts and positions
-    apps = supabase.table("applications").select("client_id, site_id, candidate_id").eq("tenant_id", t_id).execute().data or []
-    cands = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").eq("tenant_id", t_id).execute().data or []
-    cands_map = {c["id"]: c for c in cands}
+    # 3. Compute candidate/client/site/role counts via SQL GROUP BY / COUNT(*) RPC
+    site_counts: Dict[str, int] = {}
+    client_counts: Dict[str, int] = {}
+    site_roles: Dict[str, Dict[str, int]] = {}  # { site_id: { role_name: count } }
+    total_count = 0
+    used_tree_rpc = False
 
     if not user.is_admin:
         sites = [s for s in sites if user.can_access_site(s.get("id"), s.get("client_id"))]
         accessible_client_ids = {s["client_id"] for s in sites if s.get("client_id")} | set(user.assigned_client_ids)
         clients = [c for c in clients if c["id"] in accessible_client_ids]
-        apps = [a for a in apps if user.can_access_site(a.get("site_id"), a.get("client_id"))]
 
-    site_counts = {}
-    client_counts = {}
-    site_roles = {}  # { site_id: { role_name: count } }
+    try:
+        rpc_res = supabase.rpc("get_candidate_tree_counts", {
+            "p_tenant_id": t_id,
+            "p_is_admin": user.is_admin,
+            "p_assigned_client_ids": user.assigned_client_ids or None,
+            "p_assigned_site_ids": user.assigned_site_ids or None,
+        }).execute()
+        if isinstance(rpc_res.data, dict):
+            total_count = int(rpc_res.data.get("total_count") or 0)
+            client_counts = {k: int(v) for k, v in (rpc_res.data.get("client_counts") or {}).items()}
+            site_counts = {k: int(v) for k, v in (rpc_res.data.get("site_counts") or {}).items()}
+            site_roles = {
+                s_id: {r_name: int(r_cnt) for r_name, r_cnt in (roles_obj or {}).items()}
+                for s_id, roles_obj in (rpc_res.data.get("site_roles") or {}).items()
+            }
+            used_tree_rpc = True
+    except Exception:
+        used_tree_rpc = False
 
-    for a in apps:
-        c_id = a.get("client_id")
-        s_id = a.get("site_id")
-        cand_id = a.get("candidate_id")
-        cand = cands_map.get(cand_id)
-        if not cand:
-            continue
-        if c_id:
-            client_counts[c_id] = client_counts.get(c_id, 0) + 1
-        if s_id:
-            site_counts[s_id] = site_counts.get(s_id, 0) + 1
-            attrs = cand.get("extracted_attributes") or {}
-            locs = attrs.get("locations_present") or []
-            matched_loc = next((l for l in locs if l.get("site_id") == s_id), None)
-            if matched_loc and matched_loc.get("role_name"):
-                role = matched_loc["role_name"]
-            else:
-                parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
-                role = parts[2] if len(parts) >= 3 else "General"
-            site_roles.setdefault(s_id, {})
-            site_roles[s_id][role] = site_roles[s_id].get(role, 0) + 1
+    if not used_tree_rpc:
+        apps = supabase.table("applications").select("client_id, site_id, candidate_id").eq("tenant_id", t_id).execute().data or []
+        cands = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").eq("tenant_id", t_id).execute().data or []
+        cands_map = {c["id"]: c for c in cands}
+
+        if not user.is_admin:
+            apps = [a for a in apps if user.can_access_site(a.get("site_id"), a.get("client_id"))]
+
+        for a in apps:
+            c_id = a.get("client_id")
+            s_id = a.get("site_id")
+            cand_id = a.get("candidate_id")
+            cand = cands_map.get(cand_id)
+            if not cand:
+                continue
+            if c_id:
+                client_counts[c_id] = client_counts.get(c_id, 0) + 1
+            if s_id:
+                site_counts[s_id] = site_counts.get(s_id, 0) + 1
+                attrs = cand.get("extracted_attributes") or {}
+                locs = attrs.get("locations_present") or []
+                matched_loc = next((l for l in locs if l.get("site_id") == s_id), None)
+                if matched_loc and matched_loc.get("role_name"):
+                    role = matched_loc["role_name"]
+                else:
+                    parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
+                    role = parts[2] if len(parts) >= 3 else "General"
+                site_roles.setdefault(s_id, {})
+                site_roles[s_id][role] = site_roles[s_id].get(role, 0) + 1
+
+        total_count = (
+            len(cands)
+            if user.is_admin
+            else len({a["candidate_id"] for a in apps if a.get("candidate_id") in cands_map})
+        )
 
     # 4. Fetch active drive_tree from tenant settings
     drive_tree = None
@@ -341,11 +371,6 @@ def get_clients_and_sites_tree(
             "sites": site_items
         })
 
-    total_count = (
-        len(cands)
-        if user.is_admin
-        else len({a["candidate_id"] for a in apps if a.get("candidate_id") in cands_map})
-    )
     return {
         "total_count": total_count,
         "tree": tree
@@ -373,47 +398,10 @@ def list_candidates(
     t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
-    start = (page - 1) * limit
+    start = max(0, (page - 1) * limit)
     end = start + limit - 1
 
-    query = supabase.table("candidates")\
-        .select("id, first_name, last_name, email, phone, dob, location, last_qualification, drive_file_id, drive_folder_path, extracted_attributes, created_at", count="exact")\
-        .eq("tenant_id", t_id)
-
-    if search:
-        query = query.or_(f"first_name.ilike.%{search}%,phone.ilike.%{search}%,email.ilike.%{search}%,location.ilike.%{search}%")
-
-    # Candidate ID filters from role, site, client, or status
-    filtered_candidate_ids = None
-
-    if role:
-        if site_id:
-            # Candidate must have this role specifically at this site
-            # 1. Via multi-location entry
-            m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
-                "extracted_attributes", {"locations_present": [{"site_id": site_id, "role_name": role}]}
-            ).execute().data or []
-            # 2. Or via drive folder path
-            m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
-            role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
-            filtered_candidate_ids = role_cand_ids
-        elif client_id:
-            # Candidate must have this role at this client
-            m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
-                "extracted_attributes", {"locations_present": [{"client_id": client_id, "role_name": role}]}
-            ).execute().data or []
-            m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
-            role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
-            filtered_candidate_ids = role_cand_ids
-        else:
-            # Global role filter
-            m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
-            m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
-                "extracted_attributes", {"locations_present": [{"role_name": role}]}
-            ).execute().data or []
-            filtered_candidate_ids = set([c["id"] for c in m1] + [c["id"] for c in m2])
-
-    # Enforce client/site scoping for non-admin users
+    # Enforce client/site scoping for non-admin users early
     if not user.is_admin:
         if not user.assigned_client_ids and not user.assigned_site_ids:
             return {"data": [], "count": 0, "page": page, "limit": limit}
@@ -430,90 +418,158 @@ def list_candidates(
             if not user.can_access_site(site_id, effective_client_id):
                 raise HTTPException(status_code=403, detail="Access denied for this site")
 
+    # Primary path: SQL JOIN / EXISTS filtering and pagination via search_candidates_page RPC
+    candidate_list: List[Dict[str, Any]] = []
+    total_candidates_count: Optional[int] = None
+    used_search_rpc = False
+    try:
+        rpc_res = supabase.rpc("search_candidates_page", {
+            "p_tenant_id": t_id,
+            "p_is_admin": user.is_admin,
+            "p_assigned_client_ids": user.assigned_client_ids or None,
+            "p_assigned_site_ids": user.assigned_site_ids or None,
+            "p_client_id": client_id,
+            "p_site_id": site_id,
+            "p_role": role,
+            "p_status": status,
+            "p_search": search,
+            "p_sort_by": sort_by or "created_at",
+            "p_sort_order": sort_order or "desc",
+            "p_limit": limit,
+            "p_offset": start,
+        }).execute()
+        if isinstance(rpc_res.data, dict) and "candidates" in rpc_res.data:
+            candidate_list = list(rpc_res.data.get("candidates") or [])
+            total_candidates_count = int(rpc_res.data.get("total_count") or 0)
+            used_search_rpc = True
+    except Exception:
+        used_search_rpc = False
+
+    if not used_search_rpc:
+        query = supabase.table("candidates")\
+            .select("id, first_name, last_name, email, phone, dob, location, last_qualification, drive_file_id, drive_folder_path, extracted_attributes, created_at", count="exact")\
+            .eq("tenant_id", t_id)
+
+        if search:
+            import re
+            safe_search = re.sub(r"[,()\"']", " ", search).strip()
+            if safe_search:
+                query = query.or_(f"first_name.ilike.%{safe_search}%,phone.ilike.%{safe_search}%,email.ilike.%{safe_search}%,location.ilike.%{safe_search}%")
+
+        # Candidate ID filters from role, site, client, or status
+        filtered_candidate_ids = None
+
+        if role:
+            if site_id:
+                m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
+                    "extracted_attributes", {"locations_present": [{"site_id": site_id, "role_name": role}]}
+                ).execute().data or []
+                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
+                role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
+                filtered_candidate_ids = role_cand_ids
+            elif client_id:
+                m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
+                    "extracted_attributes", {"locations_present": [{"client_id": client_id, "role_name": role}]}
+                ).execute().data or []
+                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
+                role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
+                filtered_candidate_ids = role_cand_ids
+            else:
+                m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
+                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
+                    "extracted_attributes", {"locations_present": [{"role_name": role}]}
+                ).execute().data or []
+                filtered_candidate_ids = set([c["id"] for c in m1] + [c["id"] for c in m2])
+
+        status_filter = (status or "").strip()
+        has_status_filter = bool(status_filter and status_filter.lower() != "all")
+
+        # If site_id, client_id, status, or non-admin scoping is active, join through applications
+        if site_id or client_id or has_status_filter or not user.is_admin:
+            def _build_elig_app_query():
+                q = supabase.table("applications")\
+                    .select("id, candidate_id, client_id, site_id, stage, status")\
+                    .eq("tenant_id", t_id)\
+                    .order("id")
+                if site_id:
+                    q = q.eq("site_id", site_id)
+                if client_id:
+                    q = q.eq("client_id", client_id)
+                return _apply_user_scope_to_app_query(q, user)
+
+            app_rows = _fetch_all_rows(_build_elig_app_query)
+            if not user.is_admin:
+                app_rows = [
+                    row for row in app_rows
+                    if user.can_access_site(row.get("site_id"), row.get("client_id"))
+                ]
+            if has_status_filter and app_rows:
+                elig_cycles = _fetch_latest_screening_cycles(
+                    supabase,
+                    t_id,
+                    [row["id"] for row in app_rows if row.get("id")],
+                )
+                app_rows = [
+                    row for row in app_rows
+                    if _application_matches_status(row, elig_cycles.get(row.get("id")), status_filter)
+                ]
+            app_cand_ids = set(row["candidate_id"] for row in app_rows)
+            if filtered_candidate_ids is not None:
+                filtered_candidate_ids = filtered_candidate_ids.intersection(app_cand_ids)
+            else:
+                filtered_candidate_ids = app_cand_ids
+
+        # When both role and site_id/client_id are filtered, ensure exact alignment with meta/tree role resolution
+        if role and (site_id or client_id) and filtered_candidate_ids:
+            c_rows = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").in_("id", list(filtered_candidate_ids)).execute().data or []
+            verified_ids = set()
+            for cand in c_rows:
+                attrs = cand.get("extracted_attributes") or {}
+                locs = attrs.get("locations_present") or []
+                cand_role = None
+                if site_id:
+                    matched_loc = next((l for l in locs if l.get("site_id") == site_id), None)
+                    if matched_loc and matched_loc.get("role_name"):
+                        cand_role = matched_loc["role_name"]
+                elif client_id:
+                    matched_loc = next((l for l in locs if l.get("client_id") == client_id), None)
+                    if matched_loc and matched_loc.get("role_name"):
+                        cand_role = matched_loc["role_name"]
+
+                if not cand_role:
+                    parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
+                    cand_role = parts[2] if len(parts) >= 3 else "General"
+
+                if cand_role and cand_role.strip().lower() == role.strip().lower():
+                    verified_ids.add(cand["id"])
+
+            filtered_candidate_ids = verified_ids
+
+        if filtered_candidate_ids is not None:
+            if not filtered_candidate_ids:
+                return {"data": [], "count": 0, "page": page, "limit": limit}
+            query = query.in_("id", list(filtered_candidate_ids))
+
+        valid_sort_columns = {
+            "name": "first_name",
+            "first_name": "first_name",
+            "phone": "phone",
+            "location": "location",
+            "email": "email",
+            "created_at": "created_at",
+            "date": "created_at",
+        }
+        col = valid_sort_columns.get((sort_by or "").lower(), "created_at")
+        desc = ((sort_order or "").lower() == "desc")
+
+        query = query.order(col, desc=desc).range(start, end)
+        res = query.execute()
+        candidate_list = res.data or []
+        total_candidates_count = res.count if res.count is not None else len(candidate_list)
+
     status_filter = (status or "").strip()
     has_status_filter = bool(status_filter and status_filter.lower() != "all")
-
-    # If site_id, client_id, status, or non-admin scoping is active, join through applications
-    if site_id or client_id or has_status_filter or not user.is_admin:
-        def _build_elig_app_query():
-            q = supabase.table("applications")\
-                .select("id, candidate_id, client_id, site_id, stage, status")\
-                .eq("tenant_id", t_id)\
-                .order("id")
-            if site_id:
-                q = q.eq("site_id", site_id)
-            if client_id:
-                q = q.eq("client_id", client_id)
-            return _apply_user_scope_to_app_query(q, user)
-
-        app_rows = _fetch_all_rows(_build_elig_app_query)
-        if not user.is_admin:
-            app_rows = [
-                row for row in app_rows
-                if user.can_access_site(row.get("site_id"), row.get("client_id"))
-            ]
-        if has_status_filter and app_rows:
-            elig_cycles = _fetch_latest_screening_cycles(
-                supabase,
-                t_id,
-                [row["id"] for row in app_rows if row.get("id")],
-            )
-            app_rows = [
-                row for row in app_rows
-                if _application_matches_status(row, elig_cycles.get(row.get("id")), status_filter)
-            ]
-        app_cand_ids = set(row["candidate_id"] for row in app_rows)
-        if filtered_candidate_ids is not None:
-            filtered_candidate_ids = filtered_candidate_ids.intersection(app_cand_ids)
-        else:
-            filtered_candidate_ids = app_cand_ids
-
-    # When both role and site_id/client_id are filtered, ensure exact alignment with meta/tree role resolution
-    if role and (site_id or client_id) and filtered_candidate_ids:
-        c_rows = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").in_("id", list(filtered_candidate_ids)).execute().data or []
-        verified_ids = set()
-        for cand in c_rows:
-            attrs = cand.get("extracted_attributes") or {}
-            locs = attrs.get("locations_present") or []
-            cand_role = None
-            if site_id:
-                matched_loc = next((l for l in locs if l.get("site_id") == site_id), None)
-                if matched_loc and matched_loc.get("role_name"):
-                    cand_role = matched_loc["role_name"]
-            elif client_id:
-                matched_loc = next((l for l in locs if l.get("client_id") == client_id), None)
-                if matched_loc and matched_loc.get("role_name"):
-                    cand_role = matched_loc["role_name"]
-
-            if not cand_role:
-                parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
-                cand_role = parts[2] if len(parts) >= 3 else "General"
-
-            if cand_role and cand_role.strip().lower() == role.strip().lower():
-                verified_ids.add(cand["id"])
-
-        filtered_candidate_ids = verified_ids
-
-    if filtered_candidate_ids is not None:
-        if not filtered_candidate_ids:
-            return {"data": [], "count": 0, "page": page, "limit": limit}
-        query = query.in_("id", list(filtered_candidate_ids))
-
-    valid_sort_columns = {
-        "name": "first_name",
-        "first_name": "first_name",
-        "phone": "phone",
-        "location": "location",
-        "email": "email",
-        "created_at": "created_at",
-        "date": "created_at",
-    }
-    col = valid_sort_columns.get((sort_by or "").lower(), "created_at")
     desc = ((sort_order or "").lower() == "desc")
-
-    query = query.order(col, desc=desc).range(start, end)
-    res = query.execute()
-    candidate_list = res.data or []
 
     # Attach application info, contextual location, and notes to candidate objects
     if candidate_list:
@@ -628,7 +684,7 @@ def list_candidates(
 
     return {
         "data": candidate_list,
-        "count": res.count or len(candidate_list),
+        "count": total_candidates_count if total_candidates_count is not None else len(candidate_list),
         "page": page,
         "limit": limit
     }
