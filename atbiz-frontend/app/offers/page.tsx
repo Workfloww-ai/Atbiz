@@ -2402,7 +2402,7 @@ export default function OffersPage() {
                 {activeOffer.offer_status !== "rejected" &&
                   activeOffer.offer_status !== "expired" &&
                   activeOffer.offer_status !== "cancelled" &&
-                  (canSendOffers ? (
+                  canSendOffers && (
                     <form onSubmit={handleSendOfferEmail} className="p-4 border border-slate-200 rounded-xl space-y-3">
                       <div className="font-bold text-slate-900 flex items-center gap-1.5">
                         <Mail className="w-4 h-4 text-slate-700" />
@@ -2582,14 +2582,7 @@ export default function OffersPage() {
                         </button>
                       </div>
                     </form>
-                  ) : (
-                    <div className="p-4 border border-amber-200 bg-amber-50 rounded-xl text-xs text-amber-800 flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0" />
-                      <span>
-                        Dispatching offer letters via email is restricted to authorized roles (<code>offers:send</code>). Contact your administrator if you need access.
-                      </span>
-                    </div>
-                  ))}
+                  )}
 
                 {/* Status Transition Controls */}
                 <div className="p-4 border border-slate-200 rounded-xl space-y-2.5">
