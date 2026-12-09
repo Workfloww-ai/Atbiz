@@ -156,63 +156,88 @@ class EmailService:
         )
 
     @staticmethod
-    def _validate_smtp_destination(smtp_host: str, smtp_port: int) -> Optional[str]:
+    def _resolve_vetted_smtp_ip(smtp_host: str, smtp_port: int) -> Tuple[Optional[str], Optional[str]]:
         host = (smtp_host or "").strip().lower().rstrip(".")
         if not host:
-            return "Offer email settings missing smtp_host."
+            return None, "Offer email settings missing smtp_host."
         if smtp_port <= 0 or smtp_port > 65535:
-            return "Invalid SMTP port."
+            return None, "Invalid SMTP port."
         if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
-            return f"SMTP host '{smtp_host}' is not allowed."
+            return None, f"SMTP host '{smtp_host}' is not allowed."
 
         try:
             ip_literal = ipaddress.ip_address(host)
             if EmailService._is_disallowed_ip(ip_literal):
-                return f"SMTP host '{smtp_host}' resolves to a restricted network address."
-            return None
+                return None, f"SMTP host '{smtp_host}' resolves to a restricted network address."
+            return str(ip_literal), None
         except ValueError:
             pass
 
         try:
             addr_info = socket.getaddrinfo(host, smtp_port, type=socket.SOCK_STREAM)
-            for _, _, _, _, sockaddr in addr_info:
-                ip_str = sockaddr[0].split("%", 1)[0]
-                ip_obj = ipaddress.ip_address(ip_str)
-                if EmailService._is_disallowed_ip(ip_obj):
-                    return f"SMTP host '{smtp_host}' resolves to a restricted network address."
         except socket.gaierror:
-            pass
-        return None
+            return None, f"Could not resolve SMTP host '{smtp_host}'."
+
+        vetted_ips: List[str] = []
+        for _, _, _, _, sockaddr in addr_info:
+            ip_str = sockaddr[0].split("%", 1)[0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if EmailService._is_disallowed_ip(ip_obj):
+                return None, f"SMTP host '{smtp_host}' resolves to a restricted network address."
+            vetted_ips.append(ip_str)
+
+        if not vetted_ips:
+            return None, f"Could not resolve SMTP host '{smtp_host}'."
+        return vetted_ips[0], None
+
+    @staticmethod
+    def _validate_smtp_destination(smtp_host: str, smtp_port: int) -> Optional[str]:
+        _, err = EmailService._resolve_vetted_smtp_ip(smtp_host, smtp_port)
+        return err
+
+    @staticmethod
+    def _match_tenant_sender_map(raw_map: str, tenant_id: str, from_email: str) -> bool:
+        try:
+            tenant_map = json.loads(raw_map)
+        except json.JSONDecodeError:
+            return False
+        allowed = tenant_map.get(tenant_id, [])
+        if isinstance(allowed, str):
+            allowed = [allowed]
+        norm_email = from_email.strip().lower()
+        for entry in allowed:
+            rule = str(entry).strip().lower()
+            if not rule:
+                continue
+            if rule.startswith("@") and norm_email.endswith(rule):
+                return True
+            if norm_email == rule:
+                return True
+        return False
 
     @staticmethod
     def _is_gmail_sender_authorized(from_email: str, email_config: Dict[str, Any]) -> bool:
         tenant_id = str(email_config.get("tenant_id") or "").strip()
+        if not tenant_id:
+            return False
         raw_map = (getattr(settings, "GMAIL_DELEGATION_TENANT_MAP", "") or "").strip()
         if raw_map:
-            try:
-                tenant_map = json.loads(raw_map)
-            except json.JSONDecodeError:
-                return False
-            allowed = tenant_map.get(tenant_id, [])
-            if isinstance(allowed, str):
-                allowed = [allowed]
-            norm_email = from_email.strip().lower()
-            for entry in allowed:
-                rule = str(entry).strip().lower()
-                if not rule:
-                    continue
-                if rule.startswith("@") and norm_email.endswith(rule):
-                    return True
-                if norm_email == rule:
-                    return True
-            return False
+            return EmailService._match_tenant_sender_map(raw_map, tenant_id, from_email)
 
-        # Without an explicit delegation map, prevent non-default tenants from using
-        # the deployment-wide service account / shared OAuth token to impersonate arbitrary mailboxes.
-        if tenant_id and tenant_id != settings.DEFAULT_TENANT_ID:
-            allowed_default = (getattr(settings, "OFFER_FROM_EMAIL", "") or "").strip().lower()
-            return bool(allowed_default and from_email.strip().lower() == allowed_default)
-        return True
+        allowed_default = (getattr(settings, "OFFER_FROM_EMAIL", "") or "").strip().lower()
+        return bool(allowed_default and from_email.strip().lower() == allowed_default)
+
+    @staticmethod
+    def _is_resend_sender_authorized(from_email: str, email_config: Optional[Dict[str, Any]]) -> bool:
+        if not email_config:
+            return True
+        raw_map = (getattr(settings, "RESEND_TENANT_SENDER_MAP", "") or "").strip()
+        if not raw_map:
+            return True
+        tenant_id = str(email_config.get("tenant_id") or "").strip()
+        if not tenant_id:
+            return False
+        return EmailService._match_tenant_sender_map(raw_map, tenant_id, from_email)
 
     @staticmethod
     def _build_offer_mime_message(
@@ -479,14 +504,27 @@ class EmailService:
                 with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15, context=ssl_ctx) as server:
                     if smtp_username and smtp_password:
                         server.login(smtp_username, smtp_password)
-                    server.send_message(msg)
+                    refused = server.send_message(msg) or {}
             else:
                 with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
                     if use_tls:
                         server.starttls(context=ssl_ctx)
                     if smtp_username and smtp_password:
                         server.login(smtp_username, smtp_password)
-                    server.send_message(msg)
+                    refused = server.send_message(msg) or {}
+
+            refused_lower = {k.strip().lower(): v for k, v in refused.items()}
+            if to_email.strip().lower() in refused_lower:
+                code, resp = refused_lower[to_email.strip().lower()]
+                return {
+                    "success": False,
+                    "delivery_status": "failed",
+                    "provider": "smtp",
+                    "from_email": from_email,
+                    "provider_message_id": None,
+                    "subject": subject,
+                    "error": f"Primary recipient '{to_email}' was refused by SMTP server ({code}: {resp}).",
+                }
 
             print(f"✅ Offer email sent via SMTP ({from_email}) to: {to_email} (id={msg_id})")
             return {
@@ -620,16 +658,27 @@ class EmailService:
             from_email_raw = from_header
             reply_to = settings.OFFER_REPLY_TO_EMAIL or None
 
-        if active_cfg and active_provider == "resend" and not settings.RESEND_API_KEY:
-            return {
-                "success": False,
-                "delivery_status": "failed",
-                "provider": "resend",
-                "from_email": from_email_raw,
-                "provider_message_id": None,
-                "subject": subject,
-                "error": "RESEND_API_KEY is not configured in backend .env.",
-            }
+        if active_cfg and active_provider == "resend":
+            if not EmailService._is_resend_sender_authorized(from_email_raw, active_cfg):
+                return {
+                    "success": False,
+                    "delivery_status": "failed",
+                    "provider": "resend",
+                    "from_email": from_email_raw,
+                    "provider_message_id": None,
+                    "subject": subject,
+                    "error": f"Sender '{from_email_raw}' is not authorized for this tenant's Resend dispatch.",
+                }
+            if not settings.RESEND_API_KEY:
+                return {
+                    "success": False,
+                    "delivery_status": "failed",
+                    "provider": "resend",
+                    "from_email": from_email_raw,
+                    "provider_message_id": None,
+                    "subject": subject,
+                    "error": "RESEND_API_KEY is not configured in backend .env.",
+                }
 
         if settings.RESEND_API_KEY:
             payload: Dict[str, Any] = {

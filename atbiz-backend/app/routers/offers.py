@@ -3,6 +3,7 @@ import io
 import re
 import socket
 import subprocess
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
@@ -632,7 +633,12 @@ def _verify_email_deliverability(raw_email: str) -> Dict[str, Any]:
 _MAX_COPY_RECIPIENTS = 25
 
 
-def _normalize_verified_email_list(emails: Optional[List[str]], field_label: str) -> List[str]:
+def _normalize_verified_email_list(
+    emails: Optional[List[str]],
+    field_label: str,
+    domain_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    deadline: Optional[float] = None,
+) -> List[str]:
     if not emails:
         return []
     seen = set()
@@ -654,7 +660,7 @@ def _normalize_verified_email_list(emails: Optional[List[str]], field_label: str
         )
 
     cleaned: List[str] = []
-    domain_cache: Dict[str, Dict[str, Any]] = {}
+    cache = domain_cache if domain_cache is not None else {}
     for addr in unique_raw:
         norm = addr.lower()
         if "@" not in norm or len(norm) > 255 or ".." in norm or not _EMAIL_SYNTAX_RE.match(norm):
@@ -663,9 +669,18 @@ def _normalize_verified_email_list(emails: Optional[List[str]], field_label: str
                 detail=f"Invalid {field_label} email '{addr}': Invalid email address format.",
             )
         domain = norm.split("@", 1)[1]
-        if domain not in domain_cache:
-            domain_cache[domain] = _verify_email_deliverability(norm)
-        check = domain_cache[domain]
+        if domain not in cache:
+            if deadline is not None and time.monotonic() > deadline:
+                cache[domain] = {
+                    "valid": True,
+                    "exists": None,
+                    "email": norm,
+                    "domain": domain,
+                    "reason": "Email format is valid (DNS check deadline reached).",
+                }
+            else:
+                cache[domain] = _verify_email_deliverability(norm)
+        check = cache[domain]
         if not check["valid"]:
             raise HTTPException(
                 status_code=400,
@@ -788,6 +803,18 @@ def upsert_offer_email_settings(
 
     if req.smtp_password is not None:
         payload["smtp_password"] = req.smtp_password.strip() or None
+    elif existing and provider == "smtp":
+        same_endpoint = (
+            (existing.get("smtp_host") or "").strip().lower() == ((req.smtp_host or "").strip().lower())
+            and int(existing.get("smtp_port") or 587) == int(req.smtp_port)
+            and (existing.get("smtp_username") or "").strip() == ((req.smtp_username or "").strip())
+        )
+        if not same_endpoint:
+            raise HTTPException(
+                status_code=400,
+                detail="A new smtp_password is required when changing smtp_host, smtp_port, or smtp_username.",
+            )
+        payload["smtp_password"] = existing.get("smtp_password")
     elif existing:
         payload["smtp_password"] = existing.get("smtp_password")
 
@@ -1941,8 +1968,10 @@ def send_offer_letter_email(
             status_code=400,
             detail="A valid recipient email address is required to send the offer letter.",
         )
-    cc_list = _normalize_verified_email_list(req.cc, "CC")
-    bcc_list = _normalize_verified_email_list(req.bcc, "BCC")
+    shared_domain_cache: Dict[str, Dict[str, Any]] = {}
+    dns_deadline = time.monotonic() + 8.0
+    cc_list = _normalize_verified_email_list(req.cc, "CC", domain_cache=shared_domain_cache, deadline=dns_deadline)
+    bcc_list = _normalize_verified_email_list(req.bcc, "BCC", domain_cache=shared_domain_cache, deadline=dns_deadline)
 
     # Ensure latest generated PDF exists and fetch bytes
     doc_res = supabase.table("offer_documents")\

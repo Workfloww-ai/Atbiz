@@ -39,6 +39,7 @@ class Settings:
     # Email / Resend Configuration (used for user welcome emails & Resend fallback)
     RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
     RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "Sparq <noreply@notifications.atbiz.in>")
+    RESEND_TENANT_SENDER_MAP = os.getenv("RESEND_TENANT_SENDER_MAP", "")
     OFFER_FROM_EMAIL = os.getenv("OFFER_FROM_EMAIL", "").strip()
     OFFER_REPLY_TO_EMAIL = os.getenv("OFFER_REPLY_TO_EMAIL", "").strip()
     OFFER_SMTP_PASSWORD = os.getenv("OFFER_SMTP_PASSWORD", "")
