@@ -89,15 +89,18 @@ export default function AppHeader({
                     <Building2 className="w-4 h-4 text-white" />
                   </div>
                 )}
-                <div className="hidden sm:flex items-center gap-1.5 max-w-[200px]">
+                <div className="hidden sm:flex items-center gap-1.5 max-w-[260px]">
                   <span className="font-bold text-sm text-slate-900 tracking-tight truncate">
                     {brandName}
                   </span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
-                      tenantDropdownOpen ? "rotate-180" : ""
-                    }`}
-                  />
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 rounded shrink-0">
+                    Switch
+                    <ChevronDown
+                      className={`w-3 h-3 text-slate-500 transition-transform ${
+                        tenantDropdownOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </span>
                 </div>
               </button>
 

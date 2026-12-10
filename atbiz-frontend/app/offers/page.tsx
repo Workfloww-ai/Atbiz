@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
 import AppHeader from "@/src/components/AppHeader";
+import OfferEmailSettingsModal from "@/src/components/OfferEmailSettingsModal";
 import {
   AlertCircle,
   ArrowLeft,
@@ -324,11 +325,14 @@ export default function OffersPage() {
     profile,
     loading: authLoading,
     isAdmin,
+    isDeveloper,
     canAccessModule,
+    hasPermission,
     logout,
   } = useAuth();
 
   const hasAccess = isAdmin || canAccessModule("offers") || canAccessModule("onboarding");
+  const canSendOffers = hasPermission("offers:send");
 
   // Navigation & Tabs
   const [activeTab, setActiveTab] = useState<"offers" | "templates">("offers");
@@ -357,6 +361,7 @@ export default function OffersPage() {
 
   // Create Offer Modal
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [emailSettingsModalOpen, setEmailSettingsModalOpen] = useState(false);
   const [candSearch, setCandSearch] = useState("");
   const [selectedCandidateId, setSelectedCandidateId] = useState("");
   const [formTemplateId, setFormTemplateId] = useState("");
@@ -424,6 +429,17 @@ export default function OffersPage() {
 
   // Offer Detail Drawer / Modal
   const [activeOfferId, setActiveOfferId] = useState<string | null>(null);
+  const activeOfferIdRef = useRef<string | null>(null);
+  const copyVerifyAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    activeOfferIdRef.current = activeOfferId;
+    if (copyVerifyAbortRef.current) {
+      copyVerifyAbortRef.current.abort();
+      copyVerifyAbortRef.current = null;
+    }
+    setCcVerifying(false);
+    setBccVerifying(false);
+  }, [activeOfferId]);
   const [activeOffer, setActiveOffer] = useState<OfferRecord | null>(null);
   const [activeDocs, setActiveDocs] = useState<OfferDocumentItem[]>([]);
   const [activeStatusHistory, setActiveStatusHistory] = useState<OfferStatusHistoryItem[]>([]);
@@ -433,6 +449,14 @@ export default function OffersPage() {
 
   // Send Email inside Detail Modal
   const [sendRecipient, setSendRecipient] = useState("");
+  const [sendCc, setSendCc] = useState<{ email: string; exists: boolean | null }[]>([]);
+  const [sendCcInput, setSendCcInput] = useState("");
+  const [ccVerifying, setCcVerifying] = useState(false);
+  const [ccError, setCcError] = useState<string | null>(null);
+  const [sendBcc, setSendBcc] = useState<{ email: string; exists: boolean | null }[]>([]);
+  const [sendBccInput, setSendBccInput] = useState("");
+  const [bccVerifying, setBccVerifying] = useState(false);
+  const [bccError, setBccError] = useState<string | null>(null);
   const [sendSubject, setSendSubject] = useState("");
   const [sendMessage, setSendMessage] = useState("");
   const [statusReason, setStatusReason] = useState("");
@@ -661,6 +685,12 @@ export default function OffersPage() {
         setActiveStatusHistory(data.status_history || []);
         setActiveEmailLogs(data.email_logs || []);
         setSendRecipient(data.offer?.candidate_email || "");
+        setSendCc([]);
+        setSendCcInput("");
+        setCcError(null);
+        setSendBcc([]);
+        setSendBccInput("");
+        setBccError(null);
         if ((data.documents || []).length > 0) {
           loadOfferPdfPreview(offerId);
         }
@@ -875,10 +905,82 @@ export default function OffersPage() {
     setActionBusy(null);
   };
 
+  const handleAddCopyEmail = async (type: "cc" | "bcc") => {
+    const raw = (type === "cc" ? sendCcInput : sendBccInput).trim().toLowerCase();
+    const setError = type === "cc" ? setCcError : setBccError;
+    const setVerifying = type === "cc" ? setCcVerifying : setBccVerifying;
+    const list = type === "cc" ? sendCc : sendBcc;
+    const setList = type === "cc" ? setSendCc : setSendBcc;
+    const setInput = type === "cc" ? setSendCcInput : setSendBccInput;
+
+    setError(null);
+    if (!raw) return;
+
+    if (raw === sendRecipient.trim().toLowerCase()) {
+      setError("This email is already the primary recipient.");
+      return;
+    }
+    if (list.some((item) => item.email === raw)) {
+      setError(`Already added to ${type.toUpperCase()}.`);
+      return;
+    }
+
+    const requestOfferId = activeOfferId;
+    if (!requestOfferId) return;
+
+    if (copyVerifyAbortRef.current) {
+      copyVerifyAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    copyVerifyAbortRef.current = controller;
+
+    setVerifying(true);
+    try {
+      const res = await fetch("/api/offers/verify-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ email: raw }),
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      if (activeOfferIdRef.current !== requestOfferId) return;
+      if (!res.ok) {
+        setError(data.detail || "Could not verify email address.");
+        return;
+      }
+      if (!data.valid) {
+        setError(data.reason || "Email address does not exist or is invalid.");
+        return;
+      }
+      const verifiedEmail = data.email || raw;
+      setList((prev) =>
+        prev.some((item) => item.email === verifiedEmail)
+          ? prev
+          : [...prev, { email: verifiedEmail, exists: data.exists ?? null }]
+      );
+      setInput("");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (activeOfferIdRef.current !== requestOfferId) return;
+      setError("Failed to verify email address. Please try again.");
+    } finally {
+      if (copyVerifyAbortRef.current === controller) {
+        copyVerifyAbortRef.current = null;
+      }
+      if (activeOfferIdRef.current === requestOfferId) {
+        setVerifying(false);
+      }
+    }
+  };
+
   // Send Email
   const handleSendOfferEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeOfferId) return;
+    if (sendCcInput.trim() || sendBccInput.trim()) {
+      setBannerError("Please click 'Add' (or clear) the pending CC/BCC email before sending.");
+      return;
+    }
     setActionBusy("send");
     setBannerError(null);
     try {
@@ -887,6 +989,8 @@ export default function OffersPage() {
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
           recipient_email: sendRecipient.trim() || undefined,
+          cc: sendCc.length > 0 ? sendCc.map((c) => c.email) : undefined,
+          bcc: sendBcc.length > 0 ? sendBcc.map((b) => b.email) : undefined,
           subject: sendSubject.trim() || undefined,
           message: sendMessage.trim() || undefined,
         }),
@@ -901,6 +1005,12 @@ export default function OffersPage() {
           ? "Offer email logged in development mode (RESEND_API_KEY not set)."
           : `Offer letter PDF sent to ${sendRecipient}.`
       );
+      setSendCc([]);
+      setSendBcc([]);
+      setSendCcInput("");
+      setSendBccInput("");
+      setCcError(null);
+      setBccError(null);
       setTimeout(() => setBannerSuccess(null), 5000);
       await fetchOffers();
       await openOfferDetail(activeOfferId);
@@ -1362,6 +1472,16 @@ export default function OffersPage() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {isDeveloper && (
+              <button
+                type="button"
+                onClick={() => setEmailSettingsModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg transition cursor-pointer"
+              >
+                <Mail className="w-3.5 h-3.5 text-slate-500" />
+                <span>Email Settings</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={openCreateTemplateModal}
@@ -2182,57 +2302,71 @@ export default function OffersPage() {
               </div>
             ) : (
               <div className="p-5 overflow-y-auto space-y-5 flex-1 text-xs">
-                {/* Top Summary + PDF Actions */}
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-slate-900 text-sm">
-                        ₹{formatMoney(activeOffer.gross_salary_monthly)}/mo
-                      </span>
-                      <span className="text-slate-400">•</span>
-                      <span className="text-slate-600">CTC ₹{formatMoney(activeOffer.ctc_annual)}/yr</span>
-                      <span
-                        className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).bg
-                          } ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).text} ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).border
-                          }`}
-                      >
-                        {(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).label}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      Joining: <strong>{formatDateOnly(activeOffer.joining_date)}</strong> • Valid Until:{" "}
-                      <strong>{formatDateOnly(activeOffer.valid_until)}</strong> • Template:{" "}
-                      <strong>{activeOffer.template_name}</strong>
-                    </div>
+                {/* Top Summary + Icon-Only PDF Actions (Single Line) */}
+                <div className="px-4 py-3 bg-white border border-slate-200 rounded-xl shadow-2xs flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2.5 flex-wrap min-w-0 text-xs">
+                    <span className="font-bold text-slate-900 text-sm whitespace-nowrap">
+                      ₹{formatMoney(activeOffer.gross_salary_monthly)}/mo
+                    </span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-slate-600 whitespace-nowrap">
+                      CTC ₹{formatMoney(activeOffer.ctc_annual)}/yr
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).bg
+                        } ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).text} ${(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).border
+                        }`}
+                    >
+                      {(OFFER_STATUS_META[activeOffer.offer_status] || OFFER_STATUS_META.draft).label}
+                    </span>
+                    <span className="h-3.5 w-px bg-slate-200 hidden sm:inline-block" />
+                    <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                      Joining: <strong className="text-slate-700">{formatDateOnly(activeOffer.joining_date)}</strong>
+                    </span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                      Valid: <strong className="text-slate-700">{formatDateOnly(activeOffer.valid_until)}</strong>
+                    </span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-[11px] text-slate-500 truncate max-w-[220px]" title={activeOffer.template_name}>
+                      Template: <strong className="text-slate-700">{activeOffer.template_name}</strong>
+                    </span>
                   </div>
 
-                  <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       disabled={actionBusy === "generate"}
                       onClick={() => handleGeneratePdf(activeOffer.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+                      title={activeDocs.length > 0 ? "Regenerate PDF" : "Generate PDF"}
+                      aria-label={activeDocs.length > 0 ? "Regenerate PDF" : "Generate PDF"}
+                      className="w-8 h-8 inline-flex items-center justify-center border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 rounded-lg transition cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${actionBusy === "generate" ? "animate-spin" : ""}`} />
-                      <span>{activeDocs.length > 0 ? "Regenerate PDF" : "Generate PDF"}</span>
                     </button>
                     {activeDocs.length > 0 && (
                       <>
                         <button
                           type="button"
                           onClick={() => setShowPdfPreview((p) => !p)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg cursor-pointer"
+                          title={showPdfPreview ? "Hide Preview" : "Preview PDF"}
+                          aria-label={showPdfPreview ? "Hide Preview" : "Preview PDF"}
+                          className={`w-8 h-8 inline-flex items-center justify-center border rounded-lg transition cursor-pointer ${
+                            showPdfPreview
+                              ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                          }`}
                         >
                           <Eye className="w-3.5 h-3.5" />
-                          <span>{showPdfPreview ? "Hide Preview" : "Preview PDF"}</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDownloadPdf(activeOffer.id)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer"
+                          title="Open / Download PDF"
+                          aria-label="Open / Download PDF"
+                          className="w-8 h-8 inline-flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition cursor-pointer shadow-2xs"
                         >
                           <Download className="w-3.5 h-3.5" />
-                          <span>Open / Download PDF</span>
                         </button>
                       </>
                     )}
@@ -2240,10 +2374,11 @@ export default function OffersPage() {
                       type="button"
                       disabled={actionBusy === `delete-${activeOffer.id}`}
                       onClick={() => handleDeleteOffer(activeOffer)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg cursor-pointer disabled:opacity-50"
+                      title={actionBusy === `delete-${activeOffer.id}` ? "Deleting..." : "Delete Offer"}
+                      aria-label="Delete Offer"
+                      className="w-8 h-8 inline-flex items-center justify-center border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg transition cursor-pointer disabled:opacity-50"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>{actionBusy === `delete-${activeOffer.id}` ? "Deleting..." : "Delete"}</span>
                     </button>
                   </div>
                 </div>
@@ -2266,7 +2401,8 @@ export default function OffersPage() {
                 {/* Send Offer Email Panel */}
                 {activeOffer.offer_status !== "rejected" &&
                   activeOffer.offer_status !== "expired" &&
-                  activeOffer.offer_status !== "cancelled" && (
+                  activeOffer.offer_status !== "cancelled" &&
+                  canSendOffers && (
                     <form onSubmit={handleSendOfferEmail} className="p-4 border border-slate-200 rounded-xl space-y-3">
                       <div className="font-bold text-slate-900 flex items-center gap-1.5">
                         <Mail className="w-4 h-4 text-slate-700" />
@@ -2297,6 +2433,130 @@ export default function OffersPage() {
                             placeholder={`Offer of Employment: ${activeOffer.designation}`}
                             className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
                           />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            CC (Optional, verified on add)
+                          </label>
+                          <div className="flex gap-1.5">
+                            <input
+                              type="email"
+                              value={sendCcInput}
+                              onChange={(e) => {
+                                setSendCcInput(e.target.value);
+                                if (ccError) setCcError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === ",") {
+                                  e.preventDefault();
+                                  handleAddCopyEmail("cc");
+                                }
+                              }}
+                              placeholder="manager@company.com"
+                              className="flex-1 min-w-0 px-3 py-1.5 border border-slate-200 rounded-lg"
+                            />
+                            <button
+                              type="button"
+                              disabled={ccVerifying || !sendCcInput.trim()}
+                              onClick={() => handleAddCopyEmail("cc")}
+                              className="px-2.5 py-1.5 text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg border border-slate-200 cursor-pointer disabled:opacity-50"
+                            >
+                              {ccVerifying ? "Checking..." : "Add"}
+                            </button>
+                          </div>
+                          {ccError && (
+                            <p className="text-[11px] text-rose-600 mt-1">{ccError}</p>
+                          )}
+                          {sendCc.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 mt-1.5">
+                              {sendCc.map((item) => (
+                                <span
+                                  key={item.email}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-slate-100 text-slate-800 border border-slate-200"
+                                >
+                                  <CheckCircle2
+                                    className={`w-3 h-3 ${
+                                      item.exists === true ? "text-emerald-600" : "text-slate-400"
+                                    }`}
+                                  />
+                                  <span>{item.email}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSendCc((prev) => prev.filter((c) => c.email !== item.email))
+                                    }
+                                    className="text-slate-400 hover:text-slate-700 cursor-pointer ml-0.5"
+                                    aria-label={`Remove ${item.email}`}
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            BCC (Optional, verified on add)
+                          </label>
+                          <div className="flex gap-1.5">
+                            <input
+                              type="email"
+                              value={sendBccInput}
+                              onChange={(e) => {
+                                setSendBccInput(e.target.value);
+                                if (bccError) setBccError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === ",") {
+                                  e.preventDefault();
+                                  handleAddCopyEmail("bcc");
+                                }
+                              }}
+                              placeholder="hr-audit@company.com"
+                              className="flex-1 min-w-0 px-3 py-1.5 border border-slate-200 rounded-lg"
+                            />
+                            <button
+                              type="button"
+                              disabled={bccVerifying || !sendBccInput.trim()}
+                              onClick={() => handleAddCopyEmail("bcc")}
+                              className="px-2.5 py-1.5 text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg border border-slate-200 cursor-pointer disabled:opacity-50"
+                            >
+                              {bccVerifying ? "Checking..." : "Add"}
+                            </button>
+                          </div>
+                          {bccError && (
+                            <p className="text-[11px] text-rose-600 mt-1">{bccError}</p>
+                          )}
+                          {sendBcc.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 mt-1.5">
+                              {sendBcc.map((item) => (
+                                <span
+                                  key={item.email}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-slate-100 text-slate-800 border border-slate-200"
+                                >
+                                  <CheckCircle2
+                                    className={`w-3 h-3 ${
+                                      item.exists === true ? "text-emerald-600" : "text-slate-400"
+                                    }`}
+                                  />
+                                  <span>{item.email}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSendBcc((prev) => prev.filter((b) => b.email !== item.email))
+                                    }
+                                    className="text-slate-400 hover:text-slate-700 cursor-pointer ml-0.5"
+                                    aria-label={`Remove ${item.email}`}
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       </div>
                       <div>
@@ -2612,6 +2872,14 @@ export default function OffersPage() {
           </div>
         </div>
       )}
+
+      <OfferEmailSettingsModal
+        isOpen={emailSettingsModalOpen}
+        onClose={() => setEmailSettingsModalOpen(false)}
+        accessToken={session?.access_token}
+        defaultTenantId={profile?.tenant_id || undefined}
+        onSaved={(msg) => setBannerSuccess(msg)}
+      />
     </div>
   );
 }

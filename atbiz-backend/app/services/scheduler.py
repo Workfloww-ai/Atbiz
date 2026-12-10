@@ -36,19 +36,54 @@ class SyncScheduler:
             "is_syncing": self.current_run_id is not None
         }
 
-    def _acquire_db_lock(self, triggered_by: str = "scheduler", stale_minutes: int = 10) -> Optional[str]:
+    def _acquire_db_lock(
+        self,
+        tenant_id: Optional[str] = None,
+        triggered_by: str = "scheduler",
+        stale_minutes: int = 10,
+    ) -> Optional[str]:
         """Attempt to acquire distributed sync lock via Postgres start_sync_run function."""
+        effective_tenant_id = tenant_id or settings.DEFAULT_TENANT_ID
         supabase = get_supabase()
         try:
             res = supabase.rpc("start_sync_run", {
-                "p_tenant_id": settings.DEFAULT_TENANT_ID,
+                "p_tenant_id": effective_tenant_id,
                 "p_triggered_by": triggered_by,
                 "p_stale_minutes": stale_minutes
             }).execute()
             return res.data
         except Exception:
             # Fallback if migration not yet applied
-            return f"local_{datetime.utcnow().timestamp()}"
+            return f"local_{effective_tenant_id}_{datetime.utcnow().timestamp()}"
+
+    def _get_active_sync_tenants(self) -> list[Dict[str, str]]:
+        """Return all active tenants that have a Google Drive root folder configured."""
+        supabase = get_supabase()
+        targets: list[Dict[str, str]] = []
+        try:
+            res = (
+                supabase.table("tenants")
+                .select("id, status, settings")
+                .eq("status", "active")
+                .execute()
+            )
+            for row in res.data or []:
+                t_id = row.get("id")
+                t_settings = row.get("settings") or {}
+                root_id = (t_settings.get("drive_root_folder_id") or "").strip()
+                if not root_id and t_id == settings.DEFAULT_TENANT_ID:
+                    root_id = (settings.GOOGLE_DRIVE_ROOT_FOLDER_ID or "").strip()
+                if t_id and root_id:
+                    targets.append({"tenant_id": t_id, "root_folder_id": root_id})
+        except Exception as e:
+            print(f"[Scheduler] Failed to list active sync tenants: {e}")
+
+        if not targets and settings.DEFAULT_TENANT_ID and (settings.GOOGLE_DRIVE_ROOT_FOLDER_ID or "").strip():
+            targets.append({
+                "tenant_id": settings.DEFAULT_TENANT_ID,
+                "root_folder_id": settings.GOOGLE_DRIVE_ROOT_FOLDER_ID.strip(),
+            })
+        return targets
 
     def _send_heartbeat(self, run_id: str) -> bool:
         """Update heartbeat_at in Postgres. Returns False if cancelled or expired."""
@@ -90,17 +125,24 @@ class SyncScheduler:
             except Exception as e:
                 print(f"[Scheduler] Heartbeat error: {e}")
 
-    def run_sync_sync(self, triggered_by: str = "scheduler") -> Dict[str, Any]:
-        """Synchronous sync runner with heartbeat lock."""
-        run_id = self._acquire_db_lock(triggered_by=triggered_by)
+    def run_sync_sync(
+        self,
+        triggered_by: str = "scheduler",
+        tenant_id: Optional[str] = None,
+        root_folder_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronous sync runner with per-tenant heartbeat lock."""
+        t_id = tenant_id or settings.DEFAULT_TENANT_ID
+        run_id = self._acquire_db_lock(tenant_id=t_id, triggered_by=triggered_by)
         if not run_id:
             return {
                 "status": "already_running",
+                "tenant_id": t_id,
                 "message": "A sync is already active for this tenant. Please wait."
             }
 
         self.current_run_id = run_id
-        service = IngestionService()
+        service = IngestionService(tenant_id=t_id)
         stats = {
             "total_scanned": 0,
             "newly_ingested": 0,
@@ -114,7 +156,7 @@ class SyncScheduler:
         sync_status = "completed"
 
         try:
-            stats = service.run_gdrive_sync_delta_first()
+            stats = service.run_gdrive_sync_delta_first(root_folder_id=root_folder_id)
             if stats.get("errors"):
                 sync_status = "completed" if (stats.get("newly_ingested", 0) + stats.get("unchanged_files", 0)) > 0 else "failed"
             self.last_synced_at = datetime.utcnow()
@@ -128,12 +170,18 @@ class SyncScheduler:
             self._finish_db_run(run_id, sync_status, stats, stats.get("errors", []))
             self.current_run_id = None
 
-    async def run_sync_once(self, triggered_by: str = "scheduler") -> Dict[str, Any]:
-        """Asynchronously trigger sync without blocking event loop."""
-        run_id = await asyncio.to_thread(self._acquire_db_lock, triggered_by)
+    async def _run_single_tenant_sync(
+        self,
+        tenant_id: str,
+        root_folder_id: Optional[str],
+        triggered_by: str = "scheduler",
+    ) -> Dict[str, Any]:
+        """Asynchronously trigger sync for a single tenant without blocking event loop."""
+        run_id = await asyncio.to_thread(self._acquire_db_lock, tenant_id, triggered_by)
         if not run_id:
             return {
                 "status": "already_running",
+                "tenant_id": tenant_id,
                 "message": "A sync is already active for this tenant."
             }
 
@@ -141,23 +189,44 @@ class SyncScheduler:
         stop_event = asyncio.Event()
         heartbeat_task = asyncio.create_task(self._heartbeat_loop(run_id, stop_event))
 
-        service = IngestionService()
+        service = IngestionService(tenant_id=tenant_id)
         sync_status = "completed"
-        stats = {}
+        stats: Dict[str, Any] = {}
         try:
-            stats = await asyncio.to_thread(service.run_gdrive_sync_delta_first)
+            stats = await asyncio.to_thread(
+                service.run_gdrive_sync_delta_first,
+                root_folder_id=root_folder_id,
+            )
             self.last_synced_at = datetime.utcnow()
             self.last_stats = stats
             return stats
         except Exception as e:
             sync_status = "failed"
             stats = {"errors": [{"error": str(e)}]}
-            raise e
+            return {"status": "failed", "tenant_id": tenant_id, "error": str(e)}
         finally:
             stop_event.set()
             heartbeat_task.cancel()
             await asyncio.to_thread(self._finish_db_run, run_id, sync_status, stats, stats.get("errors", []))
             self.current_run_id = None
+
+    async def run_sync_once(
+        self,
+        triggered_by: str = "scheduler",
+        tenant_id: Optional[str] = None,
+        root_folder_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Asynchronously sync either a specific tenant or all active tenants with Drive configured."""
+        if tenant_id:
+            return await self._run_single_tenant_sync(tenant_id, root_folder_id, triggered_by=triggered_by)
+
+        targets = await asyncio.to_thread(self._get_active_sync_tenants)
+        results: Dict[str, Any] = {}
+        for target in targets:
+            t_id = target["tenant_id"]
+            r_id = target["root_folder_id"]
+            results[t_id] = await self._run_single_tenant_sync(t_id, r_id, triggered_by=triggered_by)
+        return {"tenants_synced": len(results), "results": results}
 
     async def _loop(self):
         self.is_running = True

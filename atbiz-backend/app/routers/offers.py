@@ -1,6 +1,9 @@
 from datetime import date, datetime, timezone
 import io
 import re
+import socket
+import subprocess
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
@@ -113,6 +116,36 @@ class SendOfferEmailRequest(BaseModel):
     recipient_email: Optional[str] = None
     subject: Optional[str] = None
     message: Optional[str] = None
+    cc: Optional[List[str]] = None
+    bcc: Optional[List[str]] = None
+
+
+class VerifyOfferEmailRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+
+
+class OfferEmailSettingsUpsertRequest(BaseModel):
+    provider: str = Field(default="resend")
+    from_email: str = Field(..., min_length=3, max_length=255)
+    from_name: str = Field(default="AT BiZ HR", max_length=255)
+    reply_to_email: Optional[str] = Field(default=None, max_length=255)
+    google_auth_mode: str = Field(default="service_account")
+    google_oauth_refresh_token: Optional[str] = None
+    smtp_host: Optional[str] = Field(default=None, max_length=255)
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: Optional[str] = Field(default=None, max_length=255)
+    smtp_password: Optional[str] = None
+    smtp_use_tls: bool = True
+    smtp_use_ssl: bool = False
+    is_active: bool = True
+    welcome_from_email: Optional[str] = Field(default=None, max_length=255)
+    welcome_from_name: Optional[str] = Field(default=None, max_length=255)
+    tenant_id: Optional[str] = None
+
+
+class TestOfferEmailRequest(BaseModel):
+    recipient_email: str = Field(..., min_length=3, max_length=255)
+    tenant_id: Optional[str] = None
 
 
 # ------------------------------------------------------------------------------
@@ -459,6 +492,405 @@ def _batch_profiles_map(supabase, user_ids: List[str]) -> Dict[str, Dict[str, An
         return {}
     res = supabase.table("profiles").select("id, full_name, email").in_("id", unique_ids).execute()
     return {p["id"]: p for p in (res.data or [])}
+
+
+def _fetch_active_offer_email_config(supabase, tenant_id: str) -> Optional[Dict[str, Any]]:
+    """Fetches active DB-configured offer email settings for the tenant (if Migration 17 is applied)."""
+    try:
+        res = (
+            supabase.table("offer_email_settings")
+            .select("*")
+            .eq("tenant_id", tenant_id)
+            .eq("is_active", True)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+    except Exception as exc:
+        err_text = str(exc).lower()
+        if "pgrst205" in err_text or (
+            "offer_email_settings" in err_text
+            and ("does not exist" in err_text or "not find the table" in err_text)
+        ):
+            return None
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to load offer email settings; please retry.",
+        ) from exc
+
+
+def _sanitize_email_settings(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not row:
+        return None
+    sanitized = {
+        k: v
+        for k, v in row.items()
+        if k not in ("smtp_password", "google_oauth_refresh_token")
+    }
+    sanitized["has_smtp_password"] = bool(row.get("smtp_password"))
+    sanitized["has_google_oauth_refresh_token"] = bool(row.get("google_oauth_refresh_token"))
+    return sanitized
+
+
+_EMAIL_SYNTAX_RE = re.compile(
+    r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"
+)
+
+
+def _verify_email_deliverability(raw_email: str) -> Dict[str, Any]:
+    """
+    Validates email syntax and checks whether the domain has mail servers (MX)
+    or DNS resolution so typos / non-existent domains are caught before adding.
+    """
+    email = (raw_email or "").strip().lower()
+    if not email or len(email) > 255 or ".." in email or not _EMAIL_SYNTAX_RE.match(email):
+        return {
+            "valid": False,
+            "exists": False,
+            "email": email,
+            "domain": None,
+            "reason": "Invalid email address format.",
+        }
+
+    local_part, domain = email.split("@", 1)
+    tld = domain.rsplit(".", 1)[-1]
+    if not local_part or len(tld) < 2:
+        return {
+            "valid": False,
+            "exists": False,
+            "email": email,
+            "domain": domain,
+            "reason": "Invalid email domain.",
+        }
+
+    # 1. Try MX record lookup via dig (short timeout so offline/sandboxed envs don't hang)
+    try:
+        proc = subprocess.run(
+            ["dig", "+short", "+time=2", "+tries=1", "MX", domain],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        mx_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        if mx_lines:
+            # RFC 7505 null MX ("0 .") means domain explicitly does not accept email
+            if all(line in ("0 .", "0") or line.endswith(" .") for line in mx_lines):
+                return {
+                    "valid": False,
+                    "exists": False,
+                    "email": email,
+                    "domain": domain,
+                    "reason": f"Domain '{domain}' does not accept email (null MX record).",
+                }
+            return {
+                "valid": True,
+                "exists": True,
+                "email": email,
+                "domain": domain,
+                "reason": f"Verified mail server (MX) for '{domain}'.",
+            }
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+
+    # 2. Fallback to DNS A/AAAA resolution (RFC 5321 implicit MX)
+    try:
+        socket.getaddrinfo(domain, None)
+        return {
+            "valid": True,
+            "exists": True,
+            "email": email,
+            "domain": domain,
+            "reason": f"Domain '{domain}' resolved.",
+        }
+    except socket.gaierror as exc:
+        # Distinguish definitive NXDOMAIN / non-existent host from offline DNS resolver errors
+        err_no = getattr(exc, "errno", None)
+        nonexistent_errnos = {
+            getattr(socket, "EAI_NONAME", -2),
+            getattr(socket, "EAI_NODATA", -5),
+        }
+        if err_no in nonexistent_errnos:
+            # Check if general DNS is reachable at all before rejecting
+            try:
+                socket.getaddrinfo("gmail.com", None)
+                return {
+                    "valid": False,
+                    "exists": False,
+                    "email": email,
+                    "domain": domain,
+                    "reason": f"Domain '{domain}' does not exist or has no mail server.",
+                }
+            except socket.gaierror:
+                pass
+        return {
+            "valid": True,
+            "exists": None,
+            "email": email,
+            "domain": domain,
+            "reason": f"Email format is valid (live DNS check unavailable for '{domain}').",
+        }
+
+
+_MAX_COPY_RECIPIENTS = 25
+
+
+def _normalize_verified_email_list(
+    emails: Optional[List[str]],
+    field_label: str,
+    domain_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    deadline: Optional[float] = None,
+) -> List[str]:
+    if not emails:
+        return []
+    seen = set()
+    unique_raw: List[str] = []
+    for raw in emails:
+        addr = (raw or "").strip()
+        if not addr:
+            continue
+        norm = addr.lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        unique_raw.append(addr)
+
+    if len(unique_raw) > _MAX_COPY_RECIPIENTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many {field_label} recipients (maximum {_MAX_COPY_RECIPIENTS}).",
+        )
+
+    cleaned: List[str] = []
+    cache = domain_cache if domain_cache is not None else {}
+    for addr in unique_raw:
+        norm = addr.lower()
+        if "@" not in norm or len(norm) > 255 or ".." in norm or not _EMAIL_SYNTAX_RE.match(norm):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid {field_label} email '{addr}': Invalid email address format.",
+            )
+        domain = norm.split("@", 1)[1]
+        if domain not in cache:
+            if deadline is not None and time.monotonic() > deadline:
+                cache[domain] = {
+                    "valid": True,
+                    "exists": None,
+                    "email": norm,
+                    "domain": domain,
+                    "reason": "Email format is valid (DNS check deadline reached).",
+                }
+            else:
+                cache[domain] = _verify_email_deliverability(norm)
+        check = cache[domain]
+        if not check["valid"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid {field_label} email '{addr}': {check['reason']}",
+            )
+        cleaned.append(norm)
+    return cleaned
+
+
+@router.post("/verify-email")
+def verify_offer_email_address(
+    req: VerifyOfferEmailRequest,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Verifies an email address's syntax and domain mail server (MX/DNS) before adding to CC/BCC."""
+    _require_offers_access(user)
+    result = _verify_email_deliverability(req.email)
+    return {
+        "status": "success",
+        **result,
+    }
+
+
+@router.get("/email-settings")
+def get_offer_email_settings(
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Returns the tenant's DB-configured offer email settings (admin/developer only; password masked)."""
+    if not user.is_admin and not user.is_developer:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Admin permission required to view offer email settings.",
+        )
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+    res = (
+        supabase.table("offer_email_settings")
+        .select("*")
+        .eq("tenant_id", t_id)
+        .limit(1)
+        .execute()
+    )
+    row = res.data[0] if res.data else None
+    return {
+        "status": "success",
+        "settings": _sanitize_email_settings(row),
+    }
+
+
+@router.put("/email-settings")
+def upsert_offer_email_settings(
+    req: OfferEmailSettingsUpsertRequest,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Creates or updates the tenant's DB-configured offer letter email settings (admin/developer only)."""
+    if not user.is_admin and not user.is_developer:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Admin permission required to update offer email settings.",
+        )
+    provider = (req.provider or "gmail").strip().lower()
+    if provider not in ("gmail", "smtp", "resend"):
+        raise HTTPException(status_code=400, detail="Provider must be 'gmail', 'smtp', or 'resend'.")
+
+    google_auth_mode = (req.google_auth_mode or "service_account").strip().lower()
+    if google_auth_mode not in ("service_account", "oauth"):
+        raise HTTPException(status_code=400, detail="google_auth_mode must be 'service_account' or 'oauth'.")
+
+    from_email = req.from_email.strip()
+    if "@" not in from_email or "\r" in from_email or "\n" in from_email:
+        raise HTTPException(status_code=400, detail="A valid single-line from_email is required.")
+    if "\r" in (req.from_name or "") or "\n" in (req.from_name or ""):
+        raise HTTPException(status_code=400, detail="from_name must not contain newlines.")
+    if "\r" in (req.reply_to_email or "") or "\n" in (req.reply_to_email or ""):
+        raise HTTPException(status_code=400, detail="reply_to_email must not contain newlines.")
+    welcome_from_email = (req.welcome_from_email or "").strip() or None
+    welcome_from_name = (req.welcome_from_name or "").strip() or None
+    if welcome_from_email and ("@" not in welcome_from_email or "\r" in welcome_from_email or "\n" in welcome_from_email):
+        raise HTTPException(status_code=400, detail="welcome_from_email must be a valid single-line email address.")
+    if welcome_from_name and ("\r" in welcome_from_name or "\n" in welcome_from_name):
+        raise HTTPException(status_code=400, detail="welcome_from_name must not contain newlines.")
+
+    if provider == "smtp":
+        smtp_host = (req.smtp_host or "").strip()
+        if not smtp_host:
+            raise HTTPException(status_code=400, detail="smtp_host is required when provider is 'smtp'.")
+        if not req.smtp_use_tls and not req.smtp_use_ssl:
+            raise HTTPException(status_code=400, detail="SMTP requires either TLS (STARTTLS) or SSL to be enabled.")
+        dest_error = EmailService._validate_smtp_destination(smtp_host, req.smtp_port)
+        if dest_error:
+            raise HTTPException(status_code=400, detail=dest_error)
+
+    t_id = _resolve_tenant_id(user, req.tenant_id)
+    supabase = get_supabase()
+    existing_res = (
+        supabase.table("offer_email_settings")
+        .select("*")
+        .eq("tenant_id", t_id)
+        .limit(1)
+        .execute()
+    )
+    existing = existing_res.data[0] if existing_res.data else None
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    payload: Dict[str, Any] = {
+        "tenant_id": t_id,
+        "provider": provider,
+        "from_email": from_email,
+        "from_name": (req.from_name or "AT BiZ HR").strip(),
+        "reply_to_email": (req.reply_to_email or "").strip() or None,
+        "google_auth_mode": google_auth_mode,
+        "smtp_host": (req.smtp_host or "").strip() or None,
+        "smtp_port": req.smtp_port,
+        "smtp_username": (req.smtp_username or "").strip() or None,
+        "smtp_use_tls": req.smtp_use_tls,
+        "smtp_use_ssl": req.smtp_use_ssl,
+        "is_active": req.is_active,
+        "welcome_from_email": welcome_from_email,
+        "welcome_from_name": welcome_from_name,
+        "updated_by": _changed_by_id(user),
+        "updated_at": now_iso,
+    }
+    if req.google_oauth_refresh_token is not None:
+        payload["google_oauth_refresh_token"] = req.google_oauth_refresh_token.strip() or None
+    elif existing:
+        payload["google_oauth_refresh_token"] = existing.get("google_oauth_refresh_token")
+
+    if req.smtp_password is not None:
+        payload["smtp_password"] = req.smtp_password.strip() or None
+    elif existing and provider == "smtp":
+        same_endpoint = (
+            (existing.get("smtp_host") or "").strip().lower() == ((req.smtp_host or "").strip().lower())
+            and int(existing.get("smtp_port") or 587) == int(req.smtp_port)
+            and (existing.get("smtp_username") or "").strip() == ((req.smtp_username or "").strip())
+        )
+        if not same_endpoint:
+            raise HTTPException(
+                status_code=400,
+                detail="A new smtp_password is required when changing smtp_host, smtp_port, or smtp_username.",
+            )
+        payload["smtp_password"] = existing.get("smtp_password")
+    elif existing:
+        payload["smtp_password"] = existing.get("smtp_password")
+
+    if existing:
+        saved = (
+            supabase.table("offer_email_settings")
+            .update(payload)
+            .eq("id", existing["id"])
+            .execute()
+        )
+    else:
+        saved = supabase.table("offer_email_settings").insert(payload).execute()
+
+    saved_row = saved.data[0] if saved.data else payload
+    return {
+        "status": "success",
+        "settings": _sanitize_email_settings(saved_row),
+    }
+
+
+@router.post("/email-settings/test")
+def test_offer_email_settings(
+    req: TestOfferEmailRequest,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Sends a test email using the tenant's saved offer email settings (admin/developer only)."""
+    if not user.is_admin and not user.is_developer:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Admin permission required to test offer email settings.",
+        )
+    recipient = req.recipient_email.strip()
+    if "@" not in recipient:
+        raise HTTPException(status_code=400, detail="A valid recipient_email is required.")
+
+    t_id = _resolve_tenant_id(user, req.tenant_id)
+    supabase = get_supabase()
+    email_config = _fetch_active_offer_email_config(supabase, t_id)
+    if not email_config:
+        raise HTTPException(
+            status_code=400,
+            detail="No active offer email settings found for this tenant. Save settings first.",
+        )
+
+    result = EmailService.send_offer_email(
+        to_email=recipient,
+        candidate_name="Test Candidate",
+        designation="Configuration Test",
+        client_name="Sparq",
+        site_name="Test Verification",
+        organization_name=email_config.get("from_name") or "AT BiZ HR",
+        joining_date="TBD",
+        valid_until="TBD",
+        gross_salary_monthly="0",
+        ctc_annual="0",
+        pdf_bytes=None,
+        custom_subject="Sparq Offer Email Configuration Test",
+        custom_message="This is a test email from Sparq Offer Management confirming your tenant sender configuration.",
+        email_config=email_config,
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("error") or "Test email dispatch failed.")
+    return {
+        "status": "success",
+        "result": result,
+    }
 
 
 # ------------------------------------------------------------------------------
@@ -1523,6 +1955,11 @@ def send_offer_letter_email(
 ):
     """Generates PDF if needed, sends the offer letter via Resend with attachment, and logs history."""
     _require_offers_access(user)
+    if not user.has_permission("offers:send"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: 'offers:send' permission required to dispatch offer letters.",
+        )
     t_id = _resolve_tenant_id(user, tenant_id)
     supabase = get_supabase()
 
@@ -1546,6 +1983,10 @@ def send_offer_letter_email(
             status_code=400,
             detail="A valid recipient email address is required to send the offer letter.",
         )
+    shared_domain_cache: Dict[str, Dict[str, Any]] = {}
+    dns_deadline = time.monotonic() + 8.0
+    cc_list = _normalize_verified_email_list(req.cc, "CC", domain_cache=shared_domain_cache, deadline=dns_deadline)
+    bcc_list = _normalize_verified_email_list(req.bcc, "BCC", domain_cache=shared_domain_cache, deadline=dns_deadline)
 
     # Ensure latest generated PDF exists and fetch bytes
     doc_res = supabase.table("offer_documents")\
@@ -1572,6 +2013,7 @@ def send_offer_letter_email(
         filename = pdf_result["filename"]
 
     fmt_ctx = build_offer_context(ctx)
+    offer_email_config = _fetch_active_offer_email_config(supabase, t_id)
     email_result = EmailService.send_offer_email(
         to_email=recipient,
         candidate_name=ctx["candidate_name"],
@@ -1587,22 +2029,34 @@ def send_offer_letter_email(
         pdf_filename=filename,
         custom_subject=req.subject,
         custom_message=req.message,
+        email_config=offer_email_config,
+        cc_emails=cc_list,
+        bcc_emails=bcc_list,
     )
 
+    log_payload = {
+        "tenant_id": t_id,
+        "offer_id": offer_id,
+        "recipient_email": recipient,
+        "from_email": email_result.get("from_email"),
+        "subject": email_result["subject"],
+        "provider": email_result.get("provider", "resend"),
+        "provider_message_id": email_result.get("provider_message_id"),
+        "delivery_status": email_result["delivery_status"],
+        "error_message": email_result.get("error"),
+        "sent_by": _changed_by_id(user),
+    }
     try:
-        supabase.table("offer_email_logs").insert({
-            "tenant_id": t_id,
-            "offer_id": offer_id,
-            "recipient_email": recipient,
-            "subject": email_result["subject"],
-            "provider": "resend",
-            "provider_message_id": email_result.get("provider_message_id"),
-            "delivery_status": email_result["delivery_status"],
-            "error_message": email_result.get("error"),
-            "sent_by": _changed_by_id(user),
-        }).execute()
+        supabase.table("offer_email_logs").insert(log_payload).execute()
     except Exception as log_err:
-        print(f"Warning: could not write to offer_email_logs (run Migration 07 if missing): {log_err}")
+        if _is_missing_column_error(log_err, "from_email"):
+            log_payload.pop("from_email", None)
+            try:
+                supabase.table("offer_email_logs").insert(log_payload).execute()
+            except Exception as retry_err:
+                print(f"Warning: could not write to offer_email_logs: {retry_err}")
+        else:
+            print(f"Warning: could not write to offer_email_logs (run Migration 07 if missing): {log_err}")
 
     if not email_result["success"]:
         raise HTTPException(

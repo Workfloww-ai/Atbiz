@@ -4,6 +4,7 @@ import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import { supabase } from "@/src/lib/supabase";
 import {
   Lock,
   Mail,
@@ -18,13 +19,18 @@ import {
 
 export default function LoginPage() {
   const router = useRouter();
-  const { user, profile, loading, login, logout, changePassword } = useAuth();
+  const { user, profile, loading, isPasswordRecovery, login, logout, changePassword } = useAuth();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Forgot Password Mode
+  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotEmail, setForgotEmail] = useState("");
+  const [forgotSent, setForgotSent] = useState(false);
 
   // Forced First-Time Password Change Mode
   const [mustReset, setMustReset] = useState(false);
@@ -52,7 +58,7 @@ export default function LoginPage() {
   // If already logged in and no password change needed, redirect or show restricted state
   useEffect(() => {
     if (!loading && user && profile) {
-      if (profile.must_change_password) {
+      if (isPasswordRecovery || profile.must_change_password) {
         setMustReset(true);
       } else {
         if (checkUserHasModuleAccess(profile)) {
@@ -62,7 +68,36 @@ export default function LoginPage() {
         }
       }
     }
-  }, [loading, user, profile, router]);
+  }, [loading, user, profile, isPasswordRecovery, router]);
+
+  const handleForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    const targetEmail = forgotEmail.trim();
+    if (!targetEmail) {
+      setErrorMessage("Please enter your work email address.");
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await fetch("/api/users/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: targetEmail }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMessage(data.detail || "Failed to send reset link. Please try again.");
+      } else {
+        setForgotSent(true);
+      }
+    } catch (err: any) {
+      setErrorMessage(err.message || "Failed to send reset link. Please try again.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -267,13 +302,19 @@ export default function LoginPage() {
                 ? "ACCESS REQUIRED"
                 : mustReset
                 ? "SET NEW PASSWORD"
+                : forgotMode
+                ? "RESET PASSWORD"
                 : "SIGN IN TO sparq"}
             </h1>
             <p className="text-xs text-black/60 mt-1.5">
               {hasNoModuleAccess
                 ? "Your workspace administrator needs to assign module access."
                 : mustReset
-                ? "Replace your temporary password to continue."
+                ? isPasswordRecovery
+                  ? "Enter a new password for your account."
+                  : "Replace your temporary password to continue."
+                : forgotMode
+                ? "Enter your work email and we will send you a password reset link."
                 : "Enter your work credentials to open your workspace."}
             </p>
           </div>
@@ -394,6 +435,73 @@ export default function LoginPage() {
                   </form>
                 )}
               </div>
+            ) : forgotMode ? (
+              forgotSent ? (
+                <div className="space-y-4">
+                  <div className="p-5 text-center bg-black/[0.03] border border-black/10 rounded-xl">
+                    <CheckCircle2 className="w-8 h-8 text-red-600 mx-auto mb-2" />
+                    <h3 className="text-sm font-bold text-black">Reset Link Sent</h3>
+                    <p className="text-xs text-black/65 mt-1.5 leading-relaxed">
+                      We sent a password reset link to <strong>{forgotEmail}</strong>. Check your inbox (and spam folder) to set a new password.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotMode(false);
+                      setForgotSent(false);
+                      setErrorMessage(null);
+                    }}
+                    className="w-full rounded-full bg-black hover:bg-red-600 text-white font-medium py-2.5 px-6 text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>back to sign in</span>
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleForgotPassword} className="space-y-4">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-black/80 mb-1.5">
+                      Work Email Address
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="email"
+                        value={forgotEmail}
+                        onChange={(e) => setForgotEmail(e.target.value)}
+                        placeholder="name@company.com"
+                        required
+                        autoComplete="email"
+                        className="w-full bg-white border border-black/20 rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-black placeholder-black/35 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600 transition"
+                      />
+                      <Mail className="w-4 h-4 text-black/40 absolute left-3.5 top-2.5" />
+                    </div>
+                  </div>
+
+                  <div className="pt-1 flex flex-col gap-2.5">
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="w-full rounded-full bg-black hover:bg-red-600 text-white font-medium py-2.5 px-6 text-xs transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      <span>{isSubmitting ? "sending link..." : "send reset link"}</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotMode(false);
+                        setForgotSent(false);
+                        setErrorMessage(null);
+                      }}
+                      className="w-full rounded-full bg-white hover:bg-black/5 border border-black/15 text-black font-medium py-2 px-4 text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5"
+                    >
+                      <ArrowLeft className="w-3 h-3" />
+                      <span>back to sign in</span>
+                    </button>
+                  </div>
+                </form>
+              )
             ) : (
               <form onSubmit={handleLogin} className="space-y-4">
                 <div>
@@ -415,9 +523,23 @@ export default function LoginPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-semibold text-black/80 mb-1.5">
-                    Password
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-[11px] font-semibold text-black/80">
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotMode(true);
+                        setForgotSent(false);
+                        setForgotEmail(email);
+                        setErrorMessage(null);
+                      }}
+                      className="text-[11px] font-medium text-black/60 hover:text-red-600 transition-colors cursor-pointer"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
                   <div className="relative">
                     <input
                       type={showPassword ? "text" : "password"}

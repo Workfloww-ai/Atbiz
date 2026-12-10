@@ -5,6 +5,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
 import AppHeader from "@/src/components/AppHeader";
+import OfferEmailSettingsModal from "@/src/components/OfferEmailSettingsModal";
+import {
+  AVAILABLE_MODULES,
+  getAllowedSubModulesForModule,
+  getDefaultSubModuleIdsForRole,
+  getSubModuleIdsForModules,
+  toggleModuleWithSubs,
+  toggleSubModuleWithParent,
+} from "@/src/lib/modules";
 import {
   Users,
   UserPlus,
@@ -45,22 +54,13 @@ interface TeamMember {
   created_at: string;
   assigned_clients?: { id: string; name: string }[];
   assigned_modules?: string[];
+  assigned_permissions?: string[] | null;
 }
 
 interface ClientOption {
   id: string;
   name: string;
 }
-
-const AVAILABLE_MODULES = [
-  { id: "resume_desk", name: "Resume Desk", desc: "Resume intake, search & digital filters" },
-  { id: "pipeline", name: "Pipeline", desc: "Recruitment stages & Kanban board" },
-  { id: "offers", name: "Offer Management", desc: "Offer templates, PDF generation & dispatch" },
-  { id: "attendance", name: "Attendance", desc: "Shift logs, biometrics & site muster" },
-  { id: "onboarding", name: "Onboarding", desc: "Offer acceptance & document verification" },
-  { id: "employees", name: "Employees", desc: "Active workforce & site allocations" },
-  { id: "mis", name: "MIS & Reports", desc: "Analytics & operational reporting" },
-];
 
 export default function TeamPage() {
   const router = useRouter();
@@ -77,7 +77,7 @@ export default function TeamPage() {
   } = useAuth();
 
   // Navigation & UI State
-  const [activeTab, setActiveTab] = useState<"roster" | "invite" | "tenants">("roster");
+  const [activeTab, setActiveTab] = useState<"roster" | "invite" | "tenants" | "role_permissions" | "email_settings">("roster");
   const [searchQuery, setSearchQuery] = useState("");
   const [tierFilter, setTierFilter] = useState<string>("all");
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
@@ -106,7 +106,11 @@ export default function TeamPage() {
   const [roleName, setRoleName] = useState("Recruiter");
   const [selectedClients, setSelectedClients] = useState<string[]>([]);
   const [selectedModules, setSelectedModules] = useState<string[]>(["resume_desk", "pipeline"]);
+  const [selectedPermissions, setSelectedPermissions] = useState<string[]>(() =>
+    getSubModuleIdsForModules(["resume_desk", "pipeline"])
+  );
   const [selectedTenantId, setSelectedTenantId] = useState<string>("");
+  const [roleDefaults, setRoleDefaults] = useState<Record<string, string[]>>({});
   const [submittingInvite, setSubmittingInvite] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
@@ -120,10 +124,24 @@ export default function TeamPage() {
 
   // Edit Permissions State
   const [editingMember, setEditingMember] = useState<TeamMember | null>(null);
+
+  // Role Permissions Matrix State (Developer Only)
+  const [rolePermsTenantId, setRolePermsTenantId] = useState<string>("");
+  const [rolePermsRoles, setRolePermsRoles] = useState<
+    { id: string; name: string; description?: string; permission_ids: string[] }[]
+  >([]);
+  const [allPermissions, setAllPermissions] = useState<
+    { id: string; module_id: string; action: string; description?: string }[]
+  >([]);
+  const [allModules, setAllModules] = useState<{ id: string; name: string; sort_order: number }[]>([]);
+  const [loadingRolePerms, setLoadingRolePerms] = useState(false);
+  const [savingRoleId, setSavingRoleId] = useState<string | null>(null);
+  const [rolePermsBanner, setRolePermsBanner] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [editAccountTier, setEditAccountTier] = useState<string>("tenant_user");
   const [editRoleName, setEditRoleName] = useState<string>("Team Member");
   const [editSelectedClients, setEditSelectedClients] = useState<string[]>([]);
   const [editSelectedModules, setEditSelectedModules] = useState<string[]>([]);
+  const [editSelectedPermissions, setEditSelectedPermissions] = useState<string[]>([]);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [editSuccess, setEditSuccess] = useState<string | null>(null);
@@ -172,6 +190,26 @@ export default function TeamPage() {
     }
   };
 
+  // Fetch role permission defaults for Add User sub-module filtering
+  const fetchRoleDefaults = async (explicitTenantId?: string) => {
+    if (!session?.access_token) return;
+    try {
+      const targetTenant = explicitTenantId || selectedTenantId || "";
+      const qs = isDeveloper && targetTenant ? `?tenant_id=${encodeURIComponent(targetTenant)}` : "";
+      const res = await fetch(`/api/users/roles/defaults${qs}`, {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const map = data.role_permissions || {};
+        setRoleDefaults(map);
+        setSelectedPermissions(getDefaultSubModuleIdsForRole(selectedModules, accountTier, map));
+      }
+    } catch (e) {
+      console.warn("Failed to fetch role permission defaults:", e);
+    }
+  };
+
   // Fetch Tenants (For Developers)
   const fetchTenants = async () => {
     if (!session?.access_token || !isDeveloper) return;
@@ -185,9 +223,89 @@ export default function TeamPage() {
         if (data.tenants?.length > 0 && !selectedTenantId) {
           setSelectedTenantId(data.tenants[0].id);
         }
+        if (data.tenants?.length > 0 && !rolePermsTenantId) {
+          setRolePermsTenantId(profile?.tenant_id || data.tenants[0].id);
+        }
       }
     } catch (e) {
       console.error("Failed to fetch tenants:", e);
+    }
+  };
+
+  const fetchRolePermissions = async (explicitTenantId?: string) => {
+    if (!session?.access_token || !isDeveloper) return;
+    const targetTenant = explicitTenantId || rolePermsTenantId || profile?.tenant_id || tenants[0]?.id || "";
+    if (targetTenant && targetTenant !== rolePermsTenantId) {
+      setRolePermsTenantId(targetTenant);
+    }
+    setLoadingRolePerms(true);
+    setRolePermsBanner(null);
+    try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${session.access_token}`,
+      };
+      const qs = targetTenant ? `?tenant_id=${encodeURIComponent(targetTenant)}` : "";
+      const res = await fetch(`/api/users/roles/permissions${qs}`, { headers });
+      const data = await res.json();
+      if (!res.ok) {
+        setRolePermsBanner({ type: "error", text: data.detail || "Failed to load role permissions." });
+      } else {
+        if (data.tenant_id) setRolePermsTenantId(data.tenant_id);
+        setRolePermsRoles(data.roles || []);
+        setAllPermissions(data.permissions || []);
+        setAllModules(data.modules || []);
+      }
+    } catch (e: any) {
+      setRolePermsBanner({ type: "error", text: e.message || "Error loading role permissions." });
+    } finally {
+      setLoadingRolePerms(false);
+    }
+  };
+
+  const toggleRolePermission = (roleId: string, permissionId: string) => {
+    setRolePermsRoles((prev) =>
+      prev.map((r) => {
+        if (r.id !== roleId || r.name === "Tenant Super Admin") return r;
+        const exists = r.permission_ids.includes(permissionId);
+        return {
+          ...r,
+          permission_ids: exists
+            ? r.permission_ids.filter((id) => id !== permissionId)
+            : [...r.permission_ids, permissionId],
+        };
+      })
+    );
+  };
+
+  const handleSaveRolePermissions = async (roleId: string, permissionIds: string[]) => {
+    if (!session?.access_token || !isDeveloper) return;
+    const targetTenant = rolePermsTenantId || profile?.tenant_id || tenants[0]?.id || "";
+    setSavingRoleId(roleId);
+    setRolePermsBanner(null);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session.access_token}`,
+      };
+      const res = await fetch(`/api/users/roles/${roleId}/permissions`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          permission_ids: permissionIds,
+          tenant_id: targetTenant || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRolePermsBanner({ type: "error", text: data.detail || "Failed to save role permissions." });
+      } else {
+        setRolePermsBanner({ type: "success", text: data.message || "Role permissions updated." });
+        await refreshProfile();
+      }
+    } catch (e: any) {
+      setRolePermsBanner({ type: "error", text: e.message || "Error saving role permissions." });
+    } finally {
+      setSavingRoleId(null);
     }
   };
 
@@ -280,9 +398,16 @@ export default function TeamPage() {
     if (session?.access_token) {
       fetchMembers();
       fetchClients();
+      fetchRoleDefaults();
       if (isDeveloper) fetchTenants();
     }
   }, [session?.access_token, isDeveloper]);
+
+  useEffect(() => {
+    if (session?.access_token && isDeveloper && selectedTenantId) {
+      fetchRoleDefaults(selectedTenantId);
+    }
+  }, [selectedTenantId]);
 
   // Filtered members list
   const filteredMembers = useMemo(() => {
@@ -321,15 +446,27 @@ export default function TeamPage() {
     setEditAccountTier(m.account_tier || "tenant_user");
     setEditRoleName(m.role_name || "Team Member");
     setEditSelectedClients((m.assigned_clients || []).map((c) => c.id));
-    setEditSelectedModules(m.assigned_modules || []);
+    const mods = m.assigned_modules || [];
+    setEditSelectedModules(mods);
+    setEditSelectedPermissions(
+      Array.isArray(m.assigned_permissions)
+        ? m.assigned_permissions
+        : getSubModuleIdsForModules(mods)
+    );
     setEditError(null);
     setEditSuccess(null);
   };
 
   const toggleEditModule = (modId: string) => {
-    setEditSelectedModules((prev) =>
-      prev.includes(modId) ? prev.filter((id) => id !== modId) : [...prev, modId]
-    );
+    const next = toggleModuleWithSubs(modId, editSelectedModules, editSelectedPermissions);
+    setEditSelectedModules(next.modules);
+    setEditSelectedPermissions(next.permissions);
+  };
+
+  const toggleEditSubModule = (modId: string, subId: string) => {
+    const next = toggleSubModuleWithParent(modId, subId, editSelectedModules, editSelectedPermissions);
+    setEditSelectedModules(next.modules);
+    setEditSelectedPermissions(next.permissions);
   };
 
   const toggleEditClient = (cid: string) => {
@@ -357,6 +494,7 @@ export default function TeamPage() {
           role_name: editRoleName.trim() || "Team Member",
           client_ids: editSelectedClients,
           modules: editSelectedModules,
+          permissions: editSelectedPermissions,
         }),
       });
 
@@ -383,9 +521,15 @@ export default function TeamPage() {
 
   // Toggle helpers for Invite Form
   const toggleInviteModule = (modId: string) => {
-    setSelectedModules((prev) =>
-      prev.includes(modId) ? prev.filter((id) => id !== modId) : [...prev, modId]
-    );
+    const next = toggleModuleWithSubs(modId, selectedModules, selectedPermissions, accountTier, roleDefaults);
+    setSelectedModules(next.modules);
+    setSelectedPermissions(next.permissions);
+  };
+
+  const toggleInviteSubModule = (modId: string, subId: string) => {
+    const next = toggleSubModuleWithParent(modId, subId, selectedModules, selectedPermissions);
+    setSelectedModules(next.modules);
+    setSelectedPermissions(next.permissions);
   };
 
   const toggleInviteClient = (cid: string) => {
@@ -416,6 +560,7 @@ export default function TeamPage() {
           role_name: roleName.trim() || "Team Member",
           client_ids: selectedClients,
           modules: selectedModules,
+          permissions: selectedPermissions,
           target_tenant_id: isDeveloper ? selectedTenantId || null : null,
         }),
       });
@@ -551,6 +696,42 @@ export default function TeamPage() {
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap">
+            {isDeveloper && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = activeTab === "role_permissions" ? "roster" : "role_permissions";
+                  setActiveTab(next);
+                  if (next === "role_permissions") {
+                    fetchRolePermissions();
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition shadow-xs cursor-pointer border ${
+                  activeTab === "role_permissions"
+                    ? "bg-rose-600 text-white border-rose-600"
+                    : "bg-white hover:bg-slate-50 text-slate-700 border-slate-200"
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Role Permissions</span>
+              </button>
+            )}
+            {isDeveloper && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab(activeTab === "email_settings" ? "roster" : "email_settings");
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition shadow-xs cursor-pointer border ${
+                  activeTab === "email_settings"
+                    ? "bg-rose-600 text-white border-rose-600"
+                    : "bg-white hover:bg-slate-50 text-slate-700 border-slate-200"
+                }`}
+              >
+                <Mail className="w-3.5 h-3.5" />
+                <span>Tenant Emails</span>
+              </button>
+            )}
             {isDeveloper && (
               <button
                 type="button"
@@ -1122,8 +1303,12 @@ export default function TeamPage() {
                         const tier = e.target.value;
                         setAccountTier(tier);
                         if (tier === "developer" || tier === "tenant_super_admin") {
-                          setSelectedModules(AVAILABLE_MODULES.map((m) => m.id));
+                          const allModIds = AVAILABLE_MODULES.map((m) => m.id);
+                          setSelectedModules(allModIds);
+                          setSelectedPermissions(getDefaultSubModuleIdsForRole(allModIds, tier, roleDefaults));
                           setSelectedClients(clients.map((c) => c.id));
+                        } else {
+                          setSelectedPermissions(getDefaultSubModuleIdsForRole(selectedModules, tier, roleDefaults));
                         }
                       }}
                       className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400"
@@ -1147,33 +1332,65 @@ export default function TeamPage() {
                   </div>
                 </div>
 
-                {/* Module Scopes */}
+                {/* Module & Sub-Module Scopes */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Assigned Workspace Modules
+                    Assigned Workspace Modules &amp; Sub-Modules
                   </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {AVAILABLE_MODULES.map((mod) => {
                       const isChecked = selectedModules.includes(mod.id);
                       return (
                         <div
                           key={mod.id}
-                          onClick={() => toggleInviteModule(mod.id)}
-                          className={`p-2.5 rounded-lg border text-xs cursor-pointer transition flex items-start gap-2.5 ${isChecked
+                          className={`p-2.5 rounded-lg border text-xs transition ${isChecked
                               ? "bg-slate-50 border-slate-900 text-slate-900"
                               : "border-slate-200 text-slate-600 hover:bg-slate-50/50"
                             }`}
                         >
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => { }}
-                            className="mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
-                          />
-                          <div>
-                            <div className="font-semibold">{mod.name}</div>
-                            <div className="text-[11px] text-slate-400">{mod.desc}</div>
+                          <div
+                            onClick={() => toggleInviteModule(mod.id)}
+                            className="flex items-start gap-2.5 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => { }}
+                              className="mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
+                            />
+                            <div>
+                              <div className="font-semibold">{mod.name}</div>
+                              <div className="text-[11px] text-slate-400">{mod.desc}</div>
+                            </div>
                           </div>
+                          {isChecked && (() => {
+                            const allowedSubs = getAllowedSubModulesForModule(mod, accountTier, roleDefaults);
+                            if (allowedSubs.length === 0) return null;
+                            return (
+                              <div className="mt-2 pt-2 border-t border-slate-200/80 pl-6 flex flex-wrap gap-1.5">
+                                {allowedSubs.map((sub) => {
+                                  const subChecked = selectedPermissions.includes(sub.id);
+                                  return (
+                                    <label
+                                      key={sub.id}
+                                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] cursor-pointer transition ${subChecked
+                                          ? "bg-white border-slate-800 text-slate-900 font-medium"
+                                          : "bg-white/60 border-slate-200 text-slate-500 hover:border-slate-300"
+                                        }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={subChecked}
+                                        onChange={() => toggleInviteSubModule(mod.id, sub.id)}
+                                        className="rounded border-slate-300 text-slate-900"
+                                      />
+                                      <span>{sub.label}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })}
@@ -1448,6 +1665,146 @@ export default function TeamPage() {
             </div>
           </div>
         )}
+
+        {/* TAB 4: ROLE PERMISSIONS MATRIX */}
+        {activeTab === "role_permissions" && isDeveloper && (
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">Role Permissions Rulebook (Developer)</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Select a tenant and control which actions (like <code className="text-rose-600">offers:send</code>) each role is allowed to perform.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <select
+                  value={rolePermsTenantId}
+                  onChange={(e) => {
+                    const nextTenant = e.target.value;
+                    setRolePermsTenantId(nextTenant);
+                    fetchRolePermissions(nextTenant);
+                  }}
+                  aria-label="Select Tenant for Role Permissions"
+                  className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+                >
+                  {tenants.length === 0 ? (
+                    <option value={rolePermsTenantId || ""}>
+                      {profile?.tenant_name || "Current Tenant"}
+                    </option>
+                  ) : (
+                    tenants.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => fetchRolePermissions(rolePermsTenantId)}
+                  disabled={loadingRolePerms}
+                  className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 text-slate-700 cursor-pointer disabled:opacity-50"
+                >
+                  {loadingRolePerms ? "Refreshing..." : "Refresh"}
+                </button>
+              </div>
+            </div>
+
+            {rolePermsBanner && (
+              <div
+                className={`p-3 rounded-lg text-xs border ${
+                  rolePermsBanner.type === "success"
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    : "bg-rose-50 border-rose-200 text-rose-800"
+                }`}
+              >
+                {rolePermsBanner.text}
+              </div>
+            )}
+
+            {loadingRolePerms && rolePermsRoles.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500">Loading role permissions...</div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {rolePermsRoles
+                  .filter((r) => r.name !== "Tenant Super Admin")
+                  .map((role) => (
+                    <div key={role.id} className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/40">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">{role.name}</h3>
+                          {role.description && (
+                            <p className="text-[11px] text-slate-500">{role.description}</p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveRolePermissions(role.id, role.permission_ids)}
+                          disabled={savingRoleId === role.id}
+                          className="px-3 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-black text-white rounded-lg cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          {savingRoleId === role.id ? "Saving..." : "Save Role"}
+                        </button>
+                      </div>
+
+                      <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
+                        {allModules
+                          .filter((m) => allPermissions.some((p) => p.module_id === m.id))
+                          .map((mod) => {
+                            const modPerms = allPermissions.filter((p) => p.module_id === mod.id);
+                            return (
+                              <div key={mod.id} className="bg-white border border-slate-200 rounded-lg p-2.5">
+                                <div className="text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                                  {mod.name}
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  {modPerms.map((perm) => {
+                                    const checked = role.permission_ids.includes(perm.id);
+                                    return (
+                                      <label
+                                        key={perm.id}
+                                        className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer p-1 rounded hover:bg-slate-50"
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() => toggleRolePermission(role.id, perm.id)}
+                                          className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                                        />
+                                        <span>
+                                          <span className="font-mono text-[11px] font-semibold text-slate-800">
+                                            {perm.id}
+                                          </span>
+                                          {perm.description && (
+                                            <span className="block text-[10px] text-slate-500">
+                                              {perm.description}
+                                            </span>
+                                          )}
+                                        </span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 5: TENANT EMAIL SETTINGS (DEVELOPER ONLY) */}
+        {activeTab === "email_settings" && isDeveloper && (
+          <OfferEmailSettingsModal
+            inline
+            isOpen={true}
+            accessToken={session?.access_token}
+            defaultTenantId={profile?.tenant_id || undefined}
+          />
+        )}
       </main>
 
       {/* EDIT PERMISSIONS MODAL */}
@@ -1511,24 +1868,52 @@ export default function TeamPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Module Access</label>
-                <div className="grid grid-cols-2 gap-2">
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Module &amp; Sub-Module Access
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {AVAILABLE_MODULES.map((mod) => {
                     const isChecked = editSelectedModules.includes(mod.id);
                     return (
-                      <label
+                      <div
                         key={mod.id}
-                        className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs cursor-pointer transition ${isChecked ? "bg-slate-50 border-slate-900 font-semibold text-slate-900" : "border-slate-200 text-slate-600"
+                        className={`px-3 py-2 rounded-lg border text-xs transition ${isChecked ? "bg-slate-50 border-slate-900 text-slate-900" : "border-slate-200 text-slate-600"
                           }`}
                       >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => toggleEditModule(mod.id)}
-                          className="rounded border-slate-300 text-slate-900"
-                        />
-                        <span>{mod.name}</span>
-                      </label>
+                        <label className="flex items-center gap-2 cursor-pointer font-semibold">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleEditModule(mod.id)}
+                            className="rounded border-slate-300 text-slate-900"
+                          />
+                          <span>{mod.name}</span>
+                        </label>
+                        {isChecked && mod.subModules.length > 0 && (
+                          <div className="mt-2 pt-1.5 border-t border-slate-200/80 pl-5 flex flex-wrap gap-1.5">
+                            {mod.subModules.map((sub) => {
+                              const subChecked = editSelectedPermissions.includes(sub.id);
+                              return (
+                                <label
+                                  key={sub.id}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] cursor-pointer ${subChecked
+                                      ? "bg-white border-slate-800 text-slate-900 font-medium"
+                                      : "bg-white/60 border-slate-200 text-slate-500"
+                                    }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={subChecked}
+                                    onChange={() => toggleEditSubModule(mod.id, sub.id)}
+                                    className="rounded border-slate-300 text-slate-900"
+                                  />
+                                  <span>{sub.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
