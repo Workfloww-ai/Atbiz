@@ -379,11 +379,15 @@ class AnalyticsSyncService:
                 except Exception as cy_err:
                     logger.warning(f"Could not update cycle status to COMPLETED: {redact_pii_text(str(cy_err))}")
 
-            if transcript_text:
+            rec_interaction_id = analytics_interaction_id or detail_payload.get("interaction_id")
+            rec_app_id = detail_payload.get("app_id")
+            current_storage_url: Optional[str] = None
+
+            if transcript_text or rec_interaction_id:
                 try:
                     existing_rec = (
                         self.supabase.table("voice_recordings")
-                        .select("id")
+                        .select("id, storage_url")
                         .eq("tenant_id", tenant_id)
                         .eq("cycle_id", cycle_id)
                         .limit(1)
@@ -395,16 +399,20 @@ class AnalyticsSyncService:
                         or detail_payload.get("duration_seconds")
                     )
                     rec_fields: Dict[str, Any] = {
-                        "transcription": transcript_text,
                         "duration_seconds": int(round(float(dur_val))) if dur_val is not None else None,
                     }
+                    if transcript_text:
+                        rec_fields["transcription"] = transcript_text
+
                     if existing_rec.data:
+                        current_storage_url = existing_rec.data[0].get("storage_url")
                         self.supabase.table("voice_recordings").update(rec_fields).eq("id", existing_rec.data[0]["id"]).execute()
                     elif cycle.get("candidate_id"):
                         rec_url = str(
                             detail_payload.get("recording_url")
                             or f"https://agents.sarvam.ai/campaigns/{getattr(settings, 'SARVAM_CAMPAIGN_ID', 'test-atbiz-7fa8c7a0-49b9')}"
                         ).strip()
+                        current_storage_url = rec_url
                         self.supabase.table("voice_recordings").insert({
                             "tenant_id": tenant_id,
                             "candidate_id": cycle["candidate_id"],
@@ -415,6 +423,57 @@ class AnalyticsSyncService:
                         }).execute()
                 except Exception as rec_err:
                     logger.warning(f"Could not upsert voice_recordings from analytics sync: {redact_pii_text(str(rec_err))}")
+
+            if rec_interaction_id and (
+                not current_storage_url or str(current_storage_url).startswith("https://agents.sarvam.ai/")
+            ):
+                try:
+                    audio_bytes = await self.sarvam.download_recording(
+                        str(rec_interaction_id),
+                        app_id=str(rec_app_id) if rec_app_id else None,
+                    )
+                    if audio_bytes:
+                        safe_name = f"{str(rec_interaction_id).strip().replace('/', '_')}.wav"
+                        stored_ref = f"voice-recordings/{safe_name}"
+
+                        def _upload_and_update_rec() -> None:
+                            self.supabase.storage.from_("voice-recordings").upload(
+                                safe_name,
+                                audio_bytes,
+                                {"content-type": "audio/wav", "upsert": "true"},
+                            )
+                            self.supabase.table("voice_recordings").update({
+                                "storage_url": stored_ref,
+                            }).eq("cycle_id", cycle_id).eq("tenant_id", tenant_id).execute()
+
+                        await asyncio.to_thread(_upload_and_update_rec)
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "recording_download",
+                            tenant_id=tenant_id,
+                            screening_cycle_id=cycle_id,
+                            reconciliation_outcome="recording_stored",
+                        )
+                    else:
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "recording_download",
+                            tenant_id=tenant_id,
+                            screening_cycle_id=cycle_id,
+                            reconciliation_outcome="recording_unavailable",
+                        )
+                except Exception as dl_err:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "recording_download",
+                        tenant_id=tenant_id,
+                        screening_cycle_id=cycle_id,
+                        reconciliation_outcome="recording_download_failed",
+                        error_type=type(dl_err).__name__,
+                    )
 
             self._generate_or_refresh_report_for_application(
                 tenant_id=tenant_id,
