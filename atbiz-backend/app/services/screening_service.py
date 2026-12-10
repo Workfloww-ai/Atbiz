@@ -1434,7 +1434,7 @@ class ScreeningService:
         cycle_id: str,
         tenant_id: str,
         app_id: Optional[str] = None,
-        retry_delays: tuple = (0, 5, 10),
+        retry_delays: tuple = (2, 10, 20, 30),
     ) -> None:
         """
         Background task: downloads dual-channel WAV from Sarvam Analytics API,
