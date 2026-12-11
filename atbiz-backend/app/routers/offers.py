@@ -2145,6 +2145,39 @@ def update_offer_status(
             f"Offer accepted ({reason})",
             user,
         )
+        # Ensure an onboarding_cases record exists for this accepted offer
+        try:
+            existing_case = (
+                supabase.table("onboarding_cases")
+                .select("id")
+                .eq("tenant_id", t_id)
+                .eq("application_id", offer["application_id"])
+                .limit(1)
+                .execute()
+            )
+            if not existing_case.data:
+                app_res = (
+                    supabase.table("applications")
+                    .select("candidate_id")
+                    .eq("id", offer["application_id"])
+                    .limit(1)
+                    .execute()
+                )
+                if app_res.data:
+                    supabase.table("onboarding_cases").insert(
+                        {
+                            "tenant_id": t_id,
+                            "application_id": offer["application_id"],
+                            "client_id": offer["client_id"],
+                            "site_id": offer["site_id"],
+                            "candidate_id": app_res.data[0]["candidate_id"],
+                            "overall_status": "documents_pending",
+                            "target_joining_date": offer.get("joining_date")
+                            or date.today().isoformat(),
+                        }
+                    ).execute()
+        except Exception as ob_err:
+            print(f"[Offers] Non-fatal onboarding_cases sync error: {ob_err}")
     elif target_status == "rejected":
         _sync_application_stage(
             supabase,

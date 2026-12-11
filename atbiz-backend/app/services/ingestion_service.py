@@ -273,7 +273,11 @@ class IngestionService:
                 }
 
             # If folder path is identical and file hash is identical, skip immediately
-            existing_hash = existing_cf.get("file_hash") if existing_cf else None
+            existing_hash = (
+                existing_cf.get("file_hash")
+                if existing_cf
+                else (existing_cand.get("extracted_attributes") or {}).get("file_hash")
+            )
             if not existing_hash or existing_hash == file_hash:
                 return {
                     "status": "skipped",
@@ -1044,10 +1048,11 @@ class IngestionService:
                     page_token=page_token,
                     root_folder_id=root_folder_id,
                 )
-                new_token = out.get("new_start_page_token")
-                if new_token:
-                    self._save_drive_page_token(new_token)
                 stats = out.get("stats") or {}
+                new_token = out.get("new_start_page_token")
+                # Only advance page_token when all changed files succeeded so failed items are retried
+                if new_token and not stats.get("errors"):
+                    self._save_drive_page_token(new_token)
                 stats["sync_mode"] = "delta"
                 return stats
             except Exception as e:

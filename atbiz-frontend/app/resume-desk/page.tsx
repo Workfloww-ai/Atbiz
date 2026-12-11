@@ -675,6 +675,9 @@ export default function ResumeDeskDashboard() {
         if (session?.access_token) {
           headers["Authorization"] = `Bearer ${session.access_token}`;
         }
+        if (isDeveloper && profile?.tenant_id) {
+          headers["X-Tenant-Id"] = profile.tenant_id;
+        }
         const res = await fetch(`${API_BASE}/api/candidates/${activeCandidate.id}/status-history`, { headers });
         if (res.ok && !cancelled) {
           const data = await res.json();
@@ -711,7 +714,12 @@ export default function ResumeDeskDashboard() {
       if (session?.access_token) {
         headers["Authorization"] = `Bearer ${session.access_token}`;
       }
-      const res = await fetch(`${API_BASE}/api/candidates/${candidateId}/status`, {
+      if (isDeveloper && profile?.tenant_id) {
+        headers["X-Tenant-Id"] = profile.tenant_id;
+      }
+      const tenantQuery =
+        isDeveloper && profile?.tenant_id ? `?tenant_id=${encodeURIComponent(profile.tenant_id)}` : "";
+      const res = await fetch(`${API_BASE}/api/candidates/${candidateId}/status${tenantQuery}`, {
         method: "PATCH",
         headers,
         body: JSON.stringify({
@@ -720,7 +728,8 @@ export default function ResumeDeskDashboard() {
         }),
       });
       if (!res.ok) {
-        console.error("Failed to update status on server");
+        const errBody = await res.json().catch(() => ({}));
+        console.error("Failed to update status on server:", res.status, errBody?.detail || res.statusText);
         fetchCandidates();
         return;
       }
@@ -755,6 +764,9 @@ export default function ResumeDeskDashboard() {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (session?.access_token) {
         headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      if (isDeveloper && profile?.tenant_id) {
+        headers["X-Tenant-Id"] = profile.tenant_id;
       }
       const res = await fetch(`${API_BASE}/api/candidates/${candidateId}/notes`, {
         method: "POST",
