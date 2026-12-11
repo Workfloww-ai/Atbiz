@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.database import get_supabase
-from app.routers import ingest, candidates, whatsapp, users, offers, screening
+from app.routers import ingest, candidates, whatsapp, users, offers, screening, onboarding
 from app.services.sarvam_service import sarvam_service
 from app.services.scheduler import scheduler
 from app.utils.structured_logging import (
@@ -129,6 +129,7 @@ app.include_router(candidates.router)
 app.include_router(whatsapp.router)
 app.include_router(users.router)
 app.include_router(offers.router)
+app.include_router(onboarding.router)
 app.include_router(screening.router)
 # Webhook alias for /api/webhooks/sarvam (with and without trailing slash to avoid 307 redirects)
 app.add_api_route("/api/webhooks/sarvam", screening.sarvam_webhook, methods=["POST"], tags=["AI Screening"])

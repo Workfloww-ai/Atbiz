@@ -109,7 +109,7 @@ class ResumeParser:
         Handles labels with spacing/dashes/periods like 'MOBILE NO. +91 9646--948970'.
         """
         # First priority: labelled phone numbers
-        labelled = r'(?:phone|mob(?:ile)?|cell|contact|call)[^\d\n]*?(?:(?:\+?91|0)[^\d\n]*)?([6-9](?:[^\d\n]*\d){9})\b'
+        labelled = r'\b(?:ph(?:\s*\.?\s*no\.?)?|phone|mob(?:ile)?|cell|contact|call|tel(?:ephone)?|whatsapp)\b[^\d\n]*?(?:(?:\+?91|0)[^\d\n]*)?([6-9](?:[^\d\n]*\d){9})\b'
         m = re.search(labelled, text, re.IGNORECASE)
         if m:
             digits = re.sub(r'\D', '', m.group(1))
@@ -124,8 +124,8 @@ class ResumeParser:
             if len(digits) == 10:
                 return '+91' + digits
 
-        # Third priority: standalone 10-digit mobile number not surrounded by slashes/dashes
-        standalone = r'(?<![\d\/\.\-])([6-9]\d{4}[\s\-]*\d{5}|[6-9]\d{9})(?![\d\/\.\-])'
+        # Third priority: standalone 10-digit mobile number not embedded in longer numbers or slash-dates
+        standalone = r'(?<![\d\/])([6-9]\d{4}[\s\-]*\d{5}|[6-9]\d{9})(?![\d\/])'
         for match in re.finditer(standalone, text):
             digits = re.sub(r'\D', '', match.group(1))
             if len(digits) == 10:

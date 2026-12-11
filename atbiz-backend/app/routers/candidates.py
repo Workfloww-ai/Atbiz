@@ -27,7 +27,7 @@ DISPLAY_TO_STAGE = {
     "AI Call Initiated": ("interview_scheduled", "active"),
     "AI Call Completed": ("interviewed", "active"),
     "Offer Sent": ("offered", "active"),
-    "Accepted": ("joined", "active"),
+    "Accepted": ("onboarding", "active"),
     "Rejected": ("rejected", "rejected"),
 }
 
@@ -740,6 +740,11 @@ def update_candidate_status(
         raise HTTPException(status_code=404, detail="Application not found for candidate")
 
     authorized_apps = _filter_authorized_applications(app_res.data, user)
+    if not authorized_apps:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied for this candidate's application.",
+        )
     if len(authorized_apps) > 1:
         raise HTTPException(
             status_code=400,
@@ -753,20 +758,93 @@ def update_candidate_status(
     old_display = _format_stage_display(old_stage) or old_stage
     default_remarks = f"Updated from '{old_display}' to '{new_display_status}'"
 
-    rpc_res = supabase.rpc("update_application_status_atomic", {
-        "p_tenant_id": t_id,
-        "p_application_id": app["id"],
-        "p_new_stage": mapped_stage,
-        "p_new_status": mapped_status,
-        "p_changed_by": changed_by_id,
-        "p_remarks": custom_remarks or None,
-        "p_default_remarks": default_remarks,
-        "p_changed_at": now_iso,
-    }).execute()
+    rpc_data: Dict[str, Any] = {}
+    try:
+        rpc_res = supabase.rpc("update_application_status_atomic", {
+            "p_tenant_id": t_id,
+            "p_application_id": app["id"],
+            "p_new_stage": mapped_stage,
+            "p_new_status": mapped_status,
+            "p_changed_by": changed_by_id,
+            "p_remarks": custom_remarks or None,
+            "p_default_remarks": default_remarks,
+            "p_changed_at": now_iso,
+        }).execute()
+        if isinstance(rpc_res.data, dict):
+            rpc_data = rpc_res.data
+    except Exception as rpc_err:
+        print(f"[Candidates] update_application_status_atomic fallback ({rpc_err})")
+        supabase.table("applications").update({
+            "stage": mapped_stage,
+            "status": mapped_status,
+            "updated_at": now_iso,
+        }).eq("id", app["id"]).eq("tenant_id", t_id).execute()
 
-    rpc_data = rpc_res.data or {}
+        effective_remarks = custom_remarks or default_remarks
+        if old_stage != mapped_stage or app.get("status") != mapped_status or custom_remarks:
+            hist_res = supabase.table("application_status_history").insert({
+                "tenant_id": t_id,
+                "application_id": app["id"],
+                "from_stage": old_stage,
+                "to_stage": mapped_stage,
+                "changed_by": changed_by_id,
+                "remarks": effective_remarks,
+                "created_at": now_iso,
+            }).execute()
+            hist_row = hist_res.data[0] if hist_res.data else {}
+            rpc_data = {
+                "old_stage": old_stage,
+                "history_id": hist_row.get("id"),
+                "history_created_at": hist_row.get("created_at") or now_iso,
+                "remarks": effective_remarks,
+            }
+
     effective_old_stage = rpc_data.get("old_stage") or old_stage
     effective_old_display = _format_stage_display(effective_old_stage) or effective_old_stage
+
+    # When marked Accepted from Resume Desk / Pipeline, sync offer & onboarding_cases
+    if new_display_status == "Accepted":
+        try:
+            offer_res = (
+                supabase.table("offers")
+                .select("id, joining_date, offer_status")
+                .eq("tenant_id", t_id)
+                .eq("application_id", app["id"])
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+            )
+            joining_date_val = None
+            if offer_res.data:
+                latest_offer = offer_res.data[0]
+                joining_date_val = latest_offer.get("joining_date")
+                if latest_offer.get("offer_status") != "accepted":
+                    supabase.table("offers").update(
+                        {"offer_status": "accepted", "updated_at": now_iso}
+                    ).eq("id", latest_offer["id"]).execute()
+
+            existing_case = (
+                supabase.table("onboarding_cases")
+                .select("id")
+                .eq("tenant_id", t_id)
+                .eq("application_id", app["id"])
+                .limit(1)
+                .execute()
+            )
+            if not existing_case.data:
+                supabase.table("onboarding_cases").insert(
+                    {
+                        "tenant_id": t_id,
+                        "application_id": app["id"],
+                        "client_id": app["client_id"],
+                        "site_id": app["site_id"],
+                        "candidate_id": candidate_id,
+                        "overall_status": "documents_pending",
+                        "target_joining_date": joining_date_val or datetime.now(timezone.utc).date().isoformat(),
+                    }
+                ).execute()
+        except Exception as ob_err:
+            print(f"[Candidates] Non-fatal onboarding sync error: {ob_err}")
 
     last_status_change = None
     if rpc_data.get("history_id"):

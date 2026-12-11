@@ -191,10 +191,21 @@ def trigger_sync(
         )
 
     def run_worker():
+        import threading
+
         service = IngestionService(tenant_id=t_id)
         scheduler.current_run_id = run_id
         stats = {}
         sync_status = "completed"
+        stop_heartbeat = threading.Event()
+
+        def heartbeat_worker():
+            while not stop_heartbeat.wait(45):
+                if not scheduler._send_heartbeat(run_id):
+                    break
+
+        hb_thread = threading.Thread(target=heartbeat_worker, daemon=True)
+        hb_thread.start()
         try:
             stats = service.run_gdrive_sync_delta_first(
                 root_folder_id=effective_root_folder_id,
@@ -206,6 +217,7 @@ def trigger_sync(
             sync_status = "failed"
             stats = {"errors": [{"error": str(e), "at": datetime.utcnow().isoformat()}]}
         finally:
+            stop_heartbeat.set()
             scheduler._finish_db_run(run_id, sync_status, stats, stats.get("errors", []))
             scheduler.current_run_id = None
 
