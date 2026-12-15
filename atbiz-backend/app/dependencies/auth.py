@@ -184,14 +184,23 @@ def _verify_jwt_locally(token: str) -> Optional[Dict[str, Any]]:
             jwks_client = _get_jwks_client()
             if not jwks_client:
                 return None
-            signing_key = jwks_client.get_signing_key_from_jwt(token)
-            return jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=[alg],
-                audience="authenticated",
-                options={"verify_exp": True},
-            )
+            try:
+                signing_key = jwks_client.get_signing_key_from_jwt(token)
+                return jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=[alg],
+                    audience="authenticated",
+                    options={"verify_exp": True},
+                )
+            except jwt.ExpiredSignatureError:
+                raise
+            except jwt.InvalidSignatureError:
+                raise
+            except Exception as jwks_exc:
+                # Fall back to supabase.auth.get_user(token) if cryptography/JWKS is unavailable
+                print(f"[Auth Warning] JWKS local verification skipped ({type(jwks_exc).__name__}); falling back to Supabase auth.")
+                return None
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
