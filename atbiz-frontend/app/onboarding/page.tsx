@@ -355,15 +355,17 @@ export default function OnboardingPage() {
           })),
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setBannerError(data.detail || "Failed to save tenant document checklist.");
+        setBannerError(
+          data?.detail || `Failed to save tenant document checklist (HTTP ${res.status}).`
+        );
         return;
       }
-      setChecklist(data.documents || []);
+      setChecklist(data?.documents || []);
       setConfigModalOpen(false);
       setBannerSuccess(
-        `Saved ${(data.documents || []).length} document(s) to ${profile?.tenant_name || "tenant"} checklist.`
+        `Saved ${(data?.documents || []).length} document(s) to ${profile?.tenant_name || "tenant"} checklist.`
       );
       fetchCases();
     } catch (e) {
@@ -463,7 +465,11 @@ export default function OnboardingPage() {
         body: JSON.stringify({ overall_status: "approved" }),
       });
       if (res.ok) {
-        setBannerSuccess("Candidate onboarding marked as Approved.");
+        const data = await res.json().catch(() => ({}));
+        const codeMsg = data?.employee_code
+          ? ` Moved to Employees Headcount (${data.employee_code}).`
+          : "";
+        setBannerSuccess(`Candidate onboarding marked as Approved.${codeMsg}`);
         await refreshActiveCaseDetail(caseId);
       } else {
         const err = await res.json().catch(() => ({}));
@@ -945,14 +951,14 @@ export default function OnboardingPage() {
                     value={newDocName}
                     onChange={(e) => setNewDocName(e.target.value)}
                     placeholder="Document name (e.g. Driving Licence)"
-                    className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-400"
+                    className="px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-400"
                   />
                   <input
                     type="text"
                     value={newDocDesc}
                     onChange={(e) => setNewDocDesc(e.target.value)}
                     placeholder="Optional instructions / note"
-                    className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-400"
+                    className="px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-400"
                   />
                 </div>
                 <div className="flex items-center justify-between">

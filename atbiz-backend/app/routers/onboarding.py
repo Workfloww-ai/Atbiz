@@ -145,14 +145,43 @@ def _ensure_onboarding_bucket(supabase) -> None:
             )
 
 
-def _fetch_tenant_checklist(supabase, t_id: str) -> Dict[str, Any]:
-    res = (
-        supabase.table("tenant_onboarding_document_checklists")
-        .select("id, tenant_id, documents, updated_at")
-        .eq("tenant_id", t_id)
-        .limit(1)
-        .execute()
+def _is_missing_checklist_table_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "tenant_onboarding_document_checklists" in msg and (
+        "pgrst205" in msg
+        or "does not exist" in msg
+        or "could not find the table" in msg
+        or "42p01" in msg
     )
+
+
+def _fetch_tenant_checklist(supabase, t_id: str) -> Dict[str, Any]:
+    if not t_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing tenant_id for onboarding checklist.",
+        )
+    try:
+        res = (
+            supabase.table("tenant_onboarding_document_checklists")
+            .select("id, tenant_id, documents, updated_at")
+            .eq("tenant_id", t_id)
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        if _is_missing_checklist_table_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Onboarding checklist table is missing in the database. "
+                    "Please apply migration 25_tenant_onboarding_document_checklists.sql."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load tenant document checklist: {exc}",
+        )
     if not res.data:
         return {"tenant_id": t_id, "documents": [], "updated_at": None}
     row = res.data[0]
@@ -349,6 +378,11 @@ def upsert_tenant_document_checklist(
     """
     _require_developer(user)
     t_id = _resolve_tenant_id(user, req.tenant_id or tenant_id)
+    if not t_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing tenant_id for onboarding checklist.",
+        )
     supabase = get_supabase()
 
     normalized_docs = _normalize_checklist_documents(req.documents)
@@ -361,11 +395,25 @@ def upsert_tenant_document_checklist(
         "updated_at": now_iso,
     }
 
-    res = (
-        supabase.table("tenant_onboarding_document_checklists")
-        .upsert(payload, on_conflict="tenant_id")
-        .execute()
-    )
+    try:
+        res = (
+            supabase.table("tenant_onboarding_document_checklists")
+            .upsert(payload, on_conflict="tenant_id")
+            .execute()
+        )
+    except Exception as exc:
+        if _is_missing_checklist_table_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Onboarding checklist table is missing in the database. "
+                    "Please apply migration 25_tenant_onboarding_document_checklists.sql."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to save tenant document checklist: {exc}",
+        )
     saved = res.data[0] if res.data else payload
     return {
         "status": "success",
@@ -1072,6 +1120,246 @@ def verify_onboarding_document(
     }
 
 
+def _generate_next_atbiz_code(supabase, t_id: str) -> str:
+    """Generate next sequential tenant-scoped ATBiZ employee code (e.g. ATBIZ-0001)."""
+    res = (
+        supabase.table("employees")
+        .select("employee_code")
+        .eq("tenant_id", t_id)
+        .execute()
+    )
+    max_num = 0
+    for row in res.data or []:
+        code = (row.get("employee_code") or "").strip().upper()
+        match = re.match(r"^ATBIZ-(\d+)$", code)
+        if match:
+            num = int(match.group(1))
+            if num > max_num:
+                max_num = num
+    return f"ATBIZ-{max_num + 1:04d}"
+
+
+def _resolve_offer_site_address(offer_row: Dict[str, Any], site_row: Dict[str, Any]) -> str:
+    """Resolve work site address from offer letter breakup._site_address, falling back to client_sites."""
+    breakup = offer_row.get("salary_breakup") if isinstance(offer_row, dict) else None
+    if isinstance(breakup, dict):
+        offer_site_addr = (breakup.get("_site_address") or "").strip()
+        if offer_site_addr:
+            return offer_site_addr
+
+    if isinstance(site_row, dict):
+        parts = [
+            (site_row.get("address") or "").strip(),
+            (site_row.get("city") or "").strip(),
+            (site_row.get("state") or "").strip(),
+        ]
+        joined = ", ".join(p for p in parts if p)
+        if joined:
+            return joined
+        site_name = (site_row.get("site_name") or "").strip()
+        if site_name:
+            return site_name
+
+    return ""
+
+
+def _provision_employee_from_onboarding_case(
+    supabase,
+    t_id: str,
+    case_row: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Idempotently create an employee record with a unique ATBIZ-XXXX code,
+    create an active site assignment using the offer letter's site address,
+    and move the application stage to 'joined'.
+    """
+    cand_id = case_row.get("candidate_id")
+    app_id = case_row.get("application_id")
+    client_id = case_row.get("client_id")
+    site_id = case_row.get("site_id")
+    case_id = case_row.get("id")
+
+    if not cand_id:
+        raise HTTPException(status_code=400, detail="Onboarding case is missing candidate_id.")
+
+    cand_res = (
+        supabase.table("candidates")
+        .select("id, first_name, last_name, email, phone")
+        .eq("id", cand_id)
+        .limit(1)
+        .execute()
+    )
+    cand = cand_res.data[0] if cand_res.data else {}
+
+    offer_row: Dict[str, Any] = {}
+    if app_id:
+        off_res = (
+            supabase.table("offers")
+            .select("id, designation, joining_date, salary_breakup")
+            .eq("tenant_id", t_id)
+            .eq("application_id", app_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        offer_row = off_res.data[0] if off_res.data else {}
+
+    site_row: Dict[str, Any] = {}
+    if site_id:
+        st_res = (
+            supabase.table("client_sites")
+            .select("id, site_name, address, city, state")
+            .eq("id", site_id)
+            .limit(1)
+            .execute()
+        )
+        site_row = st_res.data[0] if st_res.data else {}
+
+    site_address = _resolve_offer_site_address(offer_row, site_row)
+    joining_date = (
+        case_row.get("target_joining_date")
+        or offer_row.get("joining_date")
+        or date.today().isoformat()
+    )
+    designation = (offer_row.get("designation") or "").strip() or "Employee"
+
+    # Check if employee already exists for this candidate
+    existing_res = (
+        supabase.table("employees")
+        .select("id, employee_code")
+        .eq("tenant_id", t_id)
+        .eq("candidate_id", cand_id)
+        .limit(1)
+        .execute()
+    )
+    if existing_res.data:
+        emp_id = existing_res.data[0]["id"]
+        emp_code = existing_res.data[0]["employee_code"]
+    else:
+        emp_id = None
+        emp_code = None
+        last_exc: Optional[Exception] = None
+        for _ in range(5):
+            candidate_code = _generate_next_atbiz_code(supabase, t_id)
+            emp_payload: Dict[str, Any] = {
+                "tenant_id": t_id,
+                "candidate_id": cand_id,
+                "onboarding_case_id": case_id,
+                "employee_code": candidate_code,
+                "first_name": (cand.get("first_name") or "").strip() or "Employee",
+                "last_name": (cand.get("last_name") or "").strip() or None,
+                "email": (cand.get("email") or "").strip() or None,
+                "phone": (cand.get("phone") or "").strip() or "N/A",
+                "date_of_joining": joining_date,
+                "status": "active",
+            }
+            try:
+                ins_res = supabase.table("employees").insert(emp_payload).execute()
+                if ins_res.data:
+                    emp_id = ins_res.data[0]["id"]
+                    emp_code = ins_res.data[0]["employee_code"]
+                    break
+            except Exception as exc:
+                last_exc = exc
+                err_msg = str(exc).lower()
+                if "uq_employees_code" in err_msg or "duplicate key" in err_msg:
+                    continue
+                if "onboarding_case_id" in err_msg and ("pgrst204" in err_msg or "column" in err_msg):
+                    fallback_emp = {k: v for k, v in emp_payload.items() if k != "onboarding_case_id"}
+                    try:
+                        ins_res = supabase.table("employees").insert(fallback_emp).execute()
+                        if ins_res.data:
+                            emp_id = ins_res.data[0]["id"]
+                            emp_code = ins_res.data[0]["employee_code"]
+                            break
+                    except Exception as fb_exc:
+                        exc = fb_exc
+                        err_msg = str(fb_exc).lower()
+                if "date_of_birth" in err_msg and "not-null" in err_msg:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=(
+                            "Database migration 26_employees_atbiz_code_and_site_address.sql "
+                            "must be applied in Supabase (employees.date_of_birth is still NOT NULL)."
+                        ),
+                    )
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to create employee record: {exc}",
+                )
+        if not emp_id or not emp_code:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to assign unique ATBiZ employee code: {last_exc}",
+            )
+
+    # Ensure active site assignment exists
+    if client_id and site_id:
+        try:
+            assign_res = (
+                supabase.table("employee_assignments")
+                .select("id")
+                .eq("tenant_id", t_id)
+                .eq("employee_id", emp_id)
+                .eq("status", "active")
+                .limit(1)
+                .execute()
+            )
+            if not assign_res.data:
+                assign_payload: Dict[str, Any] = {
+                    "tenant_id": t_id,
+                    "employee_id": emp_id,
+                    "client_id": client_id,
+                    "site_id": site_id,
+                    "designation": designation,
+                    "start_date": joining_date,
+                    "site_address": site_address or None,
+                    "status": "active",
+                }
+                try:
+                    supabase.table("employee_assignments").insert(assign_payload).execute()
+                except Exception as exc:
+                    err_msg = str(exc).lower()
+                    if "site_address" in err_msg and ("pgrst204" in err_msg or "column" in err_msg):
+                        fallback_assign = {k: v for k, v in assign_payload.items() if k != "site_address"}
+                        supabase.table("employee_assignments").insert(fallback_assign).execute()
+                    else:
+                        raise
+            elif site_address:
+                try:
+                    supabase.table("employee_assignments").update(
+                        {"site_address": site_address}
+                    ).eq("id", assign_res.data[0]["id"]).execute()
+                except Exception as exc:
+                    err_msg = str(exc).lower()
+                    if not ("site_address" in err_msg and ("pgrst204" in err_msg or "column" in err_msg)):
+                        raise
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to assign employee site: {exc}",
+            )
+
+    if app_id:
+        try:
+            supabase.table("applications").update(
+                {"stage": "joined", "updated_at": datetime.now(timezone.utc).isoformat()}
+            ).eq("id", app_id).eq("tenant_id", t_id).execute()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to update application stage to joined: {exc}",
+            )
+
+    return {
+        "employee_id": emp_id,
+        "employee_code": emp_code,
+        "site_address": site_address,
+    }
+
+
 @router.patch("/cases/{case_id}/status")
 def update_onboarding_case_status(
     case_id: str,
@@ -1101,8 +1389,18 @@ def update_onboarding_case_status(
     if not case_res.data:
         raise HTTPException(status_code=404, detail="Onboarding case not found.")
 
+    case_row = case_res.data[0]
+    resp: Dict[str, Any] = {
+        "status": "success",
+        "case_id": case_id,
+        "overall_status": target,
+    }
+    if target == "approved":
+        emp_info = _provision_employee_from_onboarding_case(supabase, t_id, case_row)
+        resp.update(emp_info)
+
     supabase.table("onboarding_cases").update(
         {"overall_status": target, "updated_at": datetime.now(timezone.utc).isoformat()}
     ).eq("id", case_id).execute()
 
-    return {"status": "success", "case_id": case_id, "overall_status": target}
+    return resp

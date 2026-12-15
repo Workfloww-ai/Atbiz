@@ -18,3 +18,5 @@ google-auth-oauthlib>=1.0.0
 sarvamai>=0.1.49
 weasyprint>=60.0
 google-genai>=1.0.0
+PyJWT[crypto]>=2.8.0
+cryptography>=42.0.0
