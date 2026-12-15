@@ -195,11 +195,16 @@ def _verify_jwt_locally(token: str) -> Optional[Dict[str, Any]]:
                 )
             except jwt.ExpiredSignatureError:
                 raise
-            except jwt.InvalidSignatureError:
-                raise
+            except jwt.InvalidSignatureError as sig_exc:
+                unverified = jwt.decode(token, options={"verify_signature": False})
+                print(
+                    f"[Auth Warning] JWKS InvalidSignatureError: alg={alg}, "
+                    f"token_iss={unverified.get('iss')}, backend_supabase_url={settings.SUPABASE_URL}"
+                )
+                raise sig_exc
             except Exception as jwks_exc:
                 # Fall back to supabase.auth.get_user(token) if cryptography/JWKS is unavailable
-                print(f"[Auth Warning] JWKS local verification skipped ({type(jwks_exc).__name__}); falling back to Supabase auth.")
+                print(f"[Auth Warning] JWKS local verification skipped ({type(jwks_exc).__name__}: {jwks_exc}); falling back to Supabase auth.")
                 return None
     except jwt.ExpiredSignatureError:
         raise HTTPException(
@@ -448,28 +453,28 @@ async def get_current_user(
 
             resolved_email = ctx.get("email") or user_email
             return AuthUser(
-                id=user_id,
-                email=resolved_email,
-                full_name=ctx.get("full_name") or (resolved_email.split("@")[0] if resolved_email else "User"),
-                tenant_id=ctx.get("tenant_id"),
+                id=str(user_id),
+                email=str(resolved_email),
+                full_name=str(ctx.get("full_name") or (resolved_email.split("@")[0] if resolved_email else "User")),
+                tenant_id=str(ctx["tenant_id"]) if ctx.get("tenant_id") else None,
                 tenant_name=ctx.get("tenant_name"),
                 tenant_logo_url=ctx.get("tenant_logo_url"),
-                account_tier=ctx.get("account_tier") or "tenant_user",
-                primary_role_id=ctx.get("primary_role_id"),
+                account_tier=str(ctx.get("account_tier") or "tenant_user"),
+                primary_role_id=str(ctx["primary_role_id"]) if ctx.get("primary_role_id") else None,
                 role_name=ctx.get("designation"),
                 designation=ctx.get("designation"),
                 must_change_password=bool(ctx.get("must_change_password", False)),
-                assigned_client_ids=list(ctx.get("assigned_client_ids") or []),
-                assigned_site_ids=list(ctx.get("assigned_site_ids") or []),
-                assigned_modules=list(ctx.get("assigned_modules") or []),
-                permissions=list(ctx.get("permissions") or []),
+                assigned_client_ids=[str(x) for x in (ctx.get("assigned_client_ids") or []) if x],
+                assigned_site_ids=[str(x) for x in (ctx.get("assigned_site_ids") or []) if x],
+                assigned_modules=[str(x) for x in (ctx.get("assigned_modules") or []) if x],
+                permissions=[str(x) for x in (ctx.get("permissions") or []) if x],
             )
 
         except HTTPException:
             raise
         except Exception as e:
             err_lower = str(e).lower()
-            print(f"[Auth Warning] JWT verification failed: {type(e).__name__}")
+            print(f"[Auth Warning] JWT verification failed: {type(e).__name__}: {e} (backend_url={settings.SUPABASE_URL})")
             detail = (
                 "Session expired: please sign in again and retry."
                 if "expired" in err_lower
