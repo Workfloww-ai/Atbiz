@@ -716,6 +716,7 @@ def get_onboarding_case_detail(
 
     sub_ids = [s["id"] for s in subs]
     latest_review_by_sub: Dict[str, Dict[str, Any]] = {}
+    reviewer_names: Dict[str, str] = {}
     if sub_ids:
         rev_res = (
             supabase.table("onboarding_reviews")
@@ -728,6 +729,27 @@ def get_onboarding_case_detail(
         for r in rev_res.data or []:
             if r["submission_id"] not in latest_review_by_sub:
                 latest_review_by_sub[r["submission_id"]] = r
+
+        reviewer_ids = list(
+            {
+                r["reviewer_user_id"]
+                for r in latest_review_by_sub.values()
+                if r.get("reviewer_user_id")
+            }
+        )
+        if reviewer_ids:
+            prof_res = (
+                supabase.table("profiles")
+                .select("id, full_name, email")
+                .in_("id", reviewer_ids)
+                .execute()
+            )
+            for p in prof_res.data or []:
+                reviewer_names[p["id"]] = (
+                    (p.get("full_name") or "").strip()
+                    or (p.get("email") or "").split("@")[0]
+                    or "HR Team"
+                )
 
     documents_view: List[Dict[str, Any]] = []
     for doc in checklist_docs:
@@ -744,6 +766,23 @@ def get_onboarding_case_detail(
         else:
             ui_status = "pending"
 
+        note_text = (sub.get("notes") or "") if sub else ""
+        fallback_reviewer_name = (
+            reviewer_names.get(review.get("reviewer_user_id"))
+            if review and review.get("reviewer_user_id")
+            else None
+        )
+        note_by_name = (
+            ((sub.get("note_by_name") if sub else None) or fallback_reviewer_name)
+            if note_text
+            else None
+        )
+        note_updated_at = (
+            ((sub.get("note_updated_at") or sub.get("updated_at")) if sub else None)
+            if note_text
+            else None
+        )
+
         documents_view.append(
             {
                 "doc_id": doc["id"],
@@ -754,7 +793,9 @@ def get_onboarding_case_detail(
                 "submission_id": sub["id"] if sub else None,
                 "status": sub["status"] if sub else "pending",
                 "ui_status": ui_status,
-                "notes": (sub.get("notes") or "") if sub else "",
+                "notes": note_text,
+                "note_by_name": note_by_name,
+                "note_updated_at": note_updated_at,
                 "has_file": has_file,
                 "file_name": (sub.get("file_name") if sub else None)
                 or (
@@ -1008,6 +1049,7 @@ def verify_onboarding_document(
     now_iso = datetime.now(timezone.utc).isoformat()
     raw_notes = req.notes if req.notes is not None else req.reason
     notes_val = (raw_notes or "").strip() or None
+    actor_name = (user.full_name or user.email.split("@")[0] or "HR Team").strip()
 
     if target_status == "na":
         db_status = "verified"
@@ -1049,39 +1091,64 @@ def verify_onboarding_document(
             "status": db_status,
             "file_storage_url": next_url,
             "notes": notes_val,
+            "note_by_name": actor_name if notes_val else None,
+            "note_updated_at": now_iso if notes_val else None,
             "updated_at": now_iso,
         }
         try:
             supabase.table("onboarding_submissions").update(update_fields).eq("id", sub_id).execute()
         except Exception:
-            supabase.table("onboarding_submissions").update(
-                {"status": db_status, "file_storage_url": next_url}
-            ).eq("id", sub_id).execute()
+            fallback_fields = {
+                "status": db_status,
+                "file_storage_url": next_url,
+                "notes": notes_val,
+                "updated_at": now_iso,
+            }
+            try:
+                supabase.table("onboarding_submissions").update(fallback_fields).eq("id", sub_id).execute()
+            except Exception:
+                supabase.table("onboarding_submissions").update(
+                    {"status": db_status, "file_storage_url": next_url}
+                ).eq("id", sub_id).execute()
     else:
+        insert_fields: Dict[str, Any] = {
+            "tenant_id": t_id,
+            "case_id": case_id,
+            "document_type": doc_id,
+            "file_storage_url": storage_marker,
+            "status": db_status,
+            "notes": notes_val,
+            "note_by_name": actor_name if notes_val else None,
+            "note_updated_at": now_iso if notes_val else None,
+            "uploaded_at": now_iso,
+            "updated_at": now_iso,
+        }
         try:
-            ins = supabase.table("onboarding_submissions").insert(
-                {
-                    "tenant_id": t_id,
-                    "case_id": case_id,
-                    "document_type": doc_id,
-                    "file_storage_url": storage_marker,
-                    "status": db_status,
-                    "notes": notes_val,
-                    "uploaded_at": now_iso,
-                    "updated_at": now_iso,
-                }
-            ).execute()
+            ins = supabase.table("onboarding_submissions").insert(insert_fields).execute()
         except Exception:
-            ins = supabase.table("onboarding_submissions").insert(
-                {
-                    "tenant_id": t_id,
-                    "case_id": case_id,
-                    "document_type": doc_id,
-                    "file_storage_url": storage_marker,
-                    "status": db_status,
-                    "uploaded_at": now_iso,
-                }
-            ).execute()
+            fallback_insert = {
+                "tenant_id": t_id,
+                "case_id": case_id,
+                "document_type": doc_id,
+                "file_storage_url": storage_marker,
+                "status": db_status,
+                "notes": notes_val,
+                "uploaded_at": now_iso,
+                "updated_at": now_iso,
+            }
+            try:
+                ins = supabase.table("onboarding_submissions").insert(fallback_insert).execute()
+            except Exception:
+                ins = supabase.table("onboarding_submissions").insert(
+                    {
+                        "tenant_id": t_id,
+                        "case_id": case_id,
+                        "document_type": doc_id,
+                        "file_storage_url": storage_marker,
+                        "status": db_status,
+                        "uploaded_at": now_iso,
+                    }
+                ).execute()
         sub_id = ins.data[0]["id"] if ins.data else None
 
     if sub_id and db_status in ("verified", "rejected"):

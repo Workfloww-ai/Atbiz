@@ -407,9 +407,9 @@ class ScreeningService:
                     # 1. Authoritative Job Context & Application Verification
                     context = resolve_job_context(self.supabase, app_id, tenant_id)
 
-                    # Site access check for non-admin users
-                    if context.get("site_id") and not auth_user.is_admin:
-                        if context["site_id"] not in auth_user.assigned_site_ids:
+                    # Site / client access check for non-admin users
+                    if (context.get("site_id") or context.get("client_id")) and not auth_user.is_admin:
+                        if not auth_user.can_access_site(context.get("site_id"), context.get("client_id")):
                             rejected.append({
                                 "application_id": app_id,
                                 "reason_code": "SITE_ACCESS_DENIED",
