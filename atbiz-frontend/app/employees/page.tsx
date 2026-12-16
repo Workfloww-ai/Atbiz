@@ -153,6 +153,18 @@ export default function EmployeesHeadcountPage() {
       setEmployees(data?.employees || []);
       setSiteHeadcount(data?.site_headcount || []);
       if (data?.stats) setStats(data.stats);
+      if (typeof window !== "undefined") {
+        try {
+          sessionStorage.setItem(
+            `atbiz_employees_cache_${profile?.tenant_id || "default"}`,
+            JSON.stringify({
+              employees: data?.employees || [],
+              site_headcount: data?.site_headcount || [],
+              stats: data?.stats || null,
+            })
+          );
+        } catch {}
+      }
     } catch (e) {
       console.error("Failed to load employees:", e);
       setBannerError("Failed to load employees headcount.");
@@ -163,7 +175,22 @@ export default function EmployeesHeadcountPage() {
 
   useEffect(() => {
     if (!authLoading && user && hasAccess && session?.access_token) {
-      fetchEmployees(true);
+      let hasCached = false;
+      if (typeof window !== "undefined") {
+        try {
+          const raw = sessionStorage.getItem(`atbiz_employees_cache_${profile?.tenant_id || "default"}`);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed.employees)) {
+              setEmployees(parsed.employees);
+              setSiteHeadcount(parsed.site_headcount || []);
+              if (parsed.stats) setStats(parsed.stats);
+              hasCached = true;
+            }
+          }
+        } catch {}
+      }
+      fetchEmployees(!hasCached);
     }
   }, [authLoading, user, hasAccess, session?.access_token, profile?.tenant_id]);
 

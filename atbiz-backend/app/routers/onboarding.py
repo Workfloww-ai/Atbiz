@@ -1187,8 +1187,32 @@ def verify_onboarding_document(
     }
 
 
-def _generate_next_atbiz_code(supabase, t_id: str) -> str:
-    """Generate next sequential tenant-scoped ATBiZ employee code (e.g. ATBIZ-0001)."""
+def _resolve_client_code_initial(supabase, t_id: str, client_id: Optional[str]) -> str:
+    """Resolve short client credential initial (e.g. 'R' for Reliance, 'J' for JLL)."""
+    if not client_id:
+        return "X"
+    try:
+        res = (
+            supabase.table("clients")
+            .select("code, name")
+            .eq("tenant_id", t_id)
+            .eq("id", client_id)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            raw = (res.data[0].get("code") or res.data[0].get("name") or "").strip().upper()
+            m = re.search(r"[A-Z0-9]", raw)
+            if m:
+                return m.group(0)
+    except Exception:
+        pass
+    return "X"
+
+
+def _generate_next_atbiz_code(supabase, t_id: str, client_id: Optional[str] = None) -> str:
+    """Generate next sequential employee code in format AB/<CLIENT_CRED>/<00001> (e.g. AB/R/00001)."""
+    prefix = _resolve_client_code_initial(supabase, t_id, client_id)
     res = (
         supabase.table("employees")
         .select("employee_code")
@@ -1196,14 +1220,15 @@ def _generate_next_atbiz_code(supabase, t_id: str) -> str:
         .execute()
     )
     max_num = 0
+    pattern = re.compile(rf"^AB/{re.escape(prefix)}/(\d+)$")
     for row in res.data or []:
         code = (row.get("employee_code") or "").strip().upper()
-        match = re.match(r"^ATBIZ-(\d+)$", code)
+        match = pattern.match(code)
         if match:
             num = int(match.group(1))
             if num > max_num:
                 max_num = num
-    return f"ATBIZ-{max_num + 1:04d}"
+    return f"AB/{prefix}/{max_num + 1:05d}"
 
 
 def _resolve_offer_site_address(offer_row: Dict[str, Any], site_row: Dict[str, Any]) -> str:
@@ -1307,7 +1332,7 @@ def _provision_employee_from_onboarding_case(
         emp_code = None
         last_exc: Optional[Exception] = None
         for _ in range(5):
-            candidate_code = _generate_next_atbiz_code(supabase, t_id)
+            candidate_code = _generate_next_atbiz_code(supabase, t_id, client_id)
             emp_payload: Dict[str, Any] = {
                 "tenant_id": t_id,
                 "candidate_id": cand_id,
@@ -1362,6 +1387,23 @@ def _provision_employee_from_onboarding_case(
 
     # Ensure active site assignment exists
     if client_id and site_id:
+        auto_floor_id: Optional[str] = None
+        auto_attendance_site_id: Optional[str] = None
+        auto_position_id: Optional[str] = None
+        if site_address:
+            from app.services.attendance_service import ensure_attendance_site_for_offer_address
+            from app.services.site_master_service import find_or_create_attendance_site_for_address
+            auto_floor_id = ensure_attendance_site_for_offer_address(
+                supabase, t_id, client_id, site_id, site_address
+            )
+            auto_attendance_site_id = find_or_create_attendance_site_for_address(
+                supabase, t_id, client_id, site_id, site_address
+            )
+        if designation:
+            from app.services.shift_rules_service import find_or_create_position_for_designation
+            auto_position_id = find_or_create_position_for_designation(
+                supabase, t_id, client_id, designation
+            )
         try:
             assign_res = (
                 supabase.table("employee_assignments")
@@ -1383,24 +1425,56 @@ def _provision_employee_from_onboarding_case(
                     "site_address": site_address or None,
                     "status": "active",
                 }
+                if auto_floor_id:
+                    assign_payload["floor_id"] = auto_floor_id
+                if auto_attendance_site_id:
+                    assign_payload["attendance_site_id"] = auto_attendance_site_id
+                if auto_position_id:
+                    assign_payload["position_id"] = auto_position_id
                 try:
                     supabase.table("employee_assignments").insert(assign_payload).execute()
                 except Exception as exc:
                     err_msg = str(exc).lower()
-                    if "site_address" in err_msg and ("pgrst204" in err_msg or "column" in err_msg):
-                        fallback_assign = {k: v for k, v in assign_payload.items() if k != "site_address"}
+                    if ("site_address" in err_msg or "floor_id" in err_msg or "attendance_site_id" in err_msg) and ("pgrst204" in err_msg or "column" in err_msg):
+                        fallback_assign = {
+                            k: v for k, v in assign_payload.items()
+                            if k not in ("site_address", "floor_id", "attendance_site_id")
+                        }
                         supabase.table("employee_assignments").insert(fallback_assign).execute()
                     else:
                         raise
             elif site_address:
                 try:
+                    upd_assign: Dict[str, Any] = {"site_address": site_address}
+                    if auto_floor_id:
+                        upd_assign["floor_id"] = auto_floor_id
+                    if auto_attendance_site_id:
+                        upd_assign["attendance_site_id"] = auto_attendance_site_id
+                    if auto_position_id:
+                        upd_assign["position_id"] = auto_position_id
                     supabase.table("employee_assignments").update(
-                        {"site_address": site_address}
+                        upd_assign
                     ).eq("id", assign_res.data[0]["id"]).execute()
                 except Exception as exc:
                     err_msg = str(exc).lower()
-                    if not ("site_address" in err_msg and ("pgrst204" in err_msg or "column" in err_msg)):
+                    if not (("site_address" in err_msg or "floor_id" in err_msg or "attendance_site_id" in err_msg) and ("pgrst204" in err_msg or "column" in err_msg)):
                         raise
+            try:
+                from app.services.monthly_grid_service import emit_and_process_employee_onboarded
+                emit_and_process_employee_onboarded(
+                    supabase=supabase,
+                    tenant_id=t_id,
+                    onboarding_case_id=case_id,
+                    employee_id=emp_id,
+                    client_id=client_id,
+                    state_site_id=site_id,
+                    attendance_site_id=auto_attendance_site_id,
+                    start_date=joining_date,
+                    designation=designation,
+                    site_address=site_address or None,
+                )
+            except Exception:
+                pass
         except HTTPException:
             raise
         except Exception as exc:

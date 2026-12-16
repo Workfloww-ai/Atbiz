@@ -544,7 +544,11 @@ export default function OnboardingPage() {
           ? ` Moved to Employees Headcount (${data.employee_code}).`
           : "";
         setBannerSuccess(`Candidate onboarding marked as Approved.${codeMsg}`);
-        await refreshActiveCaseDetail(caseId);
+        if (verifyModalOpen) {
+          await refreshActiveCaseDetail(caseId);
+        } else {
+          await fetchCases(false);
+        }
       } else {
         const err = await res.json().catch(() => ({}));
         setBannerError(err.detail || "Failed to approve onboarding.");
@@ -941,14 +945,27 @@ export default function OnboardingPage() {
                       <td className="py-3 px-3 whitespace-nowrap">{renderDocsPill(c)}</td>
                       <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(c)}</td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openVerifyModal(c.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-lg transition shadow-2xs cursor-pointer"
-                        >
-                          <ShieldCheck className="w-3.5 h-3.5 text-slate-600" />
-                          <span>Audit &amp; Verify</span>
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          {c.overall_status !== "approved" && (isAdmin || hasAccess) && (
+                            <button
+                              type="button"
+                              disabled={approvingCase}
+                              onClick={() => handleApproveOnboarding(c.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg transition shadow-2xs cursor-pointer"
+                            >
+                              <FileCheck className="w-3.5 h-3.5" />
+                              <span>Approve</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openVerifyModal(c.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-lg transition shadow-2xs cursor-pointer"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 text-slate-600" />
+                            <span>Audit &amp; Verify</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
