@@ -43,6 +43,7 @@ import {
   Eye,
   EyeOff,
   Square,
+  Pencil,
 } from "lucide-react";
 
 interface RoleItem {
@@ -427,6 +428,19 @@ export default function ResumeDeskDashboard() {
   const [statusHistory, setStatusHistory] = useState<StatusHistoryEntry[]>([]);
   const [loadingStatusHistory, setLoadingStatusHistory] = useState(false);
   const [notesModalCandidate, setNotesModalCandidate] = useState<Candidate | null>(null);
+  const [editingCandidate, setEditingCandidate] = useState<Candidate | null>(null);
+  const [editForm, setEditForm] = useState({
+    first_name: "",
+    last_name: "",
+    phone: "",
+    email: "",
+    location: "",
+    dob: "",
+    last_qualification: "",
+    experience_years: "",
+  });
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
   const [aiScreeningCandidates, setAiScreeningCandidates] = useState<Candidate[] | null>(null);
   const [screeningReport, setScreeningReport] = useState<any | null>(null);
   const [screeningReportLoading, setScreeningReportLoading] = useState(false);
@@ -696,6 +710,92 @@ export default function ResumeDeskDashboard() {
   }, [activeCandidate?.id, session?.access_token]);
 
   // 3. Update Status Handler
+  const openEditModal = (candidate: Candidate) => {
+    setEditingCandidate(candidate);
+    setEditForm({
+      first_name: candidate.first_name || "",
+      last_name: candidate.last_name || "",
+      phone: candidate.phone === "+91-0000000000" ? "" : (candidate.phone || ""),
+      email: candidate.email || "",
+      location: candidate.location || "",
+      dob: candidate.dob || "",
+      last_qualification: candidate.last_qualification || "",
+      experience_years:
+        candidate.experience_years !== undefined && candidate.experience_years !== null
+          ? String(candidate.experience_years)
+          : "",
+    });
+    setEditError(null);
+  };
+
+  const handleSaveCandidateEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCandidate) return;
+    if (!editForm.first_name.trim()) {
+      setEditError("First name is required.");
+      return;
+    }
+
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      if (isDeveloper && profile?.tenant_id) {
+        headers["X-Tenant-Id"] = profile.tenant_id;
+      }
+      const tenantQuery =
+        isDeveloper && profile?.tenant_id ? `?tenant_id=${encodeURIComponent(profile.tenant_id)}` : "";
+
+      const payload: Record<string, any> = {
+        first_name: editForm.first_name.trim(),
+        last_name: editForm.last_name.trim(),
+        phone: editForm.phone.trim(),
+        email: editForm.email.trim(),
+        location: editForm.location.trim(),
+        dob: editForm.dob.trim(),
+        last_qualification: editForm.last_qualification.trim(),
+        experience_years: editForm.experience_years.trim() === "" ? null : Number(editForm.experience_years),
+      };
+
+      const res = await fetch(`${API_BASE}/api/candidates/${editingCandidate.id}${tenantQuery}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.detail || "Failed to update candidate");
+      }
+
+      const updated = data?.candidate || {};
+      const patchLocal = (c: Candidate): Candidate =>
+        c.id === editingCandidate.id
+          ? {
+              ...c,
+              first_name: updated.first_name ?? payload.first_name,
+              last_name: updated.last_name ?? (payload.last_name || undefined),
+              phone: updated.phone ?? (payload.phone || "+91-0000000000"),
+              email: updated.email ?? (payload.email || undefined),
+              location: updated.location ?? (payload.location || undefined),
+              dob: updated.dob ?? (payload.dob || undefined),
+              last_qualification: updated.last_qualification ?? (payload.last_qualification || undefined),
+              experience_years: updated.experience_years ?? payload.experience_years ?? undefined,
+            }
+          : c;
+
+      setCandidates((prev) => prev.map(patchLocal));
+      setActiveCandidate((prev) => (prev ? patchLocal(prev) : null));
+      setEditingCandidate(null);
+    } catch (err: any) {
+      setEditError(err?.message || "Failed to update candidate");
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
   const handleUpdateStatus = async (candidateId: string, newStatus: string) => {
     const existingCandidate =
       candidates.find((c) => c.id === candidateId) ||
@@ -1826,6 +1926,19 @@ export default function ResumeDeskDashboard() {
                                         <Mic className="w-3 h-3" />
                                         <span>{c.comments_count || c.notes?.length || 0}</span>
                                       </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openEditModal(c);
+                                        }}
+                                        className="text-slate-500 hover:text-rose-700 flex items-center gap-1 text-[10px] cursor-pointer"
+                                        title="Edit candidate details"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                        <span>Edit</span>
+                                      </button>
                                     </div>
 
                                     {/* Move To Quick Selector */}
@@ -2452,19 +2565,33 @@ export default function ResumeDeskDashboard() {
                                 </div>
                               </td>
 
-                              {/* Comments: Microphone outline with note count */}
+                              {/* Comments & Edit Actions */}
                               <td className="py-2 px-3 text-center whitespace-nowrap">
-                                <button
-                                  onClick={() => setNotesModalCandidate(c)}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-rose-200 text-[#dc2626] hover:bg-rose-50 transition-colors text-[11px]"
-                                  title="Click to view or add notes"
-                                >
-                                  <Mic className="w-3.5 h-3.5" />
-                                  <span>
-                                    {c.comments_count || 0}{" "}
-                                    {(c.comments_count || 0) === 1 ? "note" : "notes"}
-                                  </span>
-                                </button>
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    onClick={() => setNotesModalCandidate(c)}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-rose-200 text-[#dc2626] hover:bg-rose-50 transition-colors text-[11px] cursor-pointer"
+                                    title="Click to view or add notes"
+                                  >
+                                    <Mic className="w-3.5 h-3.5" />
+                                    <span>
+                                      {c.comments_count || 0}{" "}
+                                      {(c.comments_count || 0) === 1 ? "note" : "notes"}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openEditModal(c);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300 transition-colors text-[11px] cursor-pointer"
+                                    title="Edit candidate details"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -2585,18 +2712,28 @@ export default function ResumeDeskDashboard() {
                   </p>
                 )}
 
-                {/* Open Resume Button in Header */}
-                {activeCandidate.drive_file_id && (
-                  <a
-                    href={`https://drive.google.com/file/d/${activeCandidate.drive_file_id}/view`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 mt-2.5 bg-rose-50 hover:bg-rose-100 text-[#dc2626] font-semibold text-xs rounded border border-rose-200 transition-colors shadow-2xs"
+                {/* Open Resume & Edit Buttons in Header */}
+                <div className="flex items-center gap-2 mt-2.5 flex-wrap">
+                  {activeCandidate.drive_file_id && (
+                    <a
+                      href={`https://drive.google.com/file/d/${activeCandidate.drive_file_id}/view`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-[#dc2626] font-semibold text-xs rounded border border-rose-200 transition-colors shadow-2xs"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Resume</span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openEditModal(activeCandidate)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 font-semibold text-xs rounded border border-slate-300 transition-colors shadow-2xs cursor-pointer"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Open Resume</span>
-                  </a>
-                )}
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Edit Details</span>
+                  </button>
+                </div>
               </div>
               <button
                 onClick={() => setActiveCandidate(null)}
@@ -3397,6 +3534,167 @@ export default function ResumeDeskDashboard() {
                 </form>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {editingCandidate && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => !editSaving && setEditingCandidate(null)}
+        >
+          <div
+            className="bg-white rounded-lg shadow-xl border border-slate-200 w-full max-w-lg overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-rose-600" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  Edit Candidate: {editingCandidate.first_name} {editingCandidate.last_name || ""}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditingCandidate(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCandidateEdit} className="p-5 space-y-3.5 text-xs">
+              {editError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{editError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    First Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editForm.first_name}
+                    onChange={(e) => setEditForm((f) => ({ ...f, first_name: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Last Name
+                  </label>
+                  <input
+                    type="text"
+                    value={editForm.last_name}
+                    onChange={(e) => setEditForm((f) => ({ ...f, last_name: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Phone Number
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="+919876543210"
+                    value={editForm.phone}
+                    onChange={(e) => setEditForm((f) => ({ ...f, phone: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Email
+                  </label>
+                  <input
+                    type="email"
+                    placeholder="name@example.com"
+                    value={editForm.email}
+                    onChange={(e) => setEditForm((f) => ({ ...f, email: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Location
+                  </label>
+                  <input
+                    type="text"
+                    value={editForm.location}
+                    onChange={(e) => setEditForm((f) => ({ ...f, location: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Date of Birth
+                  </label>
+                  <input
+                    type="date"
+                    value={editForm.dob}
+                    onChange={(e) => setEditForm((f) => ({ ...f, dob: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Qualification
+                  </label>
+                  <input
+                    type="text"
+                    value={editForm.last_qualification}
+                    onChange={(e) => setEditForm((f) => ({ ...f, last_qualification: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Experience (Years)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={editForm.experience_years}
+                    onChange={(e) => setEditForm((f) => ({ ...f, experience_years: e.target.value }))}
+                    className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={editSaving}
+                  onClick={() => setEditingCandidate(null)}
+                  className="px-3.5 py-1.5 rounded border border-slate-300 text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSaving}
+                  className="px-4 py-1.5 rounded bg-[#dc2626] hover:bg-rose-700 text-white font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  {editSaving ? "Saving..." : "Save Changes"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
