@@ -177,13 +177,15 @@ class IngestionService:
             flags = list(set(existing_attrs.get("flags", []) + ["multiple_locations", "already_present"]))
             existing_attrs["flags"] = flags
 
-        # Ensure application exists in applications table for this site
+        # Ensure application exists in applications table for this site & role
         if client_id and site_id:
+            norm_role = (role_name or "").strip()
             existing_app = self.supabase.table("applications")\
                 .select("id")\
                 .eq("tenant_id", self.tenant_id)\
                 .eq("candidate_id", candidate_id)\
                 .eq("site_id", site_id)\
+                .eq("role_name", norm_role)\
                 .execute()
 
             if not existing_app.data:
@@ -192,6 +194,7 @@ class IngestionService:
                     "candidate_id": candidate_id,
                     "client_id": client_id,
                     "site_id": site_id,
+                    "role_name": norm_role,
                     "stage": "applied",
                     "status": "active"
                 }).execute()
@@ -331,8 +334,9 @@ class IngestionService:
                 except Exception as c_err:
                     print(f"Error updating candidate on move: {c_err}")
 
-                # 3. Migrate application: clean up orphaned old site application if candidate has no other files there
+                # 3. Migrate application: clean up orphaned old site application only if still in 'applied' stage
                 try:
+                    new_role_norm = (new_role or "").strip()
                     if old_site_id and site_id and old_site_id != site_id:
                         other_files = self.supabase.table("candidate_files")\
                             .select("id")\
@@ -347,6 +351,7 @@ class IngestionService:
                                 .eq("tenant_id", self.tenant_id)\
                                 .eq("candidate_id", candidate_id)\
                                 .eq("site_id", old_site_id)\
+                                .eq("stage", "applied")\
                                 .execute()
 
                     if client_id and site_id:
@@ -355,9 +360,10 @@ class IngestionService:
                             "candidate_id": candidate_id,
                             "client_id": client_id,
                             "site_id": site_id,
+                            "role_name": new_role_norm,
                             "stage": "applied",
                             "status": "active"
-                        }, on_conflict="tenant_id, candidate_id, client_id, site_id").execute()
+                        }, on_conflict="tenant_id, candidate_id, client_id, site_id, role_name").execute()
                 except Exception as app_err:
                     print(f"Error migrating application on move: {app_err}")
 
@@ -425,7 +431,11 @@ class IngestionService:
                 "mime_type": cand_attrs.get("mime_type")
             }
 
-            app_payload = {"stage": "applied", "status": "active"} if (client_id and site_id) else None
+            app_payload = {
+                "stage": "applied",
+                "status": "active",
+                "role_name": (file_data.get("role_name") or "").strip(),
+            } if (client_id and site_id) else None
             task_payload = {
                 "module_id": "screening",
                 "title": f"Screen Candidate: {parsed.first_name} {parsed.last_name or ''} ({file_data['role_name']})",
@@ -454,7 +464,9 @@ class IngestionService:
                     "status": "duplicate_identity",
                     "flag": "person_already_present",
                     "message": f"Candidate with phone/email matched existing candidate. Recorded application and file.",
-                    "candidate_id": data.get("candidate_id")
+                    "candidate_id": data.get("candidate_id"),
+                    "application_id": data.get("application_id"),
+                    "application_created": data.get("application_created"),
                 }
             else:
                 return {
@@ -639,6 +651,7 @@ class IngestionService:
                 "candidate_id": candidate_id,
                 "client_id": client_id,
                 "site_id": site_id,
+                "role_name": (file_data.get("role_name") or "").strip(),
                 "stage": "applied",
                 "status": "active"
             }
@@ -698,15 +711,16 @@ class IngestionService:
                             "is_unresolved": False
                         }).eq("id", item["id"]).execute()
 
-                        # Ensure application exists
+                        # Ensure application exists per role
                         self.supabase.table("applications").upsert({
                             "tenant_id": self.tenant_id,
                             "candidate_id": item["candidate_id"],
                             "client_id": c_id,
                             "site_id": s_id,
+                            "role_name": (role_name or "").strip(),
                             "stage": "applied",
                             "status": "active"
-                        }, on_conflict="tenant_id, candidate_id, client_id, site_id").execute()
+                        }, on_conflict="tenant_id, candidate_id, client_id, site_id, role_name").execute()
 
                         reconciled_count += 1
         except Exception:
