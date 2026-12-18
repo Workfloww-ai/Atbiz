@@ -872,7 +872,7 @@ export default function OnboardingPage() {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500 uppercase tracking-wider whitespace-nowrap">
                   <th className="py-3 px-4">Candidate</th>
                   <th className="py-3 px-3">Client</th>
                   <th className="py-3 px-3">Site / Store</th>
@@ -901,29 +901,37 @@ export default function OnboardingPage() {
                 ) : (
                   filteredCases.map((c) => (
                     <tr key={c.id} className="hover:bg-slate-50/70 transition">
-                      <td className="py-3 px-4">
+                      <td className="py-3 px-4 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => openVerifyModal(c.id)}
-                          className="font-semibold text-rose-700 hover:text-rose-900 hover:underline text-left cursor-pointer"
+                          className="font-semibold text-rose-700 hover:text-rose-900 hover:underline text-left cursor-pointer block truncate max-w-[220px]"
+                          title={c.candidate_name}
                         >
                           {c.candidate_name}
                         </button>
-                        <div className="text-[11px] text-slate-400 truncate max-w-[200px]">
+                        <div className="text-[11px] text-slate-400 truncate max-w-[220px]">
                           {c.candidate_email || c.candidate_phone || "-"}
                         </div>
                       </td>
-                      <td className="py-3 px-3">
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          title={c.client_name}
+                          className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200 whitespace-nowrap max-w-[200px] truncate"
+                        >
                           {c.client_name}
                         </span>
                       </td>
-                      <td className="py-3 px-3 text-slate-700 font-medium">{c.site_name}</td>
-                      <td className="py-3 px-3 text-slate-600">{c.designation}</td>
+                      <td className="py-3 px-3 text-slate-700 font-medium whitespace-nowrap">
+                        <span className="block truncate max-w-[180px]" title={c.site_name}>
+                          {c.site_name}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-slate-600 whitespace-nowrap">{c.designation}</td>
                       <td className="py-3 px-3 text-slate-600 whitespace-nowrap">
                         {formatShortDate(c.target_joining_date)}
                       </td>
-                      <td className="py-3 px-3">
+                      <td className="py-3 px-3 whitespace-nowrap">
                         <div className="flex items-center gap-2 min-w-[120px]">
                           <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
                             <div
@@ -937,7 +945,15 @@ export default function OnboardingPage() {
                               style={{ width: `${Math.min(100, c.progress_pct)}%` }}
                             />
                           </div>
-                          <span className="text-[11px] font-semibold text-amber-600 w-8 text-right">
+                          <span
+                            className={`text-[11px] font-semibold w-9 text-right ${
+                              c.progress_pct >= 100
+                                ? "text-emerald-600"
+                                : c.progress_pct > 0
+                                ? "text-amber-600"
+                                : "text-slate-500"
+                            }`}
+                          >
                             {c.progress_pct}%
                           </span>
                         </div>

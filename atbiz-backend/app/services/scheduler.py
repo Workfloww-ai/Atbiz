@@ -15,6 +15,7 @@ class SyncScheduler:
         self.is_running: bool = False
         self._task: Optional[asyncio.Task] = None
         self._analytics_task: Optional[asyncio.Task] = None
+        self._attendance_task: Optional[asyncio.Task] = None
         self.current_run_id: Optional[str] = None
 
     def get_status(self) -> Dict[str, Any]:
@@ -259,9 +260,23 @@ class SyncScheduler:
                 print(f"Error during scheduled analytics sync: {e}")
             await asyncio.sleep(self.ANALYTICS_INTERVAL_SECONDS)
 
+    async def _attendance_recompute_loop(self):
+        from app.services.punch_service import run_daily_attendance_recompute
+
+        await asyncio.sleep(30)
+        while self.is_running:
+            try:
+                supabase = get_supabase()
+                await asyncio.to_thread(run_daily_attendance_recompute, supabase)
+            except Exception as e:
+                print(f"Error during scheduled attendance recompute: {e}")
+            await asyncio.sleep(3600)
+
     def start(self):
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
+        if self._attendance_task is None or self._attendance_task.done():
+            self._attendance_task = asyncio.create_task(self._attendance_recompute_loop())
         if getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
             if self._analytics_task is None or self._analytics_task.done():
                 self._analytics_task = asyncio.create_task(self._analytics_loop())
@@ -270,6 +285,8 @@ class SyncScheduler:
         self.is_running = False
         if self._task and not self._task.done():
             self._task.cancel()
+        if self._attendance_task and not self._attendance_task.done():
+            self._attendance_task.cancel()
         if self._analytics_task and not self._analytics_task.done():
             self._analytics_task.cancel()
 

@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
 import { Building2, ChevronDown, LogOut, Check } from "lucide-react";
 
-export type AppNavSection = "resume_desk" | "pipeline" | "offers" | "onboarding" | "employees" | "team";
+export type AppNavSection = "resume_desk" | "pipeline" | "offers" | "onboarding" | "employees" | "sites" | "attendance" | "mis" | "team";
 
 interface AppHeaderProps {
   activeNav: AppNavSection;
@@ -230,6 +230,24 @@ export default function AppHeader({
             {(isAdmin || canAccessModule("employees")) && (
               <Link href="/employees" className={navItemClass(activeNav === "employees")}>
                 Employees
+              </Link>
+            )}
+
+            {(isAdmin || canAccessModule("attendance")) && (
+              <Link href="/sites" className={navItemClass(activeNav === "sites")}>
+                Sites
+              </Link>
+            )}
+
+            {(isAdmin || canAccessModule("attendance")) && (
+              <Link href="/attendance" className={navItemClass(activeNav === "attendance")}>
+                Attendance
+              </Link>
+            )}
+
+            {(isAdmin || canAccessModule("mis")) && (
+              <Link href="/mis" className={navItemClass(activeNav === "mis")}>
+                MIS
               </Link>
             )}
 

@@ -82,6 +82,9 @@ class OfferCreateRequest(BaseModel):
     candidate_address: Optional[str] = None
     candidate_location: Optional[str] = None
     site_address: Optional[str] = None
+    attendance_site_id: Optional[str] = None
+    position_id: Optional[str] = None
+    address_snapshot: Optional[str] = None
     offer_date: Optional[str] = None
     gross_salary_monthly: float = Field(..., ge=0)
     ctc_annual: float = Field(..., ge=0)
@@ -99,6 +102,9 @@ class OfferUpdateRequest(BaseModel):
     candidate_address: Optional[str] = None
     candidate_location: Optional[str] = None
     site_address: Optional[str] = None
+    attendance_site_id: Optional[str] = None
+    position_id: Optional[str] = None
+    address_snapshot: Optional[str] = None
     offer_date: Optional[str] = None
     gross_salary_monthly: Optional[float] = Field(None, ge=0)
     ctc_annual: Optional[float] = Field(None, ge=0)
@@ -1583,19 +1589,47 @@ def create_offer(
     joining_date_str = _normalize_date(req.joining_date, "joining_date")
     valid_until_str = _normalize_timestamptz(req.valid_until, "valid_until")
     now_iso = datetime.now(timezone.utc).isoformat()
+
+    resolved_site_address = req.site_address
+    resolved_address_snapshot = req.address_snapshot
+    if req.attendance_site_id:
+        as_res = (
+            supabase.table("attendance_sites")
+            .select("id, address, name")
+            .eq("tenant_id", t_id)
+            .eq("client_id", client_id)
+            .eq("id", req.attendance_site_id)
+            .execute()
+        )
+        if not as_res.data:
+            raise HTTPException(status_code=404, detail="Selected attendance site not found for this client.")
+        resolved_address_snapshot = resolved_address_snapshot or as_res.data[0].get("address")
+        if not resolved_site_address:
+            resolved_site_address = resolved_address_snapshot
+
     merged_breakup = _merge_offer_meta_into_breakup(
         req.salary_breakup,
         salutation=req.salutation,
         candidate_location=req.candidate_location,
-        site_address=req.site_address,
+        site_address=resolved_site_address,
         offer_date=req.offer_date,
     )
+
+    resolved_position_id = req.position_id
+    if not resolved_position_id and req.designation:
+        from app.services.shift_rules_service import find_or_create_position_for_designation
+        resolved_position_id = find_or_create_position_for_designation(
+            supabase, t_id, client_id, req.designation
+        )
 
     insert_payload = {
         "tenant_id": t_id,
         "application_id": app_row["id"],
         "client_id": client_id,
         "site_id": site_id,
+        "attendance_site_id": req.attendance_site_id,
+        "position_id": resolved_position_id,
+        "address_snapshot": resolved_address_snapshot or (resolved_site_address.strip() if resolved_site_address else None),
         "template_id": template_id,
         "designation": req.designation.strip(),
         "candidate_address": (req.candidate_address or "").strip() or None,
@@ -1622,6 +1656,11 @@ def create_offer(
         else:
             raise
     offer = (offer_res.data or [{}])[0]
+
+    offer_site_addr = merged_breakup.get("_site_address")
+    if offer_site_addr:
+        from app.services.attendance_service import ensure_attendance_site_for_offer_address
+        ensure_attendance_site_for_offer_address(supabase, t_id, client_id, site_id, offer_site_addr)
 
     _record_offer_status_history(
         supabase,
@@ -1819,6 +1858,21 @@ def update_offer(
         updates["joining_date"] = _normalize_date(req.joining_date, "joining_date")
     if req.valid_until is not None:
         updates["valid_until"] = _normalize_timestamptz(req.valid_until, "valid_until")
+    if req.attendance_site_id is not None:
+        as_res = (
+            supabase.table("attendance_sites")
+            .select("id, address")
+            .eq("tenant_id", t_id)
+            .eq("client_id", offer.get("client_id"))
+            .eq("id", req.attendance_site_id)
+            .execute()
+        )
+        if not as_res.data:
+            raise HTTPException(status_code=404, detail="Selected attendance site not found.")
+        updates["attendance_site_id"] = req.attendance_site_id
+        updates["address_snapshot"] = req.address_snapshot or as_res.data[0].get("address")
+    if req.position_id is not None:
+        updates["position_id"] = req.position_id
 
     try:
         upd_res = supabase.table("offers").update(updates).eq("id", offer_id).eq("tenant_id", t_id).execute()
@@ -1835,7 +1889,18 @@ def update_offer(
             upd_res = supabase.table("offers").update(fallback_updates).eq("id", offer_id).eq("tenant_id", t_id).execute()
         else:
             raise
-    return {"status": "success", "offer": (upd_res.data or [{}])[0]}
+    updated_offer = (upd_res.data or [{}])[0]
+    upd_sb = updated_offer.get("salary_breakup") or {}
+    if isinstance(upd_sb, dict) and upd_sb.get("_site_address"):
+        from app.services.attendance_service import ensure_attendance_site_for_offer_address
+        ensure_attendance_site_for_offer_address(
+            supabase,
+            t_id,
+            updated_offer.get("client_id") or offer.get("client_id"),
+            updated_offer.get("site_id") or offer.get("site_id"),
+            upd_sb.get("_site_address"),
+        )
+    return {"status": "success", "offer": updated_offer}
 
 
 @router.delete("/{offer_id}")
