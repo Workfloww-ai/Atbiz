@@ -133,6 +133,30 @@ def _fetch_latest_screening_cycles(supabase, t_id: str, app_ids: List[str]) -> D
     return cycles_map
 
 
+def _fetch_latest_screening_recommendations(supabase, t_id: str, app_ids: List[str]) -> Dict[str, Optional[str]]:
+    """Fetch the latest AI screening recommendation per application ID."""
+    recs_map: Dict[str, Optional[str]] = {}
+    if not app_ids:
+        return recs_map
+    try:
+        for i in range(0, len(app_ids), _IN_FILTER_CHUNK_SIZE):
+            chunk = app_ids[i : i + _IN_FILTER_CHUNK_SIZE]
+            rows = _fetch_all_rows(
+                lambda c=chunk: supabase.table("screening_results")
+                    .select("application_id, recommendation, created_at")
+                    .eq("tenant_id", t_id)
+                    .in_("application_id", c)
+                    .order("created_at", desc=True)
+            )
+            for row in rows:
+                aid = row.get("application_id")
+                if aid and aid not in recs_map:
+                    recs_map[aid] = row.get("recommendation")
+    except Exception:
+        pass
+    return recs_map
+
+
 def _compute_display_status_and_badge(
     stage: str,
     cycle_status: Optional[str],
@@ -635,6 +659,8 @@ def list_candidates(
         if not has_status_filter and app_ids:
             cycles_map = _fetch_latest_screening_cycles(supabase, t_id, app_ids)
 
+        recommendations_map = _fetch_latest_screening_recommendations(supabase, t_id, app_ids) if app_ids else {}
+
         for c in candidate_list:
             app = apps_map.get(c["id"])
             attrs = c.get("extracted_attributes") or {}
@@ -651,6 +677,7 @@ def list_candidates(
             # Check screening cycle state to dynamically show AI Call In Progress / Completed
             cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
             c["screening_status"] = cycle.get("status") if cycle else None
+            c["screening_recommendation"] = recommendations_map.get(c["application_id"]) if c.get("application_id") else None
             default_badge = attrs.get("ai_call_badge", "AI Call")
             c["display_status"], c["ai_call_badge"] = _compute_display_status_and_badge(
                 stage,
