@@ -5,6 +5,8 @@ from fastapi import APIRouter, Request, Response, BackgroundTasks, HTTPException
 from typing import Optional, Dict, Any
 from app.config import settings
 from app.dependencies.auth import AuthUser, require_admin
+from app.database import get_supabase
+from app.services.whatsapp_punch_service import handle_whatsapp_punch_if_applicable
 from app.services.whatsapp_service import WhatsAppService
 
 # Router that responds to /api/webhooks/whatsapp AND /api/whatsapp
@@ -112,6 +114,10 @@ async def handle_whatsapp_message(
         body = {}
 
     print(f"[WhatsApp Webhook POST] Authenticated event received (content_type={content_type}, bytes={len(raw_body)}).")
+
+    punch_res = handle_whatsapp_punch_if_applicable(get_supabase(), body)
+    if punch_res is not None:
+        return {"status": "received", "success": True, **punch_res}
 
     wa_service = WhatsAppService()
     # Process in background task to never block caller timeout

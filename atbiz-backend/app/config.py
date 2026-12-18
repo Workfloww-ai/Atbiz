@@ -70,4 +70,13 @@ class Settings:
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
+    # Devosoft Attendance Integration (global credentials across tenants, backend-only)
+    DEVOSOFT_API_BASE_URL = os.getenv("DEVOSOFT_API_BASE_URL", "").strip()
+    DEVOSOFT_API_KEY = os.getenv("DEVOSOFT_API_KEY", "").strip()
+    DEVOSOFT_USERNAME = os.getenv("DEVOSOFT_USERNAME", "").strip()
+    DEVOSOFT_PASSWORD = os.getenv("DEVOSOFT_PASSWORD", "").strip()
+    DEVOSOFT_WEBHOOK_SECRET = os.getenv("DEVOSOFT_WEBHOOK_SECRET", "").strip()
+    DEVOSOFT_POLL_ENABLED = os.getenv("DEVOSOFT_POLL_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    DEVOSOFT_POLL_INTERVAL_MINUTES = int(os.getenv("DEVOSOFT_POLL_INTERVAL_MINUTES", "15"))
+
 settings = Settings()

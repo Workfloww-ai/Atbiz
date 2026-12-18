@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.config import settings
 from app.database import get_supabase
 from app.dependencies.auth import AuthUser, get_current_user
+from app.services.site_master_service import can_access_attendance_site
 
 router = APIRouter(prefix="/api/employees", tags=["Employees"])
 
@@ -18,6 +19,8 @@ VALID_EMPLOYEE_STATUSES = {"active", "suspended", "terminated", "resigned"}
 
 class EmployeeUpdateRequest(BaseModel):
     status: Optional[str] = None
+    exit_date: Optional[str] = None
+    exit_reason: Optional[str] = Field(default=None, max_length=500)
     designation: Optional[str] = Field(default=None, max_length=150)
     site_address: Optional[str] = Field(default=None, max_length=500)
     client_employee_code: Optional[str] = Field(default=None, max_length=64)
@@ -131,6 +134,39 @@ def list_employees_headcount(
         )
         sites_map = {r["id"]: r for r in (st_res.data or [])}
 
+    all_floor_ids = list(
+        {a["floor_id"] for a in assignments_by_emp.values() if a.get("floor_id")}
+    )
+    floors_map: Dict[str, Dict[str, Any]] = {}
+    if all_floor_ids:
+        try:
+            fl_res = (
+                supabase.table("site_floors")
+                .select("id, floor_name, floor_number")
+                .in_("id", all_floor_ids)
+                .execute()
+            )
+            floors_map = {r["id"]: r for r in (fl_res.data or [])}
+        except Exception:
+            floors_map = {}
+
+    all_att_site_ids = list(
+        {a["attendance_site_id"] for a in assignments_by_emp.values() if a.get("attendance_site_id")}
+    )
+    att_sites_map: Dict[str, Dict[str, Any]] = {}
+    if all_att_site_ids:
+        try:
+            as_res = (
+                supabase.table("attendance_sites")
+                .select("id, client_id, name, code, address, status, supervisor_id")
+                .eq("tenant_id", t_id)
+                .in_("id", all_att_site_ids)
+                .execute()
+            )
+            att_sites_map = {r["id"]: r for r in (as_res.data or [])}
+        except Exception:
+            att_sites_map = {}
+
     current_month_prefix = date.today().isoformat()[:7]
     enriched: List[Dict[str, Any]] = []
 
@@ -138,8 +174,14 @@ def list_employees_headcount(
         assign = assignments_by_emp.get(e["id"], {})
         c_id = assign.get("client_id")
         s_id = assign.get("site_id")
-        if not user.is_admin and (c_id or s_id) and not user.can_access_site(s_id, c_id):
-            continue
+        as_id = assign.get("attendance_site_id")
+        att_site_row = att_sites_map.get(as_id, {}) if as_id else {}
+        if not user.is_admin:
+            if as_id and att_site_row:
+                if not can_access_attendance_site(user, att_site_row):
+                    continue
+            elif (c_id or s_id) and not user.can_access_site(s_id, c_id):
+                continue
 
         site_row = sites_map.get(s_id, {}) if s_id else {}
         fallback_addr = ", ".join(
@@ -147,12 +189,17 @@ def list_employees_headcount(
             for p in [
                 (site_row.get("address") or "").strip(),
                 (site_row.get("city") or "").strip(),
-                (site_row.get("state") or "").strip(),
             ]
             if p
         )
-        site_address = (assign.get("site_address") or "").strip() or fallback_addr
+        site_address = (
+            (att_site_row.get("address") or "").strip()
+            or (assign.get("site_address") or "").strip()
+            or fallback_addr
+        )
 
+        f_id = assign.get("floor_id")
+        floor_row = floors_map.get(f_id, {}) if f_id else {}
         full_name = f"{e.get('first_name') or ''} {e.get('last_name') or ''}".strip() or "Employee"
         enriched.append(
             {
@@ -168,11 +215,19 @@ def list_employees_headcount(
                 "email": e.get("email") or "",
                 "phone": e.get("phone") or "",
                 "date_of_joining": e.get("date_of_joining"),
+                "exit_date": e.get("exit_date"),
+                "exit_reason": e.get("exit_reason"),
                 "status": e.get("status") or "active",
                 "client_id": c_id,
                 "client_name": clients_map.get(c_id, "Unassigned") if c_id else "Unassigned",
                 "site_id": s_id,
                 "site_name": site_row.get("site_name") or "Unassigned",
+                "attendance_site_id": as_id,
+                "attendance_site_name": att_site_row.get("name") or site_address or site_row.get("site_name") or "Unassigned",
+                "attendance_site_status": att_site_row.get("status") or ("ACTIVE" if site_address else "UNMAPPED"),
+                "position_id": assign.get("position_id"),
+                "floor_id": f_id,
+                "floor_name": floor_row.get("floor_name") or "",
                 "site_address": site_address,
                 "designation": assign.get("designation") or "Employee",
                 "assignment_start_date": assign.get("start_date"),
@@ -190,13 +245,16 @@ def list_employees_headcount(
 
     site_buckets: Dict[str, Dict[str, Any]] = {}
     for e in enriched:
-        key = f"{e.get('client_id') or 'none'}::{e.get('site_id') or 'none'}::{e.get('site_address') or ''}"
+        as_id = e.get("attendance_site_id")
+        key = f"{e.get('client_id') or 'none'}::{as_id or e.get('site_id') or 'none'}::{e.get('site_address') or ''}"
         if key not in site_buckets:
             site_buckets[key] = {
                 "client_id": e.get("client_id"),
                 "client_name": e.get("client_name"),
                 "site_id": e.get("site_id"),
-                "site_name": e.get("site_name"),
+                "attendance_site_id": as_id,
+                "site_name": e.get("attendance_site_name") if as_id else (e.get("site_name") or "Unassigned"),
+                "site_status": e.get("attendance_site_status") if as_id else "ACTIVE",
                 "site_address": e.get("site_address") or "Address not specified",
                 "active_count": 0,
                 "total_count": 0,
@@ -282,9 +340,56 @@ def update_employee(
                 status_code=400,
                 detail=f"Invalid status '{req.status}'. Allowed: {sorted(VALID_EMPLOYEE_STATUSES)}",
             )
-        supabase.table("employees").update(
-            {"status": target_status, "updated_at": datetime.now(timezone.utc).isoformat()}
-        ).eq("id", employee_id).execute()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        emp_updates: Dict[str, Any] = {"status": target_status, "updated_at": now_iso}
+        exit_date_str: Optional[str] = None
+
+        if target_status in {"terminated", "resigned"}:
+            if req.exit_date:
+                try:
+                    exit_date_str = date.fromisoformat(req.exit_date.strip()[:10]).isoformat()
+                except ValueError:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid exit_date format. Expected YYYY-MM-DD.",
+                    )
+            else:
+                exit_date_str = date.today().isoformat()
+            emp_updates["exit_date"] = exit_date_str
+            emp_updates["exit_recorded_at"] = now_iso
+            if req.exit_reason is not None:
+                emp_updates["exit_reason"] = req.exit_reason.strip() or None
+        elif target_status == "active":
+            emp_updates["exit_date"] = None
+            emp_updates["exit_reason"] = None
+            emp_updates["exit_recorded_at"] = None
+
+        try:
+            supabase.table("employees").update(emp_updates).eq("id", employee_id).execute()
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if "exit_" in err_msg and ("pgrst204" in err_msg or "column" in err_msg):
+                supabase.table("employees").update(
+                    {"status": target_status, "updated_at": now_iso}
+                ).eq("id", employee_id).execute()
+            else:
+                raise
+
+        if exit_date_str is not None:
+            # Close active client/site assignments so historical monthly headcount is accurate.
+            assign_res = (
+                supabase.table("employee_assignments")
+                .select("id, status, end_date")
+                .eq("tenant_id", t_id)
+                .eq("employee_id", employee_id)
+                .eq("status", "active")
+                .execute()
+            )
+            for active_assign in assign_res.data or []:
+                if not active_assign.get("end_date"):
+                    supabase.table("employee_assignments").update(
+                        {"end_date": exit_date_str, "status": "completed"}
+                    ).eq("id", active_assign["id"]).execute()
 
     if (
         req.designation is not None
@@ -648,22 +753,29 @@ def rollback_employee_provisioning(
         raise HTTPException(status_code=404, detail="Employee not found.")
     emp_row = emp_res.data[0]
 
-    att_res = (
-        supabase.table("attendance_records")
-        .select("id")
-        .eq("tenant_id", t_id)
-        .eq("employee_id", employee_id)
-        .limit(1)
-        .execute()
-    )
-    if att_res.data:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Cannot rollback: attendance records already exist for this employee. "
-                "Mark the employee as terminated/resigned or remove attendance records first."
-            ),
-        )
+    for att_table in ("attendance_records", "attendance_days", "punches"):
+        try:
+            att_res = (
+                supabase.table(att_table)
+                .select("id")
+                .eq("tenant_id", t_id)
+                .eq("employee_id", employee_id)
+                .limit(1)
+                .execute()
+            )
+            if att_res.data:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Cannot rollback: attendance records already exist for this employee. "
+                        "Mark the employee as terminated/resigned instead."
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            # Table may not exist in older schemas; continue checking others.
+            pass
 
     onboarding_case_id = emp_row.get("onboarding_case_id")
     app_id: Optional[str] = None
@@ -679,7 +791,19 @@ def rollback_employee_provisioning(
         if case_res.data:
             app_id = case_res.data[0].get("application_id")
 
-    supabase.table("employees").delete().eq("id", employee_id).eq("tenant_id", t_id).execute()
+    try:
+        supabase.table("employees").delete().eq("id", employee_id).eq("tenant_id", t_id).execute()
+    except Exception as exc:
+        err_msg = str(exc)
+        if "attendance_audit" in err_msg.lower() or "immutable" in err_msg.lower():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cannot rollback: immutable attendance audit logs exist for this employee. "
+                    "Mark the employee as terminated/resigned instead."
+                ),
+            )
+        raise HTTPException(status_code=500, detail=f"Failed to rollback employee: {err_msg}")
 
     if onboarding_case_id:
         supabase.table("onboarding_cases").update(

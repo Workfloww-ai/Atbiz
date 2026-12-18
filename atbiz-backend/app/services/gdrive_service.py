@@ -12,6 +12,7 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 from googleapiclient.errors import HttpError
 from app.config import settings, BASE_DIR
+from app.services.resume_parser import SUPPORTED_RESUME_EXTENSIONS
 
 # Full Drive scope to allow both reading resumes and auto-creating folders
 SCOPES = ['https://www.googleapis.com/auth/drive']
@@ -333,13 +334,13 @@ class GoogleDriveService:
                     if role_name not in self.last_crawl_metadata["hierarchy"][client_name][site_name]:
                         self.last_crawl_metadata["hierarchy"][client_name][site_name].append(role_name)
 
-                    # Files: Resumes (.pdf, .docx, .doc, and Google Docs)
+                    # Files: Resumes (.pdf, .docx, .doc, images, and Google Docs)
                     files = self.list_children(role['id'])
                     for f in files:
                         fname = f['name'].lower()
                         mime = f.get('mimeType', '')
                         is_gdoc = (mime == 'application/vnd.google-apps.document')
-                        if fname.endswith(('.pdf', '.docx', '.doc')) or is_gdoc:
+                        if fname.endswith(SUPPORTED_RESUME_EXTENSIONS) or is_gdoc:
                             self.last_crawl_metadata["active_file_ids"].add(f['id'])
                             # Normalized file name with extension
                             f_display_name = f['name']
@@ -429,7 +430,7 @@ class GoogleDriveService:
                         cls.last_crawl_metadata["hierarchy"][client_name][site_name].append(role_name)
 
                     for file_name in os.listdir(role_path):
-                        if file_name.lower().endswith(('.pdf', '.docx', '.doc')):
+                        if file_name.lower().endswith(SUPPORTED_RESUME_EXTENSIONS):
                             full_file_path = os.path.join(role_path, file_name)
                             with open(full_file_path, 'rb') as f:
                                 file_bytes = f.read()

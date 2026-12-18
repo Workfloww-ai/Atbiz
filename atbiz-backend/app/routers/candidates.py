@@ -1,4 +1,6 @@
+import re
 from fastapi import APIRouter, HTTPException, Query, Body, Depends
+from pydantic import BaseModel
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
 from app.database import get_supabase
@@ -129,6 +131,30 @@ def _fetch_latest_screening_cycles(supabase, t_id: str, app_ids: List[str]) -> D
     except Exception:
         pass
     return cycles_map
+
+
+def _fetch_latest_screening_recommendations(supabase, t_id: str, app_ids: List[str]) -> Dict[str, Optional[str]]:
+    """Fetch the latest AI screening recommendation per application ID."""
+    recs_map: Dict[str, Optional[str]] = {}
+    if not app_ids:
+        return recs_map
+    try:
+        for i in range(0, len(app_ids), _IN_FILTER_CHUNK_SIZE):
+            chunk = app_ids[i : i + _IN_FILTER_CHUNK_SIZE]
+            rows = _fetch_all_rows(
+                lambda c=chunk: supabase.table("screening_results")
+                    .select("application_id, recommendation, created_at")
+                    .eq("tenant_id", t_id)
+                    .in_("application_id", c)
+                    .order("created_at", desc=True)
+            )
+            for row in rows:
+                aid = row.get("application_id")
+                if aid and aid not in recs_map:
+                    recs_map[aid] = row.get("recommendation")
+    except Exception:
+        pass
+    return recs_map
 
 
 def _compute_display_status_and_badge(
@@ -633,6 +659,8 @@ def list_candidates(
         if not has_status_filter and app_ids:
             cycles_map = _fetch_latest_screening_cycles(supabase, t_id, app_ids)
 
+        recommendations_map = _fetch_latest_screening_recommendations(supabase, t_id, app_ids) if app_ids else {}
+
         for c in candidate_list:
             app = apps_map.get(c["id"])
             attrs = c.get("extracted_attributes") or {}
@@ -649,6 +677,7 @@ def list_candidates(
             # Check screening cycle state to dynamically show AI Call In Progress / Completed
             cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
             c["screening_status"] = cycle.get("status") if cycle else None
+            c["screening_recommendation"] = recommendations_map.get(c["application_id"]) if c.get("application_id") else None
             default_badge = attrs.get("ai_call_badge", "AI Call")
             c["display_status"], c["ai_call_badge"] = _compute_display_status_and_badge(
                 stage,
@@ -1013,6 +1042,117 @@ def get_candidate(
     candidate["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
 
     return candidate
+
+
+class CandidateUpdatePayload(BaseModel):
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    dob: Optional[str] = None
+    location: Optional[str] = None
+    last_qualification: Optional[str] = None
+    experience_years: Optional[float] = None
+
+
+@router.patch("/{candidate_id}")
+def update_candidate_details(
+    candidate_id: str,
+    payload: CandidateUpdatePayload,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Update candidate profile fields from the Resume Desk edit modal."""
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    existing_res = supabase.table("candidates")\
+        .select("id, first_name, last_name, phone, email, dob, location, last_qualification, experience_years")\
+        .eq("tenant_id", t_id)\
+        .eq("id", candidate_id)\
+        .execute()
+    if not existing_res.data:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    apps_res = supabase.table("applications")\
+        .select("id, client_id, site_id")\
+        .eq("tenant_id", t_id)\
+        .eq("candidate_id", candidate_id)\
+        .execute()
+    apps_data = apps_res.data or []
+    if apps_data and not _filter_authorized_applications(apps_data, user):
+        raise HTTPException(status_code=403, detail="Access denied: you do not have access to this candidate")
+    if not apps_data and not (user.is_developer or user.is_admin):
+        raise HTTPException(status_code=403, detail="Access denied: you do not have access to this candidate")
+
+    updates: Dict[str, Any] = {}
+    provided = payload.model_fields_set
+
+    if "first_name" in provided:
+        fn = (payload.first_name or "").strip()
+        if not fn:
+            raise HTTPException(status_code=400, detail="First name cannot be empty")
+        updates["first_name"] = fn
+
+    if "last_name" in provided:
+        ln = (payload.last_name or "").strip()
+        updates["last_name"] = ln or None
+
+    if "phone" in provided:
+        raw_phone = (payload.phone or "").strip()
+        if not raw_phone:
+            updates["phone"] = "+91-0000000000"
+        else:
+            digits = re.sub(r"\D", "", raw_phone)
+            if len(digits) == 10 and digits[0] in "6789":
+                updates["phone"] = "+91" + digits
+            elif len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
+                updates["phone"] = "+" + digits
+            elif len(digits) == 11 and digits.startswith("0") and digits[1] in "6789":
+                updates["phone"] = "+91" + digits[1:]
+            else:
+                updates["phone"] = raw_phone
+
+    if "email" in provided:
+        em = (payload.email or "").strip().lower()
+        if em and "@" not in em:
+            raise HTTPException(status_code=400, detail="Invalid email address")
+        updates["email"] = em or None
+
+    if "dob" in provided:
+        raw_dob = (payload.dob or "").strip()
+        if not raw_dob:
+            updates["dob"] = None
+        elif re.match(r"^\d{4}-\d{2}-\d{2}$", raw_dob):
+            updates["dob"] = raw_dob
+        else:
+            raise HTTPException(status_code=400, detail="DOB must be in YYYY-MM-DD format")
+
+    if "location" in provided:
+        loc = (payload.location or "").strip()
+        updates["location"] = loc or None
+
+    if "last_qualification" in provided:
+        qual = (payload.last_qualification or "").strip()
+        updates["last_qualification"] = qual or None
+
+    if "experience_years" in provided:
+        if payload.experience_years is not None and payload.experience_years < 0:
+            raise HTTPException(status_code=400, detail="Experience years cannot be negative")
+        updates["experience_years"] = payload.experience_years
+
+    if not updates:
+        return {"status": "success", "candidate": existing_res.data[0]}
+
+    updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+    upd_res = supabase.table("candidates")\
+        .update(updates)\
+        .eq("tenant_id", t_id)\
+        .eq("id", candidate_id)\
+        .execute()
+
+    updated_row = (upd_res.data or [None])[0] or {**existing_res.data[0], **updates}
+    return {"status": "success", "candidate": updated_row}
 
 
 @router.get("/{candidate_id}/resume")

@@ -36,6 +36,8 @@ interface EmployeeItem {
   email: string;
   phone: string;
   date_of_joining?: string | null;
+  exit_date?: string | null;
+  exit_reason?: string | null;
   status: "active" | "suspended" | "terminated" | "resigned";
   client_id?: string | null;
   client_name: string;
@@ -89,6 +91,7 @@ export default function EmployeesHeadcountPage() {
   const [clientFilter, setClientFilter] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [monthFilter, setMonthFilter] = useState("");
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
@@ -127,6 +130,13 @@ export default function EmployeesHeadcountPage() {
   const [rollbackLoading, setRollbackLoading] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
 
+  // Exit tracking modal for terminated / resigned
+  const [exitModalTarget, setExitModalTarget] = useState<EmployeeItem | null>(null);
+  const [exitModalStatus, setExitModalStatus] = useState<"terminated" | "resigned">("resigned");
+  const [exitDateInput, setExitDateInput] = useState("");
+  const [exitReasonInput, setExitReasonInput] = useState("");
+  const [exitModalError, setExitModalError] = useState<string | null>(null);
+
   const hasAccess = isAdmin || canAccessModule("employees");
   const canManage = isAdmin || hasPermission("employees:manage") || canAccessModule("employees");
 
@@ -153,6 +163,18 @@ export default function EmployeesHeadcountPage() {
       setEmployees(data?.employees || []);
       setSiteHeadcount(data?.site_headcount || []);
       if (data?.stats) setStats(data.stats);
+      if (typeof window !== "undefined") {
+        try {
+          sessionStorage.setItem(
+            `atbiz_employees_cache_${profile?.tenant_id || "default"}`,
+            JSON.stringify({
+              employees: data?.employees || [],
+              site_headcount: data?.site_headcount || [],
+              stats: data?.stats || null,
+            })
+          );
+        } catch {}
+      }
     } catch (e) {
       console.error("Failed to load employees:", e);
       setBannerError("Failed to load employees headcount.");
@@ -163,7 +185,22 @@ export default function EmployeesHeadcountPage() {
 
   useEffect(() => {
     if (!authLoading && user && hasAccess && session?.access_token) {
-      fetchEmployees(true);
+      let hasCached = false;
+      if (typeof window !== "undefined") {
+        try {
+          const raw = sessionStorage.getItem(`atbiz_employees_cache_${profile?.tenant_id || "default"}`);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed.employees)) {
+              setEmployees(parsed.employees);
+              setSiteHeadcount(parsed.site_headcount || []);
+              if (parsed.stats) setStats(parsed.stats);
+              hasCached = true;
+            }
+          }
+        } catch {}
+      }
+      fetchEmployees(!hasCached);
     }
   }, [authLoading, user, hasAccess, session?.access_token, profile?.tenant_id]);
 
@@ -177,42 +214,91 @@ export default function EmployeesHeadcountPage() {
 
   const filteredEmployees = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    let monthStart = "";
+    let monthEnd = "";
+    if (monthFilter) {
+      const [yStr, mStr] = monthFilter.split("-");
+      const y = Number(yStr);
+      const m = Number(mStr);
+      if (y && m) {
+        const lastDay = new Date(y, m, 0).getDate();
+        monthStart = `${monthFilter}-01`;
+        monthEnd = `${monthFilter}-${String(lastDay).padStart(2, "0")}`;
+      }
+    }
     return employees.filter((e) => {
       if (clientFilter && e.client_id !== clientFilter) return false;
       if (siteFilter && e.site_id !== siteFilter) return false;
       if (statusFilter !== "all" && e.status !== statusFilter) return false;
+      if (monthFilter && monthStart && monthEnd) {
+        if (statusFilter === "terminated" || statusFilter === "resigned") {
+          if (!(e.exit_date || "").startsWith(monthFilter)) return false;
+        } else {
+          if (e.date_of_joining && e.date_of_joining > monthEnd) return false;
+          if (e.exit_date && e.exit_date < monthStart) return false;
+        }
+      }
       if (q) {
         const hay = `${e.employee_code} ${e.client_employee_code || ""} ${e.full_name} ${e.email} ${e.phone} ${e.designation} ${e.client_name} ${e.site_name} ${e.site_address}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [employees, clientFilter, siteFilter, statusFilter, searchQuery]);
+  }, [employees, clientFilter, siteFilter, statusFilter, monthFilter, searchQuery]);
 
-  const handleStatusChange = async (employeeId: string, nextStatus: string) => {
+  const applyStatusUpdate = async (
+    employeeId: string,
+    nextStatus: string,
+    exitDate?: string,
+    exitReason?: string
+  ) => {
     setUpdatingId(employeeId);
     setBannerError(null);
+    setExitModalError(null);
     try {
+      const payload: Record<string, unknown> = { status: nextStatus };
+      if (nextStatus === "terminated" || nextStatus === "resigned") {
+        if (exitDate) payload.exit_date = exitDate;
+        if (exitReason && exitReason.trim()) payload.exit_reason = exitReason.trim();
+      }
       const res = await fetch(`/api/employees/${employeeId}`, {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
           ...authHeaders(),
         },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setBannerError(data?.detail || "Failed to update employee status.");
-        return;
+        const msg = data?.detail || "Failed to update employee status.";
+        if (exitModalTarget) setExitModalError(msg);
+        else setBannerError(msg);
+        return false;
       }
       await fetchEmployees(false);
+      return true;
     } catch (e) {
       console.error("Failed to update employee status:", e);
-      setBannerError("Failed to update employee status.");
+      const msg = "Failed to update employee status.";
+      if (exitModalTarget) setExitModalError(msg);
+      else setBannerError(msg);
+      return false;
     } finally {
       setUpdatingId(null);
     }
+  };
+
+  const handleStatusChange = async (emp: EmployeeItem, nextStatus: string) => {
+    if (nextStatus === "terminated" || nextStatus === "resigned") {
+      setExitModalTarget(emp);
+      setExitModalStatus(nextStatus);
+      setExitDateInput(emp.exit_date || new Date().toISOString().slice(0, 10));
+      setExitReasonInput(emp.exit_reason || "");
+      setExitModalError(null);
+      return;
+    }
+    await applyStatusUpdate(emp.id, nextStatus);
   };
 
   const handleSaveClientCode = async (employeeId: string) => {
@@ -370,7 +456,92 @@ export default function EmployeesHeadcountPage() {
             You do not have permission to view the Employees Headcount module.
           </p>
         </main>
-        <AppFooter />
+        {/* Exit Date & Reason Modal */}
+      {exitModalTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">
+                Record Employee Exit ({exitModalStatus})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setExitModalTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-600">
+              <p>
+                Recording <span className="font-semibold text-slate-900">{exitModalStatus}</span>{" "}
+                for <span className="font-semibold text-slate-900">{exitModalTarget.full_name}</span> (
+                <span className="font-mono font-semibold text-slate-900">
+                  {exitModalTarget.employee_code}
+                </span>
+                ). This will close their active client assignment for monthly MIS reporting.
+              </p>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Last Working Day / Exit Date
+                </label>
+                <input
+                  type="date"
+                  value={exitDateInput}
+                  onChange={(e) => setExitDateInput(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Exit Reason (optional)
+                </label>
+                <input
+                  type="text"
+                  value={exitReasonInput}
+                  onChange={(e) => setExitReasonInput(e.target.value)}
+                  placeholder="e.g. Better opportunity, absconding, client ramp-down"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+              {exitModalError && (
+                <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{exitModalError}</span>
+                </div>
+              )}
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50 rounded-b-xl">
+              <button
+                type="button"
+                onClick={() => setExitModalTarget(null)}
+                disabled={updatingId === exitModalTarget.id}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await applyStatusUpdate(
+                    exitModalTarget.id,
+                    exitModalStatus,
+                    exitDateInput,
+                    exitReasonInput
+                  );
+                  if (ok) setExitModalTarget(null);
+                }}
+                disabled={updatingId === exitModalTarget.id || !exitDateInput}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {updatingId === exitModalTarget.id ? "Saving..." : "Save Exit"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <AppFooter />
       </div>
     );
   }
@@ -390,43 +561,62 @@ export default function EmployeesHeadcountPage() {
               Active workforce moved from approved onboarding with unique ATBiZ codes and offer-letter site addresses.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <div className="flex items-center gap-2 flex-nowrap self-start sm:self-auto shrink-0">
             {canManage && (
               <>
-                <button
-                  type="button"
-                  onClick={handleExportTemplate}
-                  disabled={filteredEmployees.length === 0}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Export Template
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportClientId(clientFilter);
-                    setImportFile(null);
-                    setImportPreview(null);
-                    setImportError(null);
-                    setImportModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  Import Client Codes
-                </button>
+                <div className="relative group">
+                  <button
+                    type="button"
+                    onClick={handleExportTemplate}
+                    disabled={filteredEmployees.length === 0}
+                    aria-label="Export Client Code CSV Template"
+                    title="Export Client Code CSV Template"
+                    className="p-2 text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-4 h-4" />
+                  </button>
+                  <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                    Export Template
+                  </span>
+                </div>
+
+                <div className="relative group">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportClientId(clientFilter);
+                      setImportFile(null);
+                      setImportPreview(null);
+                      setImportError(null);
+                      setImportModalOpen(true);
+                    }}
+                    aria-label="Import Client Codes CSV"
+                    title="Import Client Codes CSV"
+                    className="p-2 text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                  </button>
+                  <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                    Import Client Codes
+                  </span>
+                </div>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => fetchEmployees(true)}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-              Refresh
-            </button>
+            <div className="relative group">
+              <button
+                type="button"
+                onClick={() => fetchEmployees(true)}
+                disabled={loading}
+                aria-label="Refresh Employees"
+                title="Refresh Employees"
+                className="p-2 text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+              </button>
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                Refresh
+              </span>
+            </div>
           </div>
         </div>
 
@@ -585,6 +775,26 @@ export default function EmployeesHeadcountPage() {
                 <option value="terminated">Terminated</option>
                 <option value="resigned">Resigned</option>
               </select>
+
+              <div className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-slate-200 rounded-lg bg-white text-slate-700">
+                <input
+                  type="month"
+                  value={monthFilter}
+                  onChange={(e) => setMonthFilter(e.target.value)}
+                  title="Filter employees active/exited in selected month"
+                  className="text-xs text-slate-700 bg-transparent focus:outline-none"
+                />
+                {monthFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setMonthFilter("")}
+                    title="Clear month filter"
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -705,29 +915,39 @@ export default function EmployeesHeadcountPage() {
                         {emp.date_of_joining || "—"}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        {canManage ? (
-                          <select
-                            value={emp.status}
-                            disabled={updatingId === emp.id}
-                            onChange={(e) => handleStatusChange(emp.id, e.target.value)}
-                            className={`px-2 py-0.5 text-[11px] font-medium rounded-full border cursor-pointer ${
-                              STATUS_STYLES[emp.status] || STATUS_STYLES.active
-                            }`}
-                          >
-                            <option value="active">active</option>
-                            <option value="suspended">suspended</option>
-                            <option value="terminated">terminated</option>
-                            <option value="resigned">resigned</option>
-                          </select>
-                        ) : (
-                          <span
-                            className={`inline-flex px-2 py-0.5 text-[11px] font-medium rounded-full border ${
-                              STATUS_STYLES[emp.status] || STATUS_STYLES.active
-                            }`}
-                          >
-                            {emp.status}
-                          </span>
-                        )}
+                        <div className="flex flex-col gap-1 items-start">
+                          {canManage ? (
+                            <select
+                              value={emp.status}
+                              disabled={updatingId === emp.id}
+                              onChange={(e) => handleStatusChange(emp, e.target.value)}
+                              className={`px-2 py-0.5 text-[11px] font-medium rounded-full border cursor-pointer ${
+                                STATUS_STYLES[emp.status] || STATUS_STYLES.active
+                              }`}
+                            >
+                              <option value="active">active</option>
+                              <option value="suspended">suspended</option>
+                              <option value="terminated">terminated</option>
+                              <option value="resigned">resigned</option>
+                            </select>
+                          ) : (
+                            <span
+                              className={`inline-flex px-2 py-0.5 text-[11px] font-medium rounded-full border ${
+                                STATUS_STYLES[emp.status] || STATUS_STYLES.active
+                              }`}
+                            >
+                              {emp.status}
+                            </span>
+                          )}
+                          {(emp.status === "terminated" || emp.status === "resigned") && emp.exit_date && (
+                            <span
+                              className="text-[10px] text-slate-500"
+                              title={emp.exit_reason || undefined}
+                            >
+                              Left: {emp.exit_date}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       {canManage && (
                         <td className="py-3 px-4 whitespace-nowrap text-right">
@@ -973,6 +1193,91 @@ export default function EmployeesHeadcountPage() {
                 className="px-3 py-1.5 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
               >
                 {rollbackLoading ? "Rolling back..." : "Confirm Rollback"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Exit Date & Reason Modal */}
+      {exitModalTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">
+                Record Employee Exit ({exitModalStatus})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setExitModalTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-600">
+              <p>
+                Recording <span className="font-semibold text-slate-900">{exitModalStatus}</span>{" "}
+                for <span className="font-semibold text-slate-900">{exitModalTarget.full_name}</span> (
+                <span className="font-mono font-semibold text-slate-900">
+                  {exitModalTarget.employee_code}
+                </span>
+                ). This will close their active client assignment for monthly MIS reporting.
+              </p>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Last Working Day / Exit Date
+                </label>
+                <input
+                  type="date"
+                  value={exitDateInput}
+                  onChange={(e) => setExitDateInput(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Exit Reason (optional)
+                </label>
+                <input
+                  type="text"
+                  value={exitReasonInput}
+                  onChange={(e) => setExitReasonInput(e.target.value)}
+                  placeholder="e.g. Better opportunity, absconding, client ramp-down"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+              {exitModalError && (
+                <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{exitModalError}</span>
+                </div>
+              )}
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50 rounded-b-xl">
+              <button
+                type="button"
+                onClick={() => setExitModalTarget(null)}
+                disabled={updatingId === exitModalTarget.id}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await applyStatusUpdate(
+                    exitModalTarget.id,
+                    exitModalStatus,
+                    exitDateInput,
+                    exitReasonInput
+                  );
+                  if (ok) setExitModalTarget(null);
+                }}
+                disabled={updatingId === exitModalTarget.id || !exitDateInput}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {updatingId === exitModalTarget.id ? "Saving..." : "Save Exit"}
               </button>
             </div>
           </div>

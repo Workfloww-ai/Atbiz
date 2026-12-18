@@ -544,7 +544,11 @@ export default function OnboardingPage() {
           ? ` Moved to Employees Headcount (${data.employee_code}).`
           : "";
         setBannerSuccess(`Candidate onboarding marked as Approved.${codeMsg}`);
-        await refreshActiveCaseDetail(caseId);
+        if (verifyModalOpen) {
+          await refreshActiveCaseDetail(caseId);
+        } else {
+          await fetchCases(false);
+        }
       } else {
         const err = await res.json().catch(() => ({}));
         setBannerError(err.detail || "Failed to approve onboarding.");
@@ -697,14 +701,20 @@ export default function OnboardingPage() {
                 <span>Configure Document Checklist</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => fetchCases(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg transition cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${loading ? "animate-spin" : ""}`} />
-              <span>Refresh</span>
-            </button>
+            <div className="relative group">
+              <button
+                type="button"
+                onClick={() => fetchCases(true)}
+                aria-label="Refresh Onboarding Cases"
+                title="Refresh Onboarding Cases"
+                className="p-2 border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg transition cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 text-slate-500 ${loading ? "animate-spin" : ""}`} />
+              </button>
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                Refresh
+              </span>
+            </div>
           </div>
         </div>
 
@@ -868,7 +878,7 @@ export default function OnboardingPage() {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500 uppercase tracking-wider whitespace-nowrap">
                   <th className="py-3 px-4">Candidate</th>
                   <th className="py-3 px-3">Client</th>
                   <th className="py-3 px-3">Site / Store</th>
@@ -897,29 +907,37 @@ export default function OnboardingPage() {
                 ) : (
                   filteredCases.map((c) => (
                     <tr key={c.id} className="hover:bg-slate-50/70 transition">
-                      <td className="py-3 px-4">
+                      <td className="py-3 px-4 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => openVerifyModal(c.id)}
-                          className="font-semibold text-rose-700 hover:text-rose-900 hover:underline text-left cursor-pointer"
+                          className="font-semibold text-rose-700 hover:text-rose-900 hover:underline text-left cursor-pointer block truncate max-w-[220px]"
+                          title={c.candidate_name}
                         >
                           {c.candidate_name}
                         </button>
-                        <div className="text-[11px] text-slate-400 truncate max-w-[200px]">
+                        <div className="text-[11px] text-slate-400 truncate max-w-[220px]">
                           {c.candidate_email || c.candidate_phone || "-"}
                         </div>
                       </td>
-                      <td className="py-3 px-3">
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          title={c.client_name}
+                          className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200 whitespace-nowrap max-w-[200px] truncate"
+                        >
                           {c.client_name}
                         </span>
                       </td>
-                      <td className="py-3 px-3 text-slate-700 font-medium">{c.site_name}</td>
-                      <td className="py-3 px-3 text-slate-600">{c.designation}</td>
+                      <td className="py-3 px-3 text-slate-700 font-medium whitespace-nowrap">
+                        <span className="block truncate max-w-[180px]" title={c.site_name}>
+                          {c.site_name}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-slate-600 whitespace-nowrap">{c.designation}</td>
                       <td className="py-3 px-3 text-slate-600 whitespace-nowrap">
                         {formatShortDate(c.target_joining_date)}
                       </td>
-                      <td className="py-3 px-3">
+                      <td className="py-3 px-3 whitespace-nowrap">
                         <div className="flex items-center gap-2 min-w-[120px]">
                           <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
                             <div
@@ -933,7 +951,15 @@ export default function OnboardingPage() {
                               style={{ width: `${Math.min(100, c.progress_pct)}%` }}
                             />
                           </div>
-                          <span className="text-[11px] font-semibold text-amber-600 w-8 text-right">
+                          <span
+                            className={`text-[11px] font-semibold w-9 text-right ${
+                              c.progress_pct >= 100
+                                ? "text-emerald-600"
+                                : c.progress_pct > 0
+                                ? "text-amber-600"
+                                : "text-slate-500"
+                            }`}
+                          >
                             {c.progress_pct}%
                           </span>
                         </div>
@@ -941,14 +967,27 @@ export default function OnboardingPage() {
                       <td className="py-3 px-3 whitespace-nowrap">{renderDocsPill(c)}</td>
                       <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(c)}</td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openVerifyModal(c.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-lg transition shadow-2xs cursor-pointer"
-                        >
-                          <ShieldCheck className="w-3.5 h-3.5 text-slate-600" />
-                          <span>Audit &amp; Verify</span>
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          {c.overall_status !== "approved" && (isAdmin || hasAccess) && (
+                            <button
+                              type="button"
+                              disabled={approvingCase}
+                              onClick={() => handleApproveOnboarding(c.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg transition shadow-2xs cursor-pointer"
+                            >
+                              <FileCheck className="w-3.5 h-3.5" />
+                              <span>Approve</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openVerifyModal(c.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 rounded-lg transition shadow-2xs cursor-pointer"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 text-slate-600" />
+                            <span>Audit &amp; Verify</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
