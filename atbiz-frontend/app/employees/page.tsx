@@ -91,6 +91,7 @@ export default function EmployeesHeadcountPage() {
   const [clientFilter, setClientFilter] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [monthFilter, setMonthFilter] = useState("");
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
@@ -213,17 +214,37 @@ export default function EmployeesHeadcountPage() {
 
   const filteredEmployees = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    let monthStart = "";
+    let monthEnd = "";
+    if (monthFilter) {
+      const [yStr, mStr] = monthFilter.split("-");
+      const y = Number(yStr);
+      const m = Number(mStr);
+      if (y && m) {
+        const lastDay = new Date(y, m, 0).getDate();
+        monthStart = `${monthFilter}-01`;
+        monthEnd = `${monthFilter}-${String(lastDay).padStart(2, "0")}`;
+      }
+    }
     return employees.filter((e) => {
       if (clientFilter && e.client_id !== clientFilter) return false;
       if (siteFilter && e.site_id !== siteFilter) return false;
       if (statusFilter !== "all" && e.status !== statusFilter) return false;
+      if (monthFilter && monthStart && monthEnd) {
+        if (statusFilter === "terminated" || statusFilter === "resigned") {
+          if (!(e.exit_date || "").startsWith(monthFilter)) return false;
+        } else {
+          if (e.date_of_joining && e.date_of_joining > monthEnd) return false;
+          if (e.exit_date && e.exit_date < monthStart) return false;
+        }
+      }
       if (q) {
         const hay = `${e.employee_code} ${e.client_employee_code || ""} ${e.full_name} ${e.email} ${e.phone} ${e.designation} ${e.client_name} ${e.site_name} ${e.site_address}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [employees, clientFilter, siteFilter, statusFilter, searchQuery]);
+  }, [employees, clientFilter, siteFilter, statusFilter, monthFilter, searchQuery]);
 
   const applyStatusUpdate = async (
     employeeId: string,
@@ -540,43 +561,62 @@ export default function EmployeesHeadcountPage() {
               Active workforce moved from approved onboarding with unique ATBiZ codes and offer-letter site addresses.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <div className="flex items-center gap-2 flex-nowrap self-start sm:self-auto shrink-0">
             {canManage && (
               <>
-                <button
-                  type="button"
-                  onClick={handleExportTemplate}
-                  disabled={filteredEmployees.length === 0}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Export Template
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportClientId(clientFilter);
-                    setImportFile(null);
-                    setImportPreview(null);
-                    setImportError(null);
-                    setImportModalOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  Import Client Codes
-                </button>
+                <div className="relative group">
+                  <button
+                    type="button"
+                    onClick={handleExportTemplate}
+                    disabled={filteredEmployees.length === 0}
+                    aria-label="Export Client Code CSV Template"
+                    title="Export Client Code CSV Template"
+                    className="p-2 text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-4 h-4" />
+                  </button>
+                  <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                    Export Template
+                  </span>
+                </div>
+
+                <div className="relative group">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportClientId(clientFilter);
+                      setImportFile(null);
+                      setImportPreview(null);
+                      setImportError(null);
+                      setImportModalOpen(true);
+                    }}
+                    aria-label="Import Client Codes CSV"
+                    title="Import Client Codes CSV"
+                    className="p-2 text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                  </button>
+                  <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                    Import Client Codes
+                  </span>
+                </div>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => fetchEmployees(true)}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-              Refresh
-            </button>
+            <div className="relative group">
+              <button
+                type="button"
+                onClick={() => fetchEmployees(true)}
+                disabled={loading}
+                aria-label="Refresh Employees"
+                title="Refresh Employees"
+                className="p-2 text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+              </button>
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                Refresh
+              </span>
+            </div>
           </div>
         </div>
 
@@ -735,6 +775,26 @@ export default function EmployeesHeadcountPage() {
                 <option value="terminated">Terminated</option>
                 <option value="resigned">Resigned</option>
               </select>
+
+              <div className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-slate-200 rounded-lg bg-white text-slate-700">
+                <input
+                  type="month"
+                  value={monthFilter}
+                  onChange={(e) => setMonthFilter(e.target.value)}
+                  title="Filter employees active/exited in selected month"
+                  className="text-xs text-slate-700 bg-transparent focus:outline-none"
+                />
+                {monthFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setMonthFilter("")}
+                    title="Clear month filter"
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 

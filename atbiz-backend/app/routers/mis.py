@@ -207,15 +207,18 @@ def _build_monthly_mis(
             "site_name": s_name,
             "candidates_received": 0,
             "offers_issued": 0,
+            "offers_sent": 0,
             "offers_accepted": 0,
             "onboarding_pending": 0,
             "opening_headcount": 0,
             "onboarded_count": 0,
+            "joined_count": 0,
             "left_count": 0,
             "resigned_count": 0,
             "terminated_count": 0,
             "net_change": 0,
             "closing_headcount": 0,
+            "current_headcount": 0,
             "attrition_rate_pct": 0.0,
         }
 
@@ -248,8 +251,9 @@ def _build_monthly_mis(
             if (app.get("stage") or "applied") != "applied":
                 screened_count += 1
 
-    # 2. Offers issued & accepted in month
+    # 2. Offers sent & accepted in month
     offers_issued = 0
+    offers_sent = 0
     offers_accepted = 0
     for off in offers:
         c_id = off.get("client_id")
@@ -265,6 +269,10 @@ def _build_monthly_mis(
             cb, sb = _get_buckets(c_id, s_id)
             cb["offers_issued"] += 1
             sb["offers_issued"] += 1
+            if ost in {"sent", "accepted", "rejected", "expired"}:
+                offers_sent += 1
+                cb["offers_sent"] += 1
+                sb["offers_sent"] += 1
         if ost == "accepted":
             acc_d = _safe_date(off.get("updated_at")) or created_d
             if acc_d and month_start <= acc_d <= month_end:
@@ -273,22 +281,33 @@ def _build_monthly_mis(
                 cb["offers_accepted"] += 1
                 sb["offers_accepted"] += 1
 
-    # 3. Onboarding pending (current snapshot)
+    # 3. Onboarding pending (current snapshot) & Onboarded (approved in month)
     onboarding_pending = 0
+    onboarded_count = 0
     for oc in onboarding_cases:
         c_id = oc.get("client_id")
         s_id = oc.get("site_id")
         if not _matches_scope(c_id, s_id):
             continue
-        if (oc.get("overall_status") or "") in {"documents_pending", "under_review", "verified"}:
-            onboarding_pending += 1
-            cb, sb = _get_buckets(c_id, s_id)
-            cb["onboarding_pending"] += 1
-            sb["onboarding_pending"] += 1
+        ost = (oc.get("overall_status") or "").lower()
+        oc_created_d = _safe_date(oc.get("created_at"))
+        if ost in {"documents_pending", "under_review", "verified"}:
+            if oc_created_d and oc_created_d <= month_end:
+                onboarding_pending += 1
+                cb, sb = _get_buckets(c_id, s_id)
+                cb["onboarding_pending"] += 1
+                sb["onboarding_pending"] += 1
+        elif ost == "approved":
+            app_d = _safe_date(oc.get("updated_at")) or _safe_date(oc.get("created_at"))
+            if app_d and month_start <= app_d <= month_end:
+                onboarded_count += 1
+                cb, sb = _get_buckets(c_id, s_id)
+                cb["onboarded_count"] += 1
+                sb["onboarded_count"] += 1
 
-    # 4. Employees: Opening, Onboarded, Left, Closing
+    # 4. Employees: Opening, Joined, Left, Current Headcount
     opening_headcount = 0
-    onboarded_count = 0
+    joined_count = 0
     left_count = 0
     resigned_count = 0
     terminated_count = 0
@@ -320,11 +339,13 @@ def _build_monthly_mis(
             cb["opening_headcount"] += 1
             sb["opening_headcount"] += 1
 
-        # Closing headcount: joined on/before month_end and not exited on/before month_end
+        # Closing / Current headcount: joined on/before month_end and not exited on/before month_end
         if doj and doj <= month_end and (exit_d is None or exit_d > month_end):
             closing_headcount += 1
             cb["closing_headcount"] += 1
             sb["closing_headcount"] += 1
+            cb["current_headcount"] += 1
+            sb["current_headcount"] += 1
 
         full_name = " ".join(
             p for p in [emp.get("first_name"), emp.get("last_name")] if p
@@ -332,11 +353,11 @@ def _build_monthly_mis(
         c_name = clients_map.get(c_id, "Unassigned") if c_id else "Unassigned"
         s_name = sites_map.get(s_id, {}).get("site_name", "Unassigned") if s_id else "Unassigned"
 
-        # Onboarded in month
+        # Joined in month
         if doj and month_start <= doj <= month_end:
-            onboarded_count += 1
-            cb["onboarded_count"] += 1
-            sb["onboarded_count"] += 1
+            joined_count += 1
+            cb["joined_count"] += 1
+            sb["joined_count"] += 1
             onboarded_employees.append(
                 {
                     "employee_id": emp["id"],
@@ -386,7 +407,7 @@ def _build_monthly_mis(
             )
 
     for bucket in list(client_buckets.values()) + list(site_buckets.values()):
-        bucket["net_change"] = bucket["onboarded_count"] - bucket["left_count"]
+        bucket["net_change"] = bucket["joined_count"] - bucket["left_count"]
         bucket["attrition_rate_pct"] = _calc_attrition(
             bucket["left_count"], bucket["opening_headcount"], bucket["closing_headcount"]
         )
@@ -422,15 +443,18 @@ def _build_monthly_mis(
             "candidates_received": candidates_received,
             "screened_count": screened_count,
             "offers_issued": offers_issued,
+            "offers_sent": offers_sent,
             "offers_accepted": offers_accepted,
             "onboarding_pending": onboarding_pending,
             "opening_headcount": opening_headcount,
             "onboarded_count": onboarded_count,
+            "joined_count": joined_count,
             "left_count": left_count,
             "resigned_count": resigned_count,
             "terminated_count": terminated_count,
-            "net_change": onboarded_count - left_count,
+            "net_change": joined_count - left_count,
             "closing_headcount": closing_headcount,
+            "current_headcount": closing_headcount,
             "attrition_rate_pct": _calc_attrition(left_count, opening_headcount, closing_headcount),
             "attendance_present_days": att_present,
             "attendance_absent_days": att_absent,
@@ -507,53 +531,50 @@ def export_monthly_mis_csv(
         writer.writerow([
             "Month",
             "Client",
-            "Candidates Received",
-            "Offers Issued",
-            "Offers Accepted",
-            "Onboarding Pending",
-            "Opening Headcount",
+            "Applied",
+            "Offer Sent",
+            "Accepted",
             "Onboarded",
-            "Left (Total)",
-            "Resigned",
-            "Terminated",
-            "Net Change",
-            "Closing Headcount",
-            "Attrition %",
+            "Joined",
+            "Left",
+            "Current Headcount",
         ])
         for row in report["by_client"]:
             writer.writerow([
                 month_str,
                 row["client_name"],
                 row["candidates_received"],
-                row["offers_issued"],
+                row["offers_sent"],
                 row["offers_accepted"],
-                row["onboarding_pending"],
-                row["opening_headcount"],
                 row["onboarded_count"],
+                row["joined_count"],
                 row["left_count"],
-                row["resigned_count"],
-                row["terminated_count"],
-                row["net_change"],
-                row["closing_headcount"],
-                row["attrition_rate_pct"],
+                row["current_headcount"],
             ])
+        s = report["summary"]
+        writer.writerow([
+            month_str,
+            "AT BiZ Total",
+            s["candidates_received"],
+            s["offers_sent"],
+            s["offers_accepted"],
+            s["onboarded_count"],
+            s["joined_count"],
+            s["left_count"],
+            s["current_headcount"],
+        ])
     elif section == "sites":
         writer.writerow([
             "Month",
             "Client",
             "Site",
-            "Candidates Received",
-            "Offers Issued",
-            "Offers Accepted",
-            "Onboarding Pending",
-            "Opening Headcount",
+            "Applied",
+            "Offer Sent",
+            "Accepted",
             "Onboarded",
-            "Left (Total)",
-            "Resigned",
-            "Terminated",
-            "Net Change",
-            "Closing Headcount",
-            "Attrition %",
+            "Joined",
+            "Left",
+            "Current Headcount",
         ])
         for row in report["by_site"]:
             writer.writerow([
@@ -561,18 +582,26 @@ def export_monthly_mis_csv(
                 row["client_name"],
                 row["site_name"],
                 row["candidates_received"],
-                row["offers_issued"],
+                row["offers_sent"],
                 row["offers_accepted"],
-                row["onboarding_pending"],
-                row["opening_headcount"],
                 row["onboarded_count"],
+                row["joined_count"],
                 row["left_count"],
-                row["resigned_count"],
-                row["terminated_count"],
-                row["net_change"],
-                row["closing_headcount"],
-                row["attrition_rate_pct"],
+                row["current_headcount"],
             ])
+        s = report["summary"]
+        writer.writerow([
+            month_str,
+            "AT BiZ Total",
+            "All Sites",
+            s["candidates_received"],
+            s["offers_sent"],
+            s["offers_accepted"],
+            s["onboarded_count"],
+            s["joined_count"],
+            s["left_count"],
+            s["current_headcount"],
+        ])
     elif section == "onboarded":
         writer.writerow([
             "Month",

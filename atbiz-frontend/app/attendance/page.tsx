@@ -1060,18 +1060,24 @@ export default function AttendancePage() {
                 Log Attendance
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                fetchRecords();
-                fetchSites();
-                fetchDevosoftStatus();
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white border border-slate-200 text-slate-700 text-xs font-medium hover:bg-slate-50 transition cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Refresh
-            </button>
+            <div className="relative group">
+              <button
+                type="button"
+                onClick={() => {
+                  fetchRecords();
+                  fetchSites();
+                  fetchDevosoftStatus();
+                }}
+                aria-label="Refresh Attendance"
+                title="Refresh Attendance"
+                className="p-2 rounded-md bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                Refresh
+              </span>
+            </div>
           </div>
         </div>
 

@@ -424,14 +424,20 @@ export default function SiteMasterPage() {
             <option value="DRAFT">DRAFT (Setup pending)</option>
             <option value="ACTIVE">ACTIVE</option>
           </select>
-          <button
-            type="button"
-            onClick={loadData}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
+          <div className="relative group">
+            <button
+              type="button"
+              onClick={loadData}
+              aria-label="Refresh Sites"
+              title="Refresh Sites"
+              className="p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+            <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+              Refresh
+            </span>
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">

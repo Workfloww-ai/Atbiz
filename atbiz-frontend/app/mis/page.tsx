@@ -9,8 +9,8 @@ import {
   AlertCircle,
   BarChart3,
   Building2,
-  Calendar,
   Download,
+  Info,
   RefreshCw,
   UserCheck,
   UserMinus,
@@ -24,15 +24,18 @@ interface MisBucket {
   site_name: string;
   candidates_received: number;
   offers_issued: number;
+  offers_sent: number;
   offers_accepted: number;
   onboarding_pending: number;
   opening_headcount: number;
   onboarded_count: number;
+  joined_count: number;
   left_count: number;
   resigned_count: number;
   terminated_count: number;
   net_change: number;
   closing_headcount: number;
+  current_headcount: number;
   attrition_rate_pct: number;
 }
 
@@ -70,15 +73,18 @@ interface MisMonthlyResponse {
     candidates_received: number;
     screened_count: number;
     offers_issued: number;
+    offers_sent: number;
     offers_accepted: number;
     onboarding_pending: number;
     opening_headcount: number;
     onboarded_count: number;
+    joined_count: number;
     left_count: number;
     resigned_count: number;
     terminated_count: number;
     net_change: number;
     closing_headcount: number;
+    current_headcount: number;
     attrition_rate_pct: number;
     attendance_present_days: number;
     attendance_absent_days: number;
@@ -118,6 +124,7 @@ export default function MisPage() {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showColumnGuide, setShowColumnGuide] = useState(false);
 
   const hasAccess = isAdmin || canAccessModule("mis") || hasPermission("mis:view");
   const canExport = isAdmin || hasPermission("mis:export") || canAccessModule("mis");
@@ -266,16 +273,14 @@ export default function MisPage() {
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
-              <Calendar className="w-3.5 h-3.5 text-slate-400" />
-              <input
-                type="month"
-                value={month}
-                onChange={(e) => setMonth(e.target.value)}
-                className="text-xs font-medium text-slate-800 focus:outline-none bg-transparent"
-              />
-            </div>
+          <div className="flex items-center gap-2 flex-nowrap shrink-0">
+            <input
+              type="month"
+              value={month}
+              onChange={(e) => setMonth(e.target.value)}
+              title="Select month"
+              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 focus:outline-none"
+            />
 
             <select
               value={clientFilter}
@@ -283,7 +288,7 @@ export default function MisPage() {
                 setClientFilter(e.target.value);
                 setSiteFilter("");
               }}
-              className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none"
+              className="px-2.5 py-1.5 max-w-[150px] bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none truncate"
             >
               <option value="">All Clients</option>
               {(report?.filters.clients || []).map((c) => (
@@ -296,7 +301,7 @@ export default function MisPage() {
             <select
               value={siteFilter}
               onChange={(e) => setSiteFilter(e.target.value)}
-              className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none"
+              className="px-2.5 py-1.5 max-w-[150px] bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none truncate"
             >
               <option value="">All Sites</option>
               {filteredSites.map((site) => (
@@ -306,26 +311,57 @@ export default function MisPage() {
               ))}
             </select>
 
-            <button
-              type="button"
-              onClick={fetchMis}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-              Refresh
-            </button>
-
-            {canExport && (
+            <div className="relative group">
               <button
                 type="button"
-                onClick={handleExportCsv}
-                disabled={exporting || !report}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-medium hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                onClick={() => setShowColumnGuide((v) => !v)}
+                aria-label="Column Guide: Explain what each MIS column means"
+                title="Column Guide: Explain what each MIS column means"
+                className={`p-2 border rounded-lg cursor-pointer transition ${
+                  showColumnGuide
+                    ? "bg-slate-900 text-white border-slate-900"
+                    : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                }`}
               >
-                <Download className="w-3.5 h-3.5" />
-                {exporting ? "Exporting..." : "Export CSV"}
+                <Info className="w-4 h-4" />
               </button>
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                Column Guide (what columns mean)
+              </span>
+            </div>
+
+            <div className="relative group">
+              <button
+                type="button"
+                onClick={fetchMis}
+                disabled={loading}
+                aria-label="Refresh MIS report"
+                title="Refresh MIS report"
+                className="p-2 bg-white border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+              </button>
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                Refresh report
+              </span>
+            </div>
+
+            {canExport && (
+              <div className="relative group">
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  disabled={exporting || !report}
+                  aria-label="Export current tab as CSV"
+                  title="Export current tab as CSV"
+                  className="p-2 bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <Download className={`w-4 h-4 ${exporting ? "animate-pulse" : ""}`} />
+                </button>
+                <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                  {exporting ? "Exporting CSV..." : "Export CSV"}
+                </span>
+              </div>
             )}
           </div>
         </div>
@@ -337,39 +373,85 @@ export default function MisPage() {
           </div>
         )}
 
-        {/* Top KPI Cards */}
+        {/* Column Guide (i) */}
+        {showColumnGuide && (
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs text-xs">
+            <div className="flex items-center justify-between mb-2">
+              <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                <Info className="w-4 h-4 text-slate-600" />
+                What each MIS column means
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowColumnGuide(false)}
+                className="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+              >
+                Hide
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[11px] text-slate-600">
+              <div>
+                <span className="font-semibold text-slate-900">Applied:</span> Candidates/applications received for that client/site during the selected month.
+              </div>
+              <div>
+                <span className="font-semibold text-slate-900">Offer Sent:</span> Formal offer letters sent to candidates in the selected month (excludes drafts/cancelled).
+              </div>
+              <div>
+                <span className="font-semibold text-slate-900">Accepted:</span> Offers accepted by candidates in the selected month.
+              </div>
+              <div>
+                <span className="font-semibold text-slate-900">Onboarded:</span> Onboarding cases verified &amp; approved (employee provisioned) in the selected month.
+              </div>
+              <div>
+                <span className="font-semibold text-slate-900">Joined:</span> Employees whose actual Date of Joining falls in the selected month.
+              </div>
+              <div>
+                <span className="font-semibold text-slate-900">Left:</span> Employees who resigned or were terminated with an exit date in the selected month.
+              </div>
+              <div>
+                <span className="font-semibold text-slate-900">Current Headcount:</span> Total active deployed employees at the end of the selected month.
+              </div>
+              <div>
+                <span className="font-semibold text-slate-900">AT BiZ Total:</span> Combined monthly total across all clients &amp; sites for AT BiZ.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Top KPI Cards (AT BiZ Monthly Summary) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
             <div className="flex items-center justify-between text-xs text-slate-500">
-              <span>Candidates Came In</span>
+              <span>Applied (AT BiZ Total)</span>
               <Users className="w-4 h-4 text-slate-400" />
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
               {s ? s.candidates_received : "—"}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
-              Offers issued: <span className="font-semibold text-slate-700">{s?.offers_issued ?? 0}</span> · Accepted:{" "}
+              Offer Sent: <span className="font-semibold text-slate-700">{s?.offers_sent ?? 0}</span> · Accepted:{" "}
               <span className="font-semibold text-emerald-700">{s?.offers_accepted ?? 0}</span>
             </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
             <div className="flex items-center justify-between text-xs text-slate-500">
-              <span>Onboarded This Month</span>
+              <span>Onboarded &amp; Joined</span>
               <UserCheck className="w-4 h-4 text-emerald-600" />
             </div>
             <div className="text-2xl font-bold text-emerald-700 mt-1">
-              {s ? s.onboarded_count : "—"}
+              {s ? s.joined_count : "—"}{" "}
+              <span className="text-xs font-medium text-slate-500">joined</span>
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
-              Onboarding pending:{" "}
+              Onboarded: <span className="font-semibold text-slate-700">{s?.onboarded_count ?? 0}</span> · Pending:{" "}
               <span className="font-semibold text-amber-700">{s?.onboarding_pending ?? 0}</span>
             </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
             <div className="flex items-center justify-between text-xs text-slate-500">
-              <span>People Who Left</span>
+              <span>Left</span>
               <UserMinus className="w-4 h-4 text-rose-600" />
             </div>
             <div className="text-2xl font-bold text-rose-700 mt-1">
@@ -383,11 +465,11 @@ export default function MisPage() {
 
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
             <div className="flex items-center justify-between text-xs text-slate-500">
-              <span>Closing Headcount</span>
+              <span>Current Headcount</span>
               <Building2 className="w-4 h-4 text-slate-400" />
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
-              {s ? s.closing_headcount : "—"}
+              {s ? s.current_headcount : "—"}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
               Opening: <span className="font-semibold text-slate-700">{s?.opening_headcount ?? 0}</span> · Attrition:{" "}
@@ -416,8 +498,8 @@ export default function MisPage() {
               [
                 { id: "summary", label: `Client-wise (${report?.by_client.length ?? 0})` },
                 { id: "sites", label: `Site-wise (${report?.by_site.length ?? 0})` },
-                { id: "onboarded", label: `Onboarded (${report?.onboarded_employees.length ?? 0})` },
-                { id: "exits", label: `Left / Exits (${report?.exited_employees.length ?? 0})` },
+                { id: "onboarded", label: `Joined (${report?.onboarded_employees.length ?? 0})` },
+                { id: "exits", label: `Left (${report?.exited_employees.length ?? 0})` },
               ] as Array<{ id: MisTab; label: string }>
             ).map((tab) => (
               <button
@@ -442,15 +524,48 @@ export default function MisPage() {
                   <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
                     <th className="py-2.5 px-4 font-semibold">Client</th>
                     {activeTab === "sites" && <th className="py-2.5 px-4 font-semibold">Site</th>}
-                    <th className="py-2.5 px-3 font-semibold text-right">Came In</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Offers</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Accepted</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Pending Onb.</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Opening HC</th>
-                    <th className="py-2.5 px-3 font-semibold text-right text-emerald-700">Onboarded</th>
-                    <th className="py-2.5 px-3 font-semibold text-right text-rose-700">Left</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Closing HC</th>
-                    <th className="py-2.5 px-4 font-semibold text-right">Attrition %</th>
+                    <th
+                      className="py-2.5 px-3 font-semibold text-right"
+                      title="Applications received in the selected month"
+                    >
+                      Applied
+                    </th>
+                    <th
+                      className="py-2.5 px-3 font-semibold text-right"
+                      title="Offers sent to candidates in the selected month"
+                    >
+                      Offer Sent
+                    </th>
+                    <th
+                      className="py-2.5 px-3 font-semibold text-right"
+                      title="Offers accepted in the selected month"
+                    >
+                      Accepted
+                    </th>
+                    <th
+                      className="py-2.5 px-3 font-semibold text-right"
+                      title="Onboarding cases approved in the selected month"
+                    >
+                      Onboarded
+                    </th>
+                    <th
+                      className="py-2.5 px-3 font-semibold text-right text-emerald-700"
+                      title="Employees whose Date of Joining is in the selected month"
+                    >
+                      Joined
+                    </th>
+                    <th
+                      className="py-2.5 px-3 font-semibold text-right text-rose-700"
+                      title="Employees who resigned or were terminated in the selected month"
+                    >
+                      Left
+                    </th>
+                    <th
+                      className="py-2.5 px-4 font-semibold text-right"
+                      title="Active deployed headcount at the end of the selected month"
+                    >
+                      Current Headcount
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -462,26 +577,24 @@ export default function MisPage() {
                           <td className="py-2.5 px-4 text-slate-700">{row.site_name}</td>
                         )}
                         <td className="py-2.5 px-3 text-right text-slate-700">{row.candidates_received}</td>
-                        <td className="py-2.5 px-3 text-right text-slate-700">{row.offers_issued}</td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">{row.offers_sent}</td>
                         <td className="py-2.5 px-3 text-right text-slate-700">{row.offers_accepted}</td>
-                        <td className="py-2.5 px-3 text-right text-amber-700">{row.onboarding_pending}</td>
-                        <td className="py-2.5 px-3 text-right text-slate-700">{row.opening_headcount}</td>
+                        <td className="py-2.5 px-3 text-right text-slate-700">{row.onboarded_count}</td>
                         <td className="py-2.5 px-3 text-right font-semibold text-emerald-700">
-                          +{row.onboarded_count}
+                          +{row.joined_count}
                         </td>
                         <td className="py-2.5 px-3 text-right font-semibold text-rose-700">
                           -{row.left_count}
                         </td>
-                        <td className="py-2.5 px-3 text-right font-semibold text-slate-900">
-                          {row.closing_headcount}
+                        <td className="py-2.5 px-4 text-right font-semibold text-slate-900">
+                          {row.current_headcount}
                         </td>
-                        <td className="py-2.5 px-4 text-right text-slate-700">{row.attrition_rate_pct}%</td>
                       </tr>
                     ))
                   ) : (
                     <tr>
                       <td
-                        colSpan={activeTab === "sites" ? 11 : 10}
+                        colSpan={activeTab === "sites" ? 9 : 8}
                         className="py-8 text-center text-slate-400"
                       >
                         {loading ? "Loading report..." : "No data for this month and filter."}
@@ -489,6 +602,21 @@ export default function MisPage() {
                     </tr>
                   )}
                 </tbody>
+                {s && (
+                  <tfoot>
+                    <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-bold text-slate-900">
+                      <td className="py-3 px-4">Total (AT BiZ — {report?.month})</td>
+                      {activeTab === "sites" && <td className="py-3 px-4 text-slate-600">All Sites</td>}
+                      <td className="py-3 px-3 text-right">{s.candidates_received}</td>
+                      <td className="py-3 px-3 text-right">{s.offers_sent}</td>
+                      <td className="py-3 px-3 text-right">{s.offers_accepted}</td>
+                      <td className="py-3 px-3 text-right">{s.onboarded_count}</td>
+                      <td className="py-3 px-3 text-right text-emerald-700">+{s.joined_count}</td>
+                      <td className="py-3 px-3 text-right text-rose-700">-{s.left_count}</td>
+                      <td className="py-3 px-4 text-right">{s.current_headcount}</td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             )}
 

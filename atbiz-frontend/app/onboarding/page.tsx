@@ -701,14 +701,20 @@ export default function OnboardingPage() {
                 <span>Configure Document Checklist</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => fetchCases(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg transition cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${loading ? "animate-spin" : ""}`} />
-              <span>Refresh</span>
-            </button>
+            <div className="relative group">
+              <button
+                type="button"
+                onClick={() => fetchCases(true)}
+                aria-label="Refresh Onboarding Cases"
+                title="Refresh Onboarding Cases"
+                className="p-2 border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg transition cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 text-slate-500 ${loading ? "animate-spin" : ""}`} />
+              </button>
+              <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+                Refresh
+              </span>
+            </div>
           </div>
         </div>
 
