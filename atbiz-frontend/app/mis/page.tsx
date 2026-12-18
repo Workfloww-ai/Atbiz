@@ -115,7 +115,7 @@ export default function MisPage() {
     hasPermission,
   } = useAuth();
 
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState("");
   const [clientFilter, setClientFilter] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
   const [activeTab, setActiveTab] = useState<MisTab>("summary");
@@ -128,6 +128,10 @@ export default function MisPage() {
 
   const hasAccess = isAdmin || canAccessModule("mis") || hasPermission("mis:view");
   const canExport = isAdmin || hasPermission("mis:export") || canAccessModule("mis");
+
+  useEffect(() => {
+    setMonth((prev) => prev || new Date().toISOString().slice(0, 7));
+  }, []);
 
   useEffect(() => {
     if (!authLoading && !user) {
@@ -144,7 +148,7 @@ export default function MisPage() {
   }, [session?.access_token]);
 
   const fetchMis = useCallback(async () => {
-    if (!session?.access_token || !hasAccess) return;
+    if (!session?.access_token || !hasAccess || !month) return;
     setLoading(true);
     setError(null);
     try {
