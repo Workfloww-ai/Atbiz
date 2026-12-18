@@ -23,6 +23,8 @@ import {
   FileText,
   AlertCircle,
   CheckCircle2,
+  MinusCircle,
+  XCircle,
   Download,
   Mic,
   ExternalLink,
@@ -113,6 +115,7 @@ interface Candidate {
   notes?: CandidateNote[];
   comments_count?: number;
   ai_call_badge?: string;
+  screening_recommendation?: string | null;
   locations_present?: {
     client_id?: string;
     site_id?: string;
@@ -1715,6 +1718,21 @@ export default function ResumeDeskDashboard() {
               >
                 <span>Export to Excel</span>
               </button>
+
+              {selectedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAiScreeningCandidates(
+                      candidates.filter((c) => selectedCandidates[c.id])
+                    )
+                  }
+                  className="px-3 py-1.5 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded shadow-2xs transition-colors cursor-pointer flex items-center gap-1.5"
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>AI Call ({selectedCount})</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -2064,23 +2082,9 @@ export default function ResumeDeskDashboard() {
                   </div>
 
                   {selectedCount > 0 && (
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] bg-rose-50 text-rose-700 font-semibold px-2.5 py-0.5 rounded-full border border-rose-200">
-                        {selectedCount} selected
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAiScreeningCandidates(
-                            candidates.filter((c) => selectedCandidates[c.id])
-                          )
-                        }
-                        className="px-2.5 py-1 text-[11px] font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded shadow-2xs transition cursor-pointer flex items-center gap-1"
-                      >
-                        <Phone className="w-3 h-3" />
-                        <span>AI Call ({selectedCount})</span>
-                      </button>
-                    </div>
+                    <span className="text-[11px] bg-rose-50 text-rose-700 font-semibold px-2.5 py-0.5 rounded-full border border-rose-200">
+                      {selectedCount} selected
+                    </span>
                   )}
                 </div>
 
@@ -2432,6 +2436,31 @@ export default function ResumeDeskDashboard() {
                               <td className="py-2 px-3">
                                 <div className="flex flex-col">
                                   <div className="flex items-center gap-1.5 flex-wrap">
+                                    {(() => {
+                                      const rec = (c.screening_recommendation || "").trim().toLowerCase();
+                                      if (["shortlist", "ready", "proceed", "pass", "selected"].includes(rec)) {
+                                        return (
+                                          <span title="AI Recommendation: Ready (Shortlist)" className="inline-flex shrink-0">
+                                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                          </span>
+                                        );
+                                      }
+                                      if (rec === "hold") {
+                                        return (
+                                          <span title="AI Recommendation: Hold" className="inline-flex shrink-0">
+                                            <MinusCircle className="w-3.5 h-3.5 text-amber-500" />
+                                          </span>
+                                        );
+                                      }
+                                      if (["reject", "not ready", "not_ready", "not-ready", "fail", "rejected"].includes(rec)) {
+                                        return (
+                                          <span title="AI Recommendation: Not Ready (Reject)" className="inline-flex shrink-0">
+                                            <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                                          </span>
+                                        );
+                                      }
+                                      return null;
+                                    })()}
                                     <button
                                       onClick={() => setActiveCandidate(c)}
                                       className="font-medium text-[#dc2626] hover:underline text-left"
