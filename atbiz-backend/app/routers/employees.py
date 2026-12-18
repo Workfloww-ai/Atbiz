@@ -19,6 +19,8 @@ VALID_EMPLOYEE_STATUSES = {"active", "suspended", "terminated", "resigned"}
 
 class EmployeeUpdateRequest(BaseModel):
     status: Optional[str] = None
+    exit_date: Optional[str] = None
+    exit_reason: Optional[str] = Field(default=None, max_length=500)
     designation: Optional[str] = Field(default=None, max_length=150)
     site_address: Optional[str] = Field(default=None, max_length=500)
     client_employee_code: Optional[str] = Field(default=None, max_length=64)
@@ -213,6 +215,8 @@ def list_employees_headcount(
                 "email": e.get("email") or "",
                 "phone": e.get("phone") or "",
                 "date_of_joining": e.get("date_of_joining"),
+                "exit_date": e.get("exit_date"),
+                "exit_reason": e.get("exit_reason"),
                 "status": e.get("status") or "active",
                 "client_id": c_id,
                 "client_name": clients_map.get(c_id, "Unassigned") if c_id else "Unassigned",
@@ -336,9 +340,56 @@ def update_employee(
                 status_code=400,
                 detail=f"Invalid status '{req.status}'. Allowed: {sorted(VALID_EMPLOYEE_STATUSES)}",
             )
-        supabase.table("employees").update(
-            {"status": target_status, "updated_at": datetime.now(timezone.utc).isoformat()}
-        ).eq("id", employee_id).execute()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        emp_updates: Dict[str, Any] = {"status": target_status, "updated_at": now_iso}
+        exit_date_str: Optional[str] = None
+
+        if target_status in {"terminated", "resigned"}:
+            if req.exit_date:
+                try:
+                    exit_date_str = date.fromisoformat(req.exit_date.strip()[:10]).isoformat()
+                except ValueError:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid exit_date format. Expected YYYY-MM-DD.",
+                    )
+            else:
+                exit_date_str = date.today().isoformat()
+            emp_updates["exit_date"] = exit_date_str
+            emp_updates["exit_recorded_at"] = now_iso
+            if req.exit_reason is not None:
+                emp_updates["exit_reason"] = req.exit_reason.strip() or None
+        elif target_status == "active":
+            emp_updates["exit_date"] = None
+            emp_updates["exit_reason"] = None
+            emp_updates["exit_recorded_at"] = None
+
+        try:
+            supabase.table("employees").update(emp_updates).eq("id", employee_id).execute()
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if "exit_" in err_msg and ("pgrst204" in err_msg or "column" in err_msg):
+                supabase.table("employees").update(
+                    {"status": target_status, "updated_at": now_iso}
+                ).eq("id", employee_id).execute()
+            else:
+                raise
+
+        if exit_date_str is not None:
+            # Close active client/site assignments so historical monthly headcount is accurate.
+            assign_res = (
+                supabase.table("employee_assignments")
+                .select("id, status, end_date")
+                .eq("tenant_id", t_id)
+                .eq("employee_id", employee_id)
+                .eq("status", "active")
+                .execute()
+            )
+            for active_assign in assign_res.data or []:
+                if not active_assign.get("end_date"):
+                    supabase.table("employee_assignments").update(
+                        {"end_date": exit_date_str, "status": "completed"}
+                    ).eq("id", active_assign["id"]).execute()
 
     if (
         req.designation is not None

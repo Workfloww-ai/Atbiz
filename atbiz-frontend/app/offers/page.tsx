@@ -370,6 +370,17 @@ export default function OffersPage() {
   const [formCandidateAddress, setFormCandidateAddress] = useState("");
   const [formCandidateLocation, setFormCandidateLocation] = useState("");
   const [formSiteAddress, setFormSiteAddress] = useState("");
+  const [attendanceSitesList, setAttendanceSitesList] = useState<
+    Array<{ id: string; client_id: string; state_site_id: string; code: string; name: string; address: string; status: string }>
+  >([]);
+  const [positionsList, setPositionsList] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [selectedAttendanceSiteId, setSelectedAttendanceSiteId] = useState("");
+  const [showDraftSiteForm, setShowDraftSiteForm] = useState(false);
+  const [draftSiteName, setDraftSiteName] = useState("");
+  const [draftSiteWarnings, setDraftSiteWarnings] = useState<
+    Array<{ site_id: string; code: string; name: string; address: string; similarity: number }>
+  >([]);
+  const [creatingDraftSite, setCreatingDraftSite] = useState(false);
   const [formOfferDate, setFormOfferDate] = useState("");
   const [formJoiningDate, setFormJoiningDate] = useState("");
   const [formValidUntil, setFormValidUntil] = useState("");
@@ -681,7 +692,72 @@ export default function OffersPage() {
     if (siteName && !formSiteAddress) {
       setFormSiteAddress(siteName);
     }
+
+    const clientId = selectedCandidateObj.locations_present?.[0]?.client_id;
+    if (clientId && session?.access_token) {
+      fetch(`/api/sites?client_id=${encodeURIComponent(clientId)}`, { headers: authHeaders() })
+        .then((r) => (r.ok ? r.json() : { sites: [] }))
+        .then((d) => setAttendanceSitesList(d.sites || []))
+        .catch(() => setAttendanceSitesList([]));
+      fetch(`/api/sites/positions?client_id=${encodeURIComponent(clientId)}`, { headers: authHeaders() })
+        .then((r) => (r.ok ? r.json() : { positions: [] }))
+        .then((d) => setPositionsList(d.positions || []))
+        .catch(() => setPositionsList([]));
+    } else {
+      setAttendanceSitesList([]);
+      setPositionsList([]);
+    }
+    setSelectedAttendanceSiteId("");
+    setShowDraftSiteForm(false);
+    setDraftSiteWarnings([]);
   }, [selectedCandidateObj]);
+
+  const handleCreateDraftSiteInline = async (ignoreWarnings = false) => {
+    const loc = selectedCandidateObj?.locations_present?.[0];
+    if (!loc?.client_id || !loc?.site_id) {
+      setCreateError("Candidate must have an application client and state before creating a site.");
+      return;
+    }
+    if (!draftSiteName.trim() || !formSiteAddress.trim()) {
+      setCreateError("Enter both Site Name and Site Address to create a Draft Site.");
+      return;
+    }
+    setCreatingDraftSite(true);
+    setCreateError(null);
+    try {
+      const res = await fetch("/api/sites", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          client_id: loc.client_id,
+          state_site_id: loc.site_id,
+          name: draftSiteName.trim(),
+          address: formSiteAddress.trim(),
+          status: "DRAFT",
+          ignore_warnings: ignoreWarnings,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 && data.detail?.warnings) {
+        setDraftSiteWarnings(data.detail.warnings);
+        return;
+      }
+      if (!res.ok) {
+        setCreateError(typeof data.detail === "string" ? data.detail : "Failed to create draft site.");
+        return;
+      }
+      if (data.site) {
+        setAttendanceSitesList((prev) => [data.site, ...prev]);
+        setSelectedAttendanceSiteId(data.site.id);
+        setFormSiteAddress(data.site.address || formSiteAddress);
+        setShowDraftSiteForm(false);
+        setDraftSiteName("");
+        setDraftSiteWarnings([]);
+      }
+    } finally {
+      setCreatingDraftSite(false);
+    }
+  };
 
   // Open Offer Detail
   const loadOfferPdfPreview = async (offerId: string) => {
@@ -770,6 +846,8 @@ export default function OffersPage() {
           candidate_address: formCandidateAddress.trim() || undefined,
           candidate_location: formCandidateLocation.trim() || undefined,
           site_address: formSiteAddress.trim() || undefined,
+          attendance_site_id: selectedAttendanceSiteId || undefined,
+          address_snapshot: formSiteAddress.trim() || undefined,
           offer_date: formOfferDate || undefined,
           gross_salary_monthly: Math.max(0, annexureTotals.A.monthly),
           ctc_annual: Math.max(0, annexureTotals.E.annual),
@@ -2037,6 +2115,28 @@ export default function OffersPage() {
                     placeholder="e.g. Site Supervisor"
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg"
                   />
+                  {positionsList.length > 0 && (() => {
+                    const dq = formDesignation.trim().toLowerCase();
+                    const matches = dq
+                      ? positionsList.filter((p) => p.name.toLowerCase().includes(dq))
+                      : positionsList;
+                    if (matches.length === 0) return null;
+                    return (
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] text-slate-500">Positions:</span>
+                        {matches.slice(0, 5).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setFormDesignation(p.name)}
+                            className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] cursor-pointer"
+                          >
+                            {p.name}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Offer Template</label>
@@ -2093,6 +2193,36 @@ export default function OffersPage() {
                     placeholder="e.g. 3rd Floor, Rolex Square, Gwalior / Client Site Address"
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
                   />
+                  {attendanceSitesList.length > 0 && (() => {
+                    const q = formSiteAddress.trim().toLowerCase();
+                    const suggestions = q
+                      ? attendanceSitesList.filter(
+                          (s) =>
+                            s.address.toLowerCase().includes(q) ||
+                            s.name.toLowerCase().includes(q)
+                        )
+                      : attendanceSitesList;
+                    if (suggestions.length === 0) return null;
+                    return (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-slate-500">Suggested addresses:</span>
+                        {suggestions.slice(0, 6).map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => {
+                              setFormSiteAddress(s.address);
+                              setSelectedAttendanceSiteId(s.id);
+                            }}
+                            className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] truncate max-w-[280px] cursor-pointer"
+                            title={s.address}
+                          >
+                            {s.address}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
