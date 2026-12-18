@@ -115,6 +115,7 @@ interface Candidate {
   notes?: CandidateNote[];
   comments_count?: number;
   ai_call_badge?: string;
+  screening_status?: string | null;
   screening_recommendation?: string | null;
   locations_present?: {
     client_id?: string;
@@ -2436,31 +2437,6 @@ export default function ResumeDeskDashboard() {
                               <td className="py-2 px-3">
                                 <div className="flex flex-col">
                                   <div className="flex items-center gap-1.5 flex-wrap">
-                                    {(() => {
-                                      const rec = (c.screening_recommendation || "").trim().toLowerCase();
-                                      if (["shortlist", "ready", "proceed", "pass", "selected"].includes(rec)) {
-                                        return (
-                                          <span title="AI Recommendation: Ready (Shortlist)" className="inline-flex shrink-0">
-                                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                          </span>
-                                        );
-                                      }
-                                      if (rec === "hold") {
-                                        return (
-                                          <span title="AI Recommendation: Hold" className="inline-flex shrink-0">
-                                            <MinusCircle className="w-3.5 h-3.5 text-amber-500" />
-                                          </span>
-                                        );
-                                      }
-                                      if (["reject", "not ready", "not_ready", "not-ready", "fail", "rejected"].includes(rec)) {
-                                        return (
-                                          <span title="AI Recommendation: Not Ready (Reject)" className="inline-flex shrink-0">
-                                            <XCircle className="w-3.5 h-3.5 text-rose-600" />
-                                          </span>
-                                        );
-                                      }
-                                      return null;
-                                    })()}
                                     <button
                                       onClick={() => setActiveCandidate(c)}
                                       className="font-medium text-[#dc2626] hover:underline text-left"
@@ -2567,10 +2543,54 @@ export default function ResumeDeskDashboard() {
                               </td>
 
                               {/* Status Dropdown with Dot (Interactive) */}
-                              <td className="py-2 px-3 whitespace-nowrap overflow-hidden">
-                                <div className="flex flex-col overflow-hidden">
-                                  <div className="flex items-center gap-1.5 overflow-hidden">
-                                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusConfig.color}`}></span>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <div className="flex flex-col">
+                                  <div className="flex items-center gap-1.5">
+                                    {(() => {
+                                      const isCallCompleted =
+                                        displayStatus === "AI Call Completed" ||
+                                        (c.screening_status || "").toUpperCase() === "COMPLETED";
+                                      const rec = isCallCompleted
+                                        ? (c.screening_recommendation || "").trim().toLowerCase()
+                                        : "";
+                                      const badge = ["shortlist", "ready", "proceed", "pass", "selected"].includes(rec)
+                                        ? {
+                                            label: "Ready",
+                                            classes:
+                                              "bg-emerald-500/15 text-emerald-600 ring-1 ring-emerald-500/30 shadow-[0_0_8px_rgba(16,185,129,0.28)]",
+                                            icon: <CheckCircle2 className="w-3.5 h-3.5" />,
+                                          }
+                                        : rec === "hold"
+                                        ? {
+                                            label: "Hold",
+                                            classes:
+                                              "bg-amber-500/15 text-amber-600 ring-1 ring-amber-500/35 shadow-[0_0_8px_rgba(245,158,11,0.28)]",
+                                            icon: <MinusCircle className="w-3.5 h-3.5" />,
+                                          }
+                                        : ["reject", "not ready", "not_ready", "not-ready", "fail", "rejected"].includes(rec)
+                                        ? {
+                                            label: "Not Ready",
+                                            classes:
+                                              "bg-rose-500/15 text-rose-600 ring-1 ring-rose-500/30 shadow-[0_0_8px_rgba(244,63,94,0.28)]",
+                                            icon: <XCircle className="w-3.5 h-3.5" />,
+                                          }
+                                        : null;
+
+                                      if (badge) {
+                                        return (
+                                          <span
+                                            aria-label={badge.label}
+                                            className={`relative group inline-flex items-center justify-center w-5 h-5 rounded-full shrink-0 ${badge.classes}`}
+                                          >
+                                            {badge.icon}
+                                            <span className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-medium whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity duration-150 delay-1000 group-hover:delay-1000 z-30 shadow-sm">
+                                              {badge.label}
+                                            </span>
+                                          </span>
+                                        );
+                                      }
+                                      return <span className={`w-2 h-2 rounded-full shrink-0 ${statusConfig.color}`}></span>;
+                                    })()}
                                     <select
                                       value={displayStatus}
                                       onChange={(e) => handleUpdateStatus(c.id, e.target.value)}
