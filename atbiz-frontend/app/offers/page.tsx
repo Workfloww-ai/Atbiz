@@ -526,15 +526,35 @@ export default function OffersPage() {
     }
   }, [formOfferDate, formJoiningDate, formValidUntil]);
 
+  const offersCacheKey = `atbiz_offers_cache_${profile?.tenant_id || "default"}`;
+
+  // Hydrate immediately from sessionStorage so switching to Offers doesn't flash a loading screen
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const raw = sessionStorage.getItem(offersCacheKey);
+      if (raw) {
+        const cached = JSON.parse(raw);
+        if (Array.isArray(cached.offers)) {
+          setOffers(cached.offers);
+          setLoadingOffers(false);
+        }
+        if (Array.isArray(cached.templates)) setTemplates(cached.templates);
+        if (Array.isArray(cached.clients)) setClients(cached.clients);
+      }
+    } catch {}
+  }, [offersCacheKey]);
+
   const authHeaders = (): Record<string, string> => {
     const h: Record<string, string> = {};
     if (session?.access_token) h["Authorization"] = `Bearer ${session.access_token}`;
+    if (isDeveloper && profile?.tenant_id) h["X-Tenant-Id"] = profile.tenant_id;
     return h;
   };
 
   // Fetch Offers
-  const fetchOffers = async () => {
-    setLoadingOffers(true);
+  const fetchOffers = async (showSpinner = false) => {
+    if (showSpinner) setLoadingOffers(true);
     try {
       const params = new URLSearchParams({ limit: "100" });
       if (statusFilter !== "all") params.set("status", statusFilter);
@@ -543,7 +563,15 @@ export default function OffersPage() {
       const res = await fetch(`/api/offers?${params.toString()}`, { headers: authHeaders() });
       if (res.ok) {
         const data = await res.json();
-        setOffers(data.data || []);
+        const nextOffers = data.data || [];
+        setOffers(nextOffers);
+        if (statusFilter === "all" && !clientFilter && !searchQuery.trim()) {
+          try {
+            const raw = sessionStorage.getItem(offersCacheKey);
+            const prev = raw ? JSON.parse(raw) : {};
+            sessionStorage.setItem(offersCacheKey, JSON.stringify({ ...prev, offers: nextOffers }));
+          } catch {}
+        }
       }
     } catch (err) {
       console.error("Failed to fetch offers:", err);
@@ -562,7 +590,13 @@ export default function OffersPage() {
       ]);
       if (tplRes.ok) {
         const data = await tplRes.json();
-        setTemplates(data.templates || []);
+        const nextTemplates = data.templates || [];
+        setTemplates(nextTemplates);
+        try {
+          const raw = sessionStorage.getItem(offersCacheKey);
+          const prev = raw ? JSON.parse(raw) : {};
+          sessionStorage.setItem(offersCacheKey, JSON.stringify({ ...prev, templates: nextTemplates }));
+        } catch {}
       }
       if (metaRes.ok) {
         const meta = await metaRes.json();
@@ -607,15 +641,15 @@ export default function OffersPage() {
 
   useEffect(() => {
     if (!authLoading && user && hasAccess) {
-      fetchOffers();
+      fetchOffers(offers.length === 0);
       fetchTemplatesAndMeta();
       fetchClientsAndCandidates();
     }
-  }, [authLoading, user, hasAccess, session?.access_token]);
+  }, [authLoading, user, hasAccess, session?.access_token, profile?.tenant_id]);
 
   useEffect(() => {
     if (!authLoading && user && hasAccess) {
-      fetchOffers();
+      fetchOffers(false);
     }
   }, [statusFilter, clientFilter, searchQuery]);
 
@@ -1610,7 +1644,7 @@ export default function OffersPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={fetchOffers}
+                  onClick={() => fetchOffers(true)}
                   className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-200/60 rounded-md transition cursor-pointer"
                   title="Refresh Offers"
                 >
@@ -1659,7 +1693,7 @@ export default function OffersPage() {
               </div>
             )}
 
-            {loadingOffers ? (
+            {loadingOffers && offers.length === 0 ? (
               <div className="py-16 text-center text-xs text-slate-400">
                 <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2" />
                 <span>Loading offers...</span>

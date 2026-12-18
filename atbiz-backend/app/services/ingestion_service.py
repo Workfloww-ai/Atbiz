@@ -2,7 +2,7 @@ import re
 from typing import Dict, Any, List, Optional
 from app.database import get_supabase
 from app.config import settings
-from app.services.resume_parser import ResumeParser
+from app.services.resume_parser import ResumeParser, SUPPORTED_RESUME_EXTENSIONS
 from app.services.gdrive_service import GoogleDriveService
 
 class IngestionService:
@@ -11,8 +11,104 @@ class IngestionService:
         self.supabase = get_supabase()
 
     def _normalize(self, s: str) -> str:
-        import re
         return re.sub(r'[^a-zA-Z0-9]', '', s or '').lower()
+
+    @staticmethod
+    def _norm_full_name(first_name: Optional[str], last_name: Optional[str]) -> str:
+        full = f"{first_name or ''} {last_name or ''}".strip()
+        return re.sub(r'\s+', ' ', full).lower()
+
+    def _find_duplicate_candidate(
+        self,
+        first_name: str,
+        last_name: Optional[str],
+        phone: Optional[str],
+        email: Optional[str],
+    ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """
+        Check candidate duplicacy using (name, mobile, email) combination:
+        1. Exact (name + mobile + email) or (mobile + email)
+        2. Mobile match (preferring same name)
+        3. Email match (preferring same name)
+        4. Exact full name match when both mobile and email are missing
+        Returns (existing_candidate_row, match_reason).
+        """
+        norm_name = self._norm_full_name(first_name, last_name)
+        has_real_name = bool(norm_name and norm_name != "candidate" and len(norm_name) >= 3)
+
+        digits_10 = None
+        if phone and phone != "+91-0000000000":
+            raw_digits = re.sub(r'\D', '', phone)[-10:]
+            if len(raw_digits) == 10 and not raw_digits.startswith("0000"):
+                digits_10 = raw_digits
+
+        email_norm = email.strip().lower() if email and email.strip() else None
+
+        select_cols = "id, first_name, last_name, phone, email, drive_folder_path, extracted_attributes"
+        phone_matches: List[Dict[str, Any]] = []
+        email_matches: List[Dict[str, Any]] = []
+
+        if digits_10:
+            res = self.supabase.table("candidates")\
+                .select(select_cols)\
+                .eq("tenant_id", self.tenant_id)\
+                .ilike("phone", f"%{digits_10}%")\
+                .execute()
+            phone_matches = res.data or []
+
+        if email_norm:
+            res = self.supabase.table("candidates")\
+                .select(select_cols)\
+                .eq("tenant_id", self.tenant_id)\
+                .ilike("email", email_norm)\
+                .execute()
+            email_matches = res.data or []
+
+        # Combine unique candidates from phone & email matches and score by (name, phone, email)
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for row in phone_matches + email_matches:
+            by_id[row["id"]] = row
+
+        if by_id:
+            phone_ids = {r["id"] for r in phone_matches}
+            email_ids = {r["id"] for r in email_matches}
+            best_row = None
+            best_score = -1
+            best_reason = None
+
+            for cid, row in by_id.items():
+                row_name = self._norm_full_name(row.get("first_name"), row.get("last_name"))
+                name_match = has_real_name and (row_name == norm_name)
+                p_match = cid in phone_ids
+                e_match = cid in email_ids
+                score = (4 if p_match else 0) + (4 if e_match else 0) + (2 if name_match else 0)
+                if score > best_score:
+                    best_score = score
+                    best_row = row
+                    parts = []
+                    if name_match:
+                        parts.append("name")
+                    if p_match:
+                        parts.append("mobile")
+                    if e_match:
+                        parts.append("email")
+                    best_reason = "+".join(parts)
+
+            return best_row, best_reason
+
+        # Fallback: when both phone and email are missing, check exact name match so
+        # partial/unparsed resumes for the same person don't create duplicate rows.
+        if not digits_10 and not email_norm and has_real_name:
+            name_res = self.supabase.table("candidates")\
+                .select(select_cols)\
+                .eq("tenant_id", self.tenant_id)\
+                .ilike("first_name", first_name.strip())\
+                .execute()
+            for row in (name_res.data or []):
+                if self._norm_full_name(row.get("first_name"), row.get("last_name")) == norm_name:
+                    return row, "name"
+
+        return None, None
 
     def _resolve_client_and_site(self, client_name: str, site_name: str) -> tuple[Optional[str], Optional[str]]:
         """Resolve client_id and site_id from folder names with fuzzy normalization."""
@@ -273,7 +369,11 @@ class IngestionService:
                 }
 
             # If folder path is identical and file hash is identical, skip immediately
-            existing_hash = existing_cf.get("file_hash") if existing_cf else None
+            existing_hash = (
+                existing_cf.get("file_hash")
+                if existing_cf
+                else (existing_cand.get("extracted_attributes") or {}).get("file_hash")
+            )
             if not existing_hash or existing_hash == file_hash:
                 return {
                     "status": "skipped",
@@ -455,63 +555,47 @@ class IngestionService:
         )
 
         # -------------------------------------------------------------
-        # CHECK 3: Candidate Identity Match (Phone / Email duplicate check)
+        # CHECK 3: Candidate Identity Match (Name + Mobile + Email combination)
         # -------------------------------------------------------------
-        if parsed.phone and parsed.phone != "+91-0000000000":
-            digits_10 = re.sub(r'\D', '', parsed.phone)[-10:]
-            if len(digits_10) == 10 and not digits_10.startswith("0000"):
-                existing_by_phone = self.supabase.table("candidates")\
-                    .select("id, first_name, last_name, drive_folder_path, extracted_attributes")\
-                    .eq("tenant_id", self.tenant_id)\
-                    .ilike("phone", f"%{digits_10}%")\
-                    .execute()
-                if existing_by_phone.data:
-                    existing = existing_by_phone.data[0]
-                    attrs = existing.get("extracted_attributes") or {}
-                    flags = list(set(attrs.get("flags", []) + ["duplicate_resume_uploaded", "already_present"]))
-                    attrs["flags"] = flags
-                    dup_files = attrs.get("duplicate_files") or []
-                    curr_path = file_data["folder_path"]
-                    if curr_path not in dup_files and curr_path != existing.get("drive_folder_path"):
-                        dup_files.append(curr_path)
-                    attrs["duplicate_files"] = dup_files
-                    
-                    # Record location & ensure application exists for this site
-                    self._record_candidate_location(existing["id"], file_data, attrs)
+        existing, match_reason = self._find_duplicate_candidate(
+            first_name=parsed.first_name,
+            last_name=parsed.last_name,
+            phone=parsed.phone,
+            email=parsed.email,
+        )
+        if existing:
+            attrs = existing.get("extracted_attributes") or {}
+            flags = list(set(attrs.get("flags", []) + ["duplicate_resume_uploaded", "already_present"]))
+            attrs["flags"] = flags
+            dup_files = attrs.get("duplicate_files") or []
+            curr_path = file_data["folder_path"]
+            if curr_path not in dup_files and curr_path != existing.get("drive_folder_path"):
+                dup_files.append(curr_path)
+            attrs["duplicate_files"] = dup_files
 
-                    return {
-                        "status": "duplicate_identity",
-                        "flag": "person_already_present",
-                        "message": f"Candidate with phone {parsed.phone} is already present as {existing['first_name']} {existing.get('last_name') or ''}. Recorded location and application.",
-                        "candidate_id": existing["id"]
-                    }
+            # Backfill missing phone / email / name on existing candidate
+            patch_fields: Dict[str, Any] = {}
+            existing_phone = (existing.get("phone") or "").strip()
+            if (not existing_phone or existing_phone == "+91-0000000000") and parsed.phone and parsed.phone != "+91-0000000000":
+                patch_fields["phone"] = parsed.phone
+            if not existing.get("email") and parsed.email:
+                patch_fields["email"] = parsed.email.strip()
+            if existing.get("first_name") == "Candidate" and parsed.first_name and parsed.first_name != "Candidate":
+                patch_fields["first_name"] = parsed.first_name
+                if parsed.last_name:
+                    patch_fields["last_name"] = parsed.last_name
+            if patch_fields:
+                self.supabase.table("candidates").update(patch_fields).eq("id", existing["id"]).execute()
 
-        if parsed.email:
-            existing_by_email = self.supabase.table("candidates")\
-                .select("id, first_name, last_name, drive_folder_path, extracted_attributes")\
-                .eq("tenant_id", self.tenant_id)\
-                .ilike("email", parsed.email.strip())\
-                .execute()
-            if existing_by_email.data:
-                existing = existing_by_email.data[0]
-                attrs = existing.get("extracted_attributes") or {}
-                flags = list(set(attrs.get("flags", []) + ["duplicate_resume_uploaded", "already_present"]))
-                attrs["flags"] = flags
-                dup_files = attrs.get("duplicate_files") or []
-                curr_path = file_data["folder_path"]
-                if curr_path not in dup_files and curr_path != existing.get("drive_folder_path"):
-                    dup_files.append(curr_path)
-                attrs["duplicate_files"] = dup_files
-                
-                # Record location & ensure application exists for this site
-                self._record_candidate_location(existing["id"], file_data, attrs)
+            # Record location & ensure application exists for this site
+            self._record_candidate_location(existing["id"], file_data, attrs)
 
-                return {
-                    "status": "duplicate_identity",
-                    "flag": "person_already_present",
-                    "message": f"Candidate with email {parsed.email} is already present as {existing['first_name']} {existing.get('last_name') or ''}. Recorded location and application.",
-                    "candidate_id": existing["id"]
-                }
+            return {
+                "status": "duplicate_identity",
+                "flag": "person_already_present",
+                "message": f"Candidate matched existing record ({match_reason}) as {existing['first_name']} {existing.get('last_name') or ''}. Recorded location and application.",
+                "candidate_id": existing["id"]
+            }
 
         # -------------------------------------------------------------
         # NEW CANDIDATE: Insert into Database
@@ -926,7 +1010,7 @@ class IngestionService:
                 continue
 
             is_gdoc = mime == "application/vnd.google-apps.document"
-            if not (fname.endswith((".pdf", ".docx", ".doc")) or is_gdoc):
+            if not (fname.endswith(SUPPORTED_RESUME_EXTENSIONS) or is_gdoc):
                 continue
 
             hierarchy = gdrive.resolve_file_hierarchy(file_meta, root_folder_id=root_folder_id)
@@ -1044,10 +1128,11 @@ class IngestionService:
                     page_token=page_token,
                     root_folder_id=root_folder_id,
                 )
-                new_token = out.get("new_start_page_token")
-                if new_token:
-                    self._save_drive_page_token(new_token)
                 stats = out.get("stats") or {}
+                new_token = out.get("new_start_page_token")
+                # Only advance page_token when all changed files succeeded so failed items are retried
+                if new_token and not stats.get("errors"):
+                    self._save_drive_page_token(new_token)
                 stats["sync_mode"] = "delta"
                 return stats
             except Exception as e:
