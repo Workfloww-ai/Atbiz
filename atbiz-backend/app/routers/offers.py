@@ -1543,6 +1543,55 @@ def _merge_offer_meta_into_breakup(
     return sb
 
 
+def _validate_offer_attendance_site(
+    supabase: Any,
+    tenant_id: str,
+    client_id: Optional[str],
+    state_site_id: Optional[str],
+    attendance_site_id: str,
+) -> Dict[str, Any]:
+    """Ensure the selected attendance site belongs to the tenant, client, and state."""
+    q = (
+        supabase.table("attendance_sites")
+        .select("id, address, name, state_site_id")
+        .eq("tenant_id", tenant_id)
+        .eq("id", attendance_site_id)
+    )
+    if client_id:
+        q = q.eq("client_id", client_id)
+    if state_site_id:
+        q = q.eq("state_site_id", state_site_id)
+    as_res = q.execute()
+    if not as_res.data:
+        raise HTTPException(
+            status_code=404,
+            detail="Selected attendance site not found for this client and state.",
+        )
+    return as_res.data[0]
+
+
+def _validate_offer_position(
+    supabase: Any,
+    tenant_id: str,
+    client_id: Optional[str],
+    position_id: str,
+) -> None:
+    """Ensure the selected position belongs to the tenant (and client if client-scoped)."""
+    pos_res = (
+        supabase.table("positions")
+        .select("id, client_id")
+        .eq("tenant_id", tenant_id)
+        .eq("id", position_id)
+        .limit(1)
+        .execute()
+    )
+    if not pos_res.data:
+        raise HTTPException(status_code=404, detail="Selected position not found for this tenant.")
+    pos_client_id = pos_res.data[0].get("client_id")
+    if pos_client_id and client_id and pos_client_id != client_id:
+        raise HTTPException(status_code=403, detail="Selected position does not belong to this client.")
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_offer(
     req: OfferCreateRequest,
@@ -1580,6 +1629,12 @@ def create_offer(
     client_id = req.client_id or app_row["client_id"]
     site_id = req.site_id or app_row["site_id"]
 
+    if not client_id or not site_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Candidate application is missing a client or site assignment. Please assign a client and site before creating an offer.",
+        )
+
     if not user.is_admin and not user.can_access_client(client_id):
         raise HTTPException(status_code=403, detail="Access denied for this client.")
 
@@ -1593,17 +1648,10 @@ def create_offer(
     resolved_site_address = req.site_address
     resolved_address_snapshot = req.address_snapshot
     if req.attendance_site_id:
-        as_res = (
-            supabase.table("attendance_sites")
-            .select("id, address, name")
-            .eq("tenant_id", t_id)
-            .eq("client_id", client_id)
-            .eq("id", req.attendance_site_id)
-            .execute()
+        site_row = _validate_offer_attendance_site(
+            supabase, t_id, client_id, site_id, req.attendance_site_id
         )
-        if not as_res.data:
-            raise HTTPException(status_code=404, detail="Selected attendance site not found for this client.")
-        resolved_address_snapshot = resolved_address_snapshot or as_res.data[0].get("address")
+        resolved_address_snapshot = resolved_address_snapshot or site_row.get("address")
         if not resolved_site_address:
             resolved_site_address = resolved_address_snapshot
 
@@ -1616,7 +1664,9 @@ def create_offer(
     )
 
     resolved_position_id = req.position_id
-    if not resolved_position_id and req.designation:
+    if resolved_position_id:
+        _validate_offer_position(supabase, t_id, client_id, resolved_position_id)
+    elif req.designation:
         from app.services.shift_rules_service import find_or_create_position_for_designation
         resolved_position_id = find_or_create_position_for_designation(
             supabase, t_id, client_id, req.designation
@@ -1654,7 +1704,10 @@ def create_offer(
                 fallback_payload["salary_breakup"] = sb
             offer_res = supabase.table("offers").insert(fallback_payload).execute()
         else:
-            raise
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to create offer record: {ins_err}",
+            )
     offer = (offer_res.data or [{}])[0]
 
     offer_site_addr = merged_breakup.get("_site_address")
@@ -1674,8 +1727,16 @@ def create_offer(
 
     document_meta = None
     if req.generate_pdf:
-        pdf_result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
-        document_meta = pdf_result["document"]
+        try:
+            pdf_result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
+            document_meta = pdf_result["document"]
+        except HTTPException:
+            raise
+        except Exception as pdf_err:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Offer drafted, but failed to generate PDF: {pdf_err}",
+            )
 
     return {
         "status": "success",
@@ -1859,19 +1920,17 @@ def update_offer(
     if req.valid_until is not None:
         updates["valid_until"] = _normalize_timestamptz(req.valid_until, "valid_until")
     if req.attendance_site_id is not None:
-        as_res = (
-            supabase.table("attendance_sites")
-            .select("id, address")
-            .eq("tenant_id", t_id)
-            .eq("client_id", offer.get("client_id"))
-            .eq("id", req.attendance_site_id)
-            .execute()
+        site_row = _validate_offer_attendance_site(
+            supabase,
+            t_id,
+            offer.get("client_id"),
+            offer.get("site_id"),
+            req.attendance_site_id,
         )
-        if not as_res.data:
-            raise HTTPException(status_code=404, detail="Selected attendance site not found.")
         updates["attendance_site_id"] = req.attendance_site_id
-        updates["address_snapshot"] = req.address_snapshot or as_res.data[0].get("address")
+        updates["address_snapshot"] = req.address_snapshot or site_row.get("address")
     if req.position_id is not None:
+        _validate_offer_position(supabase, t_id, offer.get("client_id"), req.position_id)
         updates["position_id"] = req.position_id
 
     try:

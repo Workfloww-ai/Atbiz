@@ -187,7 +187,20 @@ def list_attendance_sites(
         raw_sites = query.execute().data or []
     except Exception:
         raw_sites = []
-    accessible = [s for s in raw_sites if can_access_attendance_site(user, s)]
+    has_offer_access = (
+        user.can_access_module("offers")
+        or user.has_permission("offers:view")
+        or user.has_permission("offers:create")
+    )
+    unscoped_offer_user = (
+        has_offer_access
+        and not user.assigned_client_ids
+        and not user.assigned_site_ids
+    )
+    accessible = [
+        s for s in raw_sites
+        if unscoped_offer_user or can_access_attendance_site(user, s)
+    ]
 
     search_q = (search or "").strip().lower()
     if search_q:
@@ -263,11 +276,6 @@ def create_attendance_site(
 
     if target_status == "ACTIVE":
         _require_site_admin(user)
-        if payload.lat is None or payload.lng is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Latitude and longitude are required to create an ACTIVE site.",
-            )
 
     cl_res = (
         supabase.table("clients")
@@ -313,11 +321,13 @@ def create_attendance_site(
         )
 
     existing_codes = {s["code"] for s in existing_sites}
-    site_code = (payload.code or "").strip().upper() or generate_site_code(
-        client_row.get("code"), payload.name, existing_codes
-    )
-    if site_code in existing_codes:
-        raise HTTPException(status_code=400, detail=f"Site code '{site_code}' already exists for this client.")
+    explicit_code = (payload.code or "").strip().upper()
+    if explicit_code:
+        if explicit_code in existing_codes:
+            raise HTTPException(status_code=400, detail=f"Site code '{explicit_code}' already exists for this client.")
+        site_code = explicit_code
+    else:
+        site_code = generate_site_code(client_row.get("code"), payload.name, existing_codes)
 
     insert_data = {
         "tenant_id": t_id,
@@ -408,15 +418,6 @@ def update_attendance_site(
         st = payload.status.upper()
         if st not in VALID_SITE_STATUSES:
             raise HTTPException(status_code=400, detail="Invalid status.")
-        if st == "ACTIVE":
-            eff_lat = updates.get("lat", existing.get("lat"))
-            eff_lng = updates.get("lng", existing.get("lng"))
-            eff_radius = updates.get("radius_m", existing.get("radius_m"))
-            if eff_lat is None or eff_lng is None or not eff_radius:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Cannot activate site without latitude, longitude, and radius_m.",
-                )
         updates["status"] = st
 
     res = (
