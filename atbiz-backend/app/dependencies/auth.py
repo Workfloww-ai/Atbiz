@@ -501,7 +501,7 @@ async def get_current_user(
             must_change_password=False,
             assigned_client_ids=[],
             assigned_site_ids=[],
-            assigned_modules=["resume_desk", "pipeline", "attendance", "onboarding", "employees", "mis"]
+            assigned_modules=["resume_desk", "pipeline", "employees", "sites", "attendance", "onboarding", "mis"]
         )
 
     raise HTTPException(
