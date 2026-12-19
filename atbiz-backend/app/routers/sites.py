@@ -30,7 +30,13 @@ def _require_site_admin(user: AuthUser) -> None:
 
 
 def _require_site_creator(user: AuthUser) -> None:
-    if user.is_admin or user.can_access_module("offers") or user.can_access_module("attendance"):
+    if (
+        user.is_admin
+        or user.can_access_module("sites")
+        or user.has_permission("sites:create")
+        or user.can_access_module("offers")
+        or user.can_access_module("attendance")
+    ):
         return
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,

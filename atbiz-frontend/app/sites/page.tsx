@@ -154,7 +154,7 @@ export default function SiteMasterPage() {
   useEffect(() => {
     if (!authLoading && !user) {
       router.replace("/login");
-    } else if (!authLoading && user && !isAdmin && !canAccessModule("attendance")) {
+    } else if (!authLoading && user && !isAdmin && !canAccessModule("sites")) {
       router.replace("/resume-desk");
     }
   }, [authLoading, user, isAdmin, canAccessModule, router]);
