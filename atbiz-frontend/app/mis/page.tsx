@@ -46,6 +46,8 @@ interface MisOnboardedRow {
   phone: string;
   client_name: string;
   site_name: string;
+  state_name?: string;
+  site_address?: string;
   designation: string;
   date_of_joining: string;
   status: string;
@@ -58,6 +60,8 @@ interface MisExitedRow {
   phone: string;
   client_name: string;
   site_name: string;
+  state_name?: string;
+  site_address?: string;
   designation: string;
   date_of_joining?: string | null;
   exit_date: string;
@@ -101,6 +105,55 @@ interface MisMonthlyResponse {
   };
 }
 
+interface HeadcountGapPosition {
+  position_id: string;
+  position_code: string;
+  position_name: string;
+  required: number;
+  actual: number;
+  gap: number;
+}
+
+interface HeadcountGapSite {
+  attendance_site_id: string;
+  site_code: string;
+  site_name: string;
+  site_address?: string;
+  site_status: string;
+  required: number;
+  actual: number;
+  gap: number;
+  positions: HeadcountGapPosition[];
+}
+
+interface HeadcountGapState {
+  state_site_id: string;
+  state_name: string;
+  client_id: string;
+  client_name: string;
+  total_sites: number;
+  required: number;
+  actual: number;
+  gap: number;
+  positions: HeadcountGapPosition[];
+  sites: HeadcountGapSite[];
+}
+
+interface HeadcountGapResponse {
+  summary: {
+    total_states: number;
+    total_sites: number;
+    total_required: number;
+    total_actual: number;
+    total_gap: number;
+    unmapped_actual: number;
+  };
+  states: HeadcountGapState[];
+  by_position: HeadcountGapPosition[];
+  positions?: Array<{ id: string; name: string }>;
+  sites?: Array<{ id: string; name: string; state_site_id?: string }>;
+}
+
 type MisTab = "summary" | "sites" | "onboarded" | "exits";
 
 export default function MisPage() {
@@ -118,9 +171,12 @@ export default function MisPage() {
   const [month, setMonth] = useState("");
   const [clientFilter, setClientFilter] = useState("");
   const [siteFilter, setSiteFilter] = useState("");
+  const [attendanceSiteFilter, setAttendanceSiteFilter] = useState("");
+  const [positionFilter, setPositionFilter] = useState("");
   const [activeTab, setActiveTab] = useState<MisTab>("summary");
 
   const [report, setReport] = useState<MisMonthlyResponse | null>(null);
+  const [gapReport, setGapReport] = useState<HeadcountGapResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -167,13 +223,26 @@ export default function MisPage() {
         return;
       }
       setReport(data);
+
+      const gapParams = new URLSearchParams();
+      if (clientFilter) gapParams.set("client_id", clientFilter);
+      if (siteFilter) gapParams.set("state_site_id", siteFilter);
+      if (attendanceSiteFilter) gapParams.set("attendance_site_id", attendanceSiteFilter);
+      if (positionFilter) gapParams.set("position_name", positionFilter);
+      const gapRes = await fetch(`/api/mis/headcount-gap?${gapParams.toString()}`, {
+        headers: authHeaders(),
+      });
+      if (gapRes.ok) {
+        const gapData = await gapRes.json().catch(() => null);
+        if (gapData) setGapReport(gapData);
+      }
     } catch (e) {
       console.error("Failed to fetch MIS report:", e);
       setError("Network error while loading MIS report.");
     } finally {
       setLoading(false);
     }
-  }, [session?.access_token, hasAccess, month, clientFilter, siteFilter, profile?.tenant_id, authHeaders]);
+  }, [session?.access_token, hasAccess, month, clientFilter, siteFilter, attendanceSiteFilter, positionFilter, profile?.tenant_id, authHeaders]);
 
   useEffect(() => {
     if (user && session?.access_token && hasAccess) {
@@ -192,15 +261,28 @@ export default function MisPage() {
     setExporting(true);
     setError(null);
     try {
-      const params = new URLSearchParams({
-        month,
-        section: activeTab,
-      });
-      if (clientFilter) params.set("client_id", clientFilter);
-      if (siteFilter) params.set("site_id", siteFilter);
-      if (profile?.tenant_id) params.set("tenant_id", profile.tenant_id);
+      let exportUrl = "";
+      let downloadName = `mis_${activeTab}_${month}.csv`;
+      if (activeTab === "sites") {
+        const gapParams = new URLSearchParams();
+        if (clientFilter) gapParams.set("client_id", clientFilter);
+        if (siteFilter) gapParams.set("state_site_id", siteFilter);
+        if (attendanceSiteFilter) gapParams.set("attendance_site_id", attendanceSiteFilter);
+        if (positionFilter) gapParams.set("position_name", positionFilter);
+        exportUrl = `/api/mis/headcount-gap/export?${gapParams.toString()}`;
+        downloadName = "mis_site_wise_headcount_gap.csv";
+      } else {
+        const params = new URLSearchParams({
+          month,
+          section: activeTab,
+        });
+        if (clientFilter) params.set("client_id", clientFilter);
+        if (siteFilter) params.set("site_id", siteFilter);
+        if (profile?.tenant_id) params.set("tenant_id", profile.tenant_id);
+        exportUrl = `/api/mis/monthly/export?${params.toString()}`;
+      }
 
-      const res = await fetch(`/api/mis/monthly/export?${params.toString()}`, {
+      const res = await fetch(exportUrl, {
         headers: authHeaders(),
       });
       if (!res.ok) {
@@ -212,7 +294,7 @@ export default function MisPage() {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `mis_${activeTab}_${month}.csv`;
+      a.download = downloadName;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -291,6 +373,7 @@ export default function MisPage() {
               onChange={(e) => {
                 setClientFilter(e.target.value);
                 setSiteFilter("");
+                setAttendanceSiteFilter("");
               }}
               className="px-2.5 py-1.5 max-w-[150px] bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none truncate"
             >
@@ -304,13 +387,42 @@ export default function MisPage() {
 
             <select
               value={siteFilter}
-              onChange={(e) => setSiteFilter(e.target.value)}
+              onChange={(e) => {
+                setSiteFilter(e.target.value);
+                setAttendanceSiteFilter("");
+              }}
               className="px-2.5 py-1.5 max-w-[150px] bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none truncate"
             >
-              <option value="">All Sites</option>
+              <option value="">All States</option>
               {filteredSites.map((site) => (
                 <option key={site.id} value={site.id}>
                   {site.site_name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={attendanceSiteFilter}
+              onChange={(e) => setAttendanceSiteFilter(e.target.value)}
+              className="px-2.5 py-1.5 max-w-[150px] bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none truncate"
+            >
+              <option value="">All Sites</option>
+              {(gapReport?.sites || []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={positionFilter}
+              onChange={(e) => setPositionFilter(e.target.value)}
+              className="px-2.5 py-1.5 max-w-[150px] bg-white border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none truncate"
+            >
+              <option value="">All Positions</option>
+              {(gapReport?.positions || []).map((pos) => (
+                <option key={pos.id} value={pos.id}>
+                  {pos.name}
                 </option>
               ))}
             </select>
@@ -501,7 +613,7 @@ export default function MisPage() {
             {(
               [
                 { id: "summary", label: `Client-wise (${report?.by_client.length ?? 0})` },
-                { id: "sites", label: `Site-wise (${report?.by_site.length ?? 0})` },
+                { id: "sites", label: `Site-wise (${gapReport?.summary.total_sites ?? 0})` },
                 { id: "onboarded", label: `Joined (${report?.onboarded_employees.length ?? 0})` },
                 { id: "exits", label: `Left (${report?.exited_employees.length ?? 0})` },
               ] as Array<{ id: MisTab; label: string }>
@@ -522,12 +634,11 @@ export default function MisPage() {
           </div>
 
           <div className="overflow-x-auto">
-            {(activeTab === "summary" || activeTab === "sites") && (
+            {activeTab === "summary" && (
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
                     <th className="py-2.5 px-4 font-semibold">Client</th>
-                    {activeTab === "sites" && <th className="py-2.5 px-4 font-semibold">Site</th>}
                     <th
                       className="py-2.5 px-3 font-semibold text-right"
                       title="Applications received in the selected month"
@@ -573,13 +684,10 @@ export default function MisPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {(activeTab === "summary" ? report?.by_client : report?.by_site)?.length ? (
-                    (activeTab === "summary" ? report!.by_client : report!.by_site).map((row, idx) => (
+                  {report?.by_client?.length ? (
+                    report.by_client.map((row, idx) => (
                       <tr key={`${row.client_id || "none"}-${row.site_id || idx}`} className="hover:bg-slate-50/70">
                         <td className="py-2.5 px-4 font-medium text-slate-900">{row.client_name}</td>
-                        {activeTab === "sites" && (
-                          <td className="py-2.5 px-4 text-slate-700">{row.site_name}</td>
-                        )}
                         <td className="py-2.5 px-3 text-right text-slate-700">{row.candidates_received}</td>
                         <td className="py-2.5 px-3 text-right text-slate-700">{row.offers_sent}</td>
                         <td className="py-2.5 px-3 text-right text-slate-700">{row.offers_accepted}</td>
@@ -598,7 +706,7 @@ export default function MisPage() {
                   ) : (
                     <tr>
                       <td
-                        colSpan={activeTab === "sites" ? 9 : 8}
+                        colSpan={8}
                         className="py-8 text-center text-slate-400"
                       >
                         {loading ? "Loading report..." : "No data for this month and filter."}
@@ -610,7 +718,6 @@ export default function MisPage() {
                   <tfoot>
                     <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-bold text-slate-900">
                       <td className="py-3 px-4">Total (AT BiZ — {report?.month})</td>
-                      {activeTab === "sites" && <td className="py-3 px-4 text-slate-600">All Sites</td>}
                       <td className="py-3 px-3 text-right">{s.candidates_received}</td>
                       <td className="py-3 px-3 text-right">{s.offers_sent}</td>
                       <td className="py-3 px-3 text-right">{s.offers_accepted}</td>
@@ -627,11 +734,12 @@ export default function MisPage() {
             {activeTab === "onboarded" && (
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
                     <th className="py-2.5 px-4 font-semibold">Emp Code</th>
                     <th className="py-2.5 px-4 font-semibold">Name</th>
                     <th className="py-2.5 px-4 font-semibold">Client</th>
-                    <th className="py-2.5 px-4 font-semibold">Site</th>
+                    <th className="py-2.5 px-4 font-semibold">State</th>
+                    <th className="py-2.5 px-4 font-semibold">Site &amp; Address</th>
                     <th className="py-2.5 px-4 font-semibold">Designation</th>
                     <th className="py-2.5 px-4 font-semibold">Joining Date</th>
                     <th className="py-2.5 px-4 font-semibold">Status</th>
@@ -644,8 +752,9 @@ export default function MisPage() {
                         <td className="py-2.5 px-4 font-mono text-slate-800">{emp.employee_code}</td>
                         <td className="py-2.5 px-4 font-medium text-slate-900">{emp.full_name}</td>
                         <td className="py-2.5 px-4 text-slate-700">{emp.client_name}</td>
-                        <td className="py-2.5 px-4 text-slate-700">{emp.site_name}</td>
-                        <td className="py-2.5 px-4 text-slate-600">{emp.designation}</td>
+                        <td className="py-2.5 px-4 text-slate-700">{emp.state_name || emp.site_name}</td>
+                        <td className="py-2.5 px-4 text-slate-700">{emp.site_address || emp.site_name}</td>
+                        <td className="py-2.5 px-4 text-slate-700">{emp.designation}</td>
                         <td className="py-2.5 px-4 text-slate-700">{emp.date_of_joining}</td>
                         <td className="py-2.5 px-4">
                           <span className="inline-flex px-2 py-0.5 text-[11px] font-medium rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -656,7 +765,7 @@ export default function MisPage() {
                     ))
                   ) : (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                      <td colSpan={8} className="py-8 text-center text-slate-400">
                         {loading ? "Loading..." : "No employees onboarded in this month."}
                       </td>
                     </tr>
@@ -665,14 +774,202 @@ export default function MisPage() {
               </table>
             )}
 
+            {activeTab === "sites" && (
+              <div>
+                {gapReport && (
+                  <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 space-y-2.5 text-xs text-slate-700">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-4">
+                        <span className="text-slate-700">
+                          States: <strong className="text-slate-900">{gapReport.summary.total_states}</strong>
+                        </span>
+                        <span className="text-slate-700">
+                          Sites: <strong className="text-slate-900">{gapReport.summary.total_sites}</strong>
+                        </span>
+                        <span className="text-slate-700">
+                          Required: <strong className="text-slate-900">{gapReport.summary.total_required}</strong>
+                        </span>
+                        <span className="text-slate-700">
+                          Actual: <strong className="text-emerald-700">{gapReport.summary.total_actual}</strong>
+                        </span>
+                        <span className="text-slate-700">
+                          Total Gap:{" "}
+                          <strong
+                            className={
+                              gapReport.summary.total_gap > 0
+                                ? "text-rose-700"
+                                : gapReport.summary.total_gap < 0
+                                ? "text-blue-700"
+                                : "text-emerald-700"
+                            }
+                          >
+                            {gapReport.summary.total_gap > 0
+                              ? `+${gapReport.summary.total_gap}`
+                              : gapReport.summary.total_gap}
+                          </strong>
+                        </span>
+                      </div>
+                      {gapReport.summary.unmapped_actual > 0 && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                          {gapReport.summary.unmapped_actual} active employee(s) without site/position mapping
+                        </span>
+                      )}
+                    </div>
+
+                    {gapReport.by_position.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200/70">
+                        <span className="font-semibold text-slate-700 mr-1">Positions:</span>
+                        {gapReport.by_position.map((pos) => (
+                          <span
+                            key={pos.position_id}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-slate-200 text-slate-800 shadow-2xs"
+                          >
+                            <span className="font-semibold text-slate-900">{pos.position_name}</span>
+                            <span className="text-slate-500">Req {pos.required}</span>
+                            <span className="text-emerald-700 font-semibold">Act {pos.actual}</span>
+                            <span
+                              className={`font-semibold ${
+                                pos.gap > 0
+                                  ? "text-rose-700"
+                                  : pos.gap < 0
+                                  ? "text-blue-700"
+                                  : "text-emerald-700"
+                              }`}
+                            >
+                              Gap {pos.gap > 0 ? `+${pos.gap}` : pos.gap}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                      <th className="py-2.5 px-4 font-semibold">Client</th>
+                      <th className="py-2.5 px-4 font-semibold">State</th>
+                      <th className="py-2.5 px-4 font-semibold">Site &amp; Address</th>
+                      <th className="py-2.5 px-4 font-semibold">Positions (Req / Act / Gap)</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Required</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Actual</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Gap</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-800">
+                    {gapReport?.states.length ? (
+                      <>
+                        {gapReport.states.flatMap((st) =>
+                          st.sites.map((site) => {
+                            const siteAddr =
+                              site.site_address && site.site_address !== site.site_name
+                                ? `${site.site_name} — ${site.site_address}`
+                                : site.site_address || site.site_name;
+                            return (
+                              <tr
+                                key={`${st.state_site_id}-${site.attendance_site_id}`}
+                                className="hover:bg-slate-50/70 align-top"
+                              >
+                                <td className="py-2.5 px-4 font-medium text-slate-900">{st.client_name}</td>
+                                <td className="py-2.5 px-4 text-slate-800 font-medium">{st.state_name}</td>
+                                <td className="py-2.5 px-4 text-slate-800">{siteAddr}</td>
+                                <td className="py-2.5 px-4">
+                                  {site.positions.length ? (
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {site.positions.map((pos) => (
+                                        <span
+                                          key={`${site.attendance_site_id}-${pos.position_id}`}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 text-[11px]"
+                                        >
+                                          <span className="font-medium text-slate-900">{pos.position_name}:</span>
+                                          <span className="text-slate-600">{pos.required}</span>
+                                          <span className="text-slate-400">/</span>
+                                          <span className="text-emerald-700 font-semibold">{pos.actual}</span>
+                                          {pos.gap !== 0 && (
+                                            <span
+                                              className={`ml-0.5 font-semibold ${
+                                                pos.gap > 0 ? "text-rose-700" : "text-blue-700"
+                                              }`}
+                                            >
+                                              ({pos.gap > 0 ? `+${pos.gap}` : pos.gap})
+                                            </span>
+                                          )}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-500">—</span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-4 text-right text-slate-900 font-medium">{site.required}</td>
+                                <td className="py-2.5 px-4 text-right text-emerald-700 font-semibold">
+                                  {site.actual}
+                                </td>
+                                <td className="py-2.5 px-4 text-right font-semibold">
+                                  <span
+                                    className={
+                                      site.gap > 0
+                                        ? "text-rose-700"
+                                        : site.gap < 0
+                                        ? "text-blue-700"
+                                        : "text-emerald-700"
+                                    }
+                                  >
+                                    {site.gap > 0 ? `+${site.gap}` : site.gap}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                        <tr className="bg-slate-100/90 font-bold text-slate-900 border-t-2 border-slate-300">
+                          <td className="py-3 px-4">Total</td>
+                          <td className="py-3 px-4 text-slate-700">{gapReport.summary.total_states} State(s)</td>
+                          <td className="py-3 px-4 text-slate-700">{gapReport.summary.total_sites} Site(s)</td>
+                          <td className="py-3 px-4 text-slate-700">
+                            {positionFilter ? positionFilter : "All Positions"}
+                          </td>
+                          <td className="py-3 px-4 text-right text-slate-900">{gapReport.summary.total_required}</td>
+                          <td className="py-3 px-4 text-right text-emerald-700">{gapReport.summary.total_actual}</td>
+                          <td className="py-3 px-4 text-right">
+                            <span
+                              className={
+                                gapReport.summary.total_gap > 0
+                                  ? "text-rose-700"
+                                  : gapReport.summary.total_gap < 0
+                                  ? "text-blue-700"
+                                  : "text-emerald-700"
+                              }
+                            >
+                              {gapReport.summary.total_gap > 0
+                                ? `+${gapReport.summary.total_gap}`
+                                : gapReport.summary.total_gap}
+                            </span>
+                          </td>
+                        </tr>
+                      </>
+                    ) : (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-slate-500">
+                          {loading ? "Loading..." : "No site headcount data found."}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
             {activeTab === "exits" && (
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
                     <th className="py-2.5 px-4 font-semibold">Emp Code</th>
                     <th className="py-2.5 px-4 font-semibold">Name</th>
                     <th className="py-2.5 px-4 font-semibold">Client</th>
-                    <th className="py-2.5 px-4 font-semibold">Site</th>
+                    <th className="py-2.5 px-4 font-semibold">State</th>
+                    <th className="py-2.5 px-4 font-semibold">Site &amp; Address</th>
                     <th className="py-2.5 px-4 font-semibold">Exit Date</th>
                     <th className="py-2.5 px-4 font-semibold">Type</th>
                     <th className="py-2.5 px-4 font-semibold">Reason</th>
@@ -685,7 +982,8 @@ export default function MisPage() {
                         <td className="py-2.5 px-4 font-mono text-slate-800">{emp.employee_code}</td>
                         <td className="py-2.5 px-4 font-medium text-slate-900">{emp.full_name}</td>
                         <td className="py-2.5 px-4 text-slate-700">{emp.client_name}</td>
-                        <td className="py-2.5 px-4 text-slate-700">{emp.site_name}</td>
+                        <td className="py-2.5 px-4 text-slate-700">{emp.state_name || emp.site_name}</td>
+                        <td className="py-2.5 px-4 text-slate-700">{emp.site_address || emp.site_name}</td>
                         <td className="py-2.5 px-4 text-slate-700">{emp.exit_date}</td>
                         <td className="py-2.5 px-4">
                           <span className="inline-flex px-2 py-0.5 text-[11px] font-medium rounded-full bg-rose-50 text-rose-700 border border-rose-200">
@@ -697,7 +995,7 @@ export default function MisPage() {
                     ))
                   ) : (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                      <td colSpan={8} className="py-8 text-center text-slate-400">
                         {loading ? "Loading..." : "No exits recorded in this month."}
                       </td>
                     </tr>

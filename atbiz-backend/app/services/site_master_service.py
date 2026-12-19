@@ -81,7 +81,10 @@ def can_access_attendance_site(user: AuthUser, site_row: Dict[str, Any]) -> bool
     if c_id and c_id in user.assigned_client_ids:
         return True
     s_id = site_row.get("id")
+    st_id = site_row.get("state_site_id")
     if s_id and s_id in user.assigned_site_ids:
+        return True
+    if st_id and st_id in user.assigned_site_ids:
         return True
     return False
 

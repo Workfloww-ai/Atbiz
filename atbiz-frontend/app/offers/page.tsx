@@ -34,6 +34,16 @@ import {
   X,
 } from "lucide-react";
 
+async function parseJsonSafe(res: Response): Promise<any> {
+  const rawText = await res.text();
+  if (!rawText) return {};
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    return { detail: rawText || `Server error (${res.status} ${res.statusText})` };
+  }
+}
+
 interface PdfLayoutConfig {
   page_size: "A4" | "LETTER";
   font_family: "Helvetica" | "Times-Roman" | "Courier";
@@ -694,12 +704,19 @@ export default function OffersPage() {
     }
 
     const clientId = selectedCandidateObj.locations_present?.[0]?.client_id;
-    if (clientId && session?.access_token) {
-      fetch(`/api/sites?client_id=${encodeURIComponent(clientId)}`, { headers: authHeaders() })
+    const stateSiteId = selectedCandidateObj.locations_present?.[0]?.site_id;
+    if (session?.access_token) {
+      const siteParams = new URLSearchParams();
+      if (clientId) siteParams.set("client_id", clientId);
+      if (stateSiteId) siteParams.set("state_site_id", stateSiteId);
+      fetch(`/api/sites?${siteParams.toString()}`, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : { sites: [] }))
         .then((d) => setAttendanceSitesList(d.sites || []))
         .catch(() => setAttendanceSitesList([]));
-      fetch(`/api/sites/positions?client_id=${encodeURIComponent(clientId)}`, { headers: authHeaders() })
+      const posUrl = clientId
+        ? `/api/sites/positions?client_id=${encodeURIComponent(clientId)}`
+        : "/api/sites/positions";
+      fetch(posUrl, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : { positions: [] }))
         .then((d) => setPositionsList(d.positions || []))
         .catch(() => setPositionsList([]));
@@ -861,9 +878,9 @@ export default function OffersPage() {
           generate_pdf: formGeneratePdf,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        setCreateError(data.detail || "Failed to create offer.");
+        setCreateError(data.detail || `Failed to create offer (${res.status}).`);
         setCreatingOffer(false);
         return;
       }
@@ -898,9 +915,9 @@ export default function OffersPage() {
         method: "POST",
         headers: authHeaders(),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        setBannerError(data.detail || "Failed to generate PDF.");
+        setBannerError(data.detail || `Failed to generate PDF (${res.status}).`);
         return;
       }
       setBannerSuccess("Offer letter PDF generated and stored.");
@@ -2092,8 +2109,11 @@ export default function OffersPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Salutation</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Salutation <span className="text-rose-600">*</span>
+                  </label>
                   <select
+                    required
                     value={formSalutation}
                     onChange={(e) => setFormSalutation(e.target.value as "Mr./Ms." | "Mr." | "Ms.")}
                     className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg"
@@ -2160,9 +2180,10 @@ export default function OffersPage() {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Employee Address
+                    Employee Address <span className="text-rose-600">*</span>
                   </label>
                   <textarea
+                    required
                     rows={2}
                     value={formCandidateAddress}
                     onChange={(e) => setFormCandidateAddress(e.target.value)}
@@ -2172,9 +2193,10 @@ export default function OffersPage() {
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Location (City, State)
+                    Location (City, State) <span className="text-rose-600">*</span>
                   </label>
                   <input
+                    required
                     type="text"
                     value={formCandidateLocation}
                     onChange={(e) => setFormCandidateLocation(e.target.value)}
@@ -2184,51 +2206,38 @@ export default function OffersPage() {
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Site / Office Address (Place of Work)
+                    Site / Office Address (Place of Work) <span className="text-rose-600">*</span>
                   </label>
-                  <textarea
-                    rows={2}
-                    value={formSiteAddress}
-                    onChange={(e) => setFormSiteAddress(e.target.value)}
-                    placeholder="e.g. 3rd Floor, Rolex Square, Gwalior / Client Site Address"
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
-                  />
-                  {attendanceSitesList.length > 0 && (() => {
-                    const q = formSiteAddress.trim().toLowerCase();
-                    const suggestions = q
-                      ? attendanceSitesList.filter(
-                          (s) =>
-                            s.address.toLowerCase().includes(q) ||
-                            s.name.toLowerCase().includes(q)
-                        )
-                      : attendanceSitesList;
-                    if (suggestions.length === 0) return null;
-                    return (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-slate-500">Suggested addresses:</span>
-                        {suggestions.slice(0, 6).map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onClick={() => {
-                              setFormSiteAddress(s.address);
-                              setSelectedAttendanceSiteId(s.id);
-                            }}
-                            className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] truncate max-w-[280px] cursor-pointer"
-                            title={s.address}
-                          >
-                            {s.address}
-                          </button>
-                        ))}
-                      </div>
-                    );
-                  })()}
+                  <select
+                    required
+                    value={selectedAttendanceSiteId}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setSelectedAttendanceSiteId(id);
+                      const picked = attendanceSitesList.find((s) => s.id === id);
+                      setFormSiteAddress(picked ? picked.address || picked.name : "");
+                    }}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs bg-white text-slate-800"
+                  >
+                    <option value="">
+                      {attendanceSitesList.length > 0
+                        ? "Select a Site..."
+                        : "No saved sites found for this Client/State"}
+                    </option>
+                    {attendanceSitesList.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} — {s.address}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Offer Sharing Date</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Offer Sharing Date <span className="text-rose-600">*</span>
+                  </label>
                   <input
                     type="date"
                     required
@@ -2238,7 +2247,9 @@ export default function OffersPage() {
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Date of Joining</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Date of Joining <span className="text-rose-600">*</span>
+                  </label>
                   <input
                     type="date"
                     required
@@ -2248,7 +2259,9 @@ export default function OffersPage() {
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Valid Until</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Valid Until <span className="text-rose-600">*</span>
+                  </label>
                   <input
                     type="date"
                     required

@@ -375,16 +375,60 @@ class IngestionService:
                 }
 
             # If folder path is identical and file hash is identical, skip immediately
+            # UNLESS the existing candidate still has a missing/placeholder phone (+91-0000000000).
             existing_hash = (
                 existing_cf.get("file_hash")
                 if existing_cf
                 else (existing_cand.get("extracted_attributes") or {}).get("file_hash")
             )
+            needs_reparse = False
             if not existing_hash or existing_hash == file_hash:
+                try:
+                    cand_check = self.supabase.table("candidates")\
+                        .select("id, phone, email, first_name, last_name, location")\
+                        .eq("id", candidate_id)\
+                        .limit(1)\
+                        .execute()
+                    if cand_check.data:
+                        c_row = cand_check.data[0]
+                        if (c_row.get("phone") or "").strip() in ("", "+91-0000000000"):
+                            needs_reparse = True
+                except Exception:
+                    pass
+
+                if not needs_reparse:
+                    return {
+                        "status": "skipped",
+                        "flag": "already_present",
+                        "message": "Already ingested (unchanged in Drive)",
+                        "candidate_id": candidate_id
+                    }
+
+            if needs_reparse:
+                parsed_re = ResumeParser.parse(
+                    file_bytes=file_bytes,
+                    file_name=file_data["file_name"],
+                    fallback_site=file_data["site_name"]
+                )
+                re_updates: Dict[str, Any] = {}
+                if parsed_re.phone and parsed_re.phone != "+91-0000000000":
+                    re_updates["phone"] = parsed_re.phone
+                if parsed_re.email:
+                    re_updates["email"] = parsed_re.email
+                if parsed_re.first_name and parsed_re.first_name != "Candidate":
+                    re_updates["first_name"] = parsed_re.first_name
+                    re_updates["last_name"] = parsed_re.last_name
+                if parsed_re.location:
+                    re_updates["location"] = parsed_re.location
+                if parsed_re.raw_text:
+                    re_updates["raw_resume_text"] = parsed_re.raw_text[:5000]
+                if re_updates:
+                    re_updates["updated_at"] = datetime.utcnow().isoformat()
+                    self.supabase.table("candidates").update(re_updates).eq("id", candidate_id).execute()
                 return {
-                    "status": "skipped",
-                    "flag": "already_present",
-                    "message": "Already ingested (unchanged in Drive)",
+                    "status": "success" if re_updates.get("phone") else "skipped",
+                    "flag": "reparsed_placeholder" if re_updates.get("phone") else "already_present",
+                    "message": "Re-parsed previously unextracted contact details." if re_updates.get("phone") else "Already ingested (unchanged in Drive)",
                     "candidate_id": candidate_id
                 }
 

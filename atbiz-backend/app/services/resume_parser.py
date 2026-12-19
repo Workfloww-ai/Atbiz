@@ -330,6 +330,22 @@ class ResumeParser:
             if len(digits) == 10:
                 return '+91' + digits
 
+        # Fourth priority: OCR digit-confusion fallback strictly after an explicit phone label
+        ocr_label = r'\b(?:ph(?:\s*\.?\s*no\.?)?|phone|mob(?:ile)?(?:\s*\.?\s*no\.?)?|cell|contact(?:\s*no\.?)?|tel(?:ephone)?|whatsapp)\b\s*[:\-]?\s*([^\n|]{8,25})'
+        ocr_map = str.maketrans({'O': '0', 'o': '0', 'I': '1', 'l': '1', 'S': '5', 's': '5', 'B': '8', 'Z': '2'})
+        for m in re.finditer(ocr_label, text, re.IGNORECASE):
+            raw_snip = m.group(1)
+            if sum(1 for c in raw_snip if c.isdigit()) < 6:
+                continue
+            fixed = raw_snip.translate(ocr_map)
+            digits = re.sub(r'\D', '', fixed)
+            if len(digits) == 12 and digits.startswith('91'):
+                digits = digits[2:]
+            elif len(digits) == 11 and digits.startswith('0'):
+                digits = digits[1:]
+            if len(digits) == 10 and digits[0] in '6789':
+                return '+91' + digits
+
         return None
 
     @staticmethod

@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 
 from app.config import settings
 from app.database import get_supabase
-from app.dependencies.auth import AuthUser, get_current_user
+from app.dependencies.auth import AuthUser, get_current_user, resolve_tenant_id
 
 router = APIRouter(prefix="/api/mis", tags=["MIS & Reports"])
 
@@ -17,9 +17,17 @@ EXIT_STATUSES = {"terminated", "resigned"}
 
 
 def _resolve_tenant_id(user: AuthUser, tenant_id: Optional[str] = None) -> str:
-    if user.is_developer and tenant_id:
-        return tenant_id
-    return user.tenant_id or tenant_id or settings.DEFAULT_TENANT_ID
+    return resolve_tenant_id(user, tenant_id)
+
+
+def _csv_safe(val: Any) -> Any:
+    """Prevent CSV/Excel formula injection on string cells."""
+    if val is None or isinstance(val, (int, float)):
+        return val
+    s = str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{s}"
+    return s
 
 
 def _require_mis_view(user: AuthUser) -> None:
@@ -104,12 +112,22 @@ def _build_monthly_mis(
 
     sites_res = (
         supabase.table("client_sites")
-        .select("id, client_id, site_name")
+        .select("id, client_id, site_name, state")
         .eq("tenant_id", tenant_id)
         .execute()
     )
     sites_map: Dict[str, Dict[str, Any]] = {
         s["id"]: s for s in (sites_res.data or [])
+    }
+
+    att_sites_res = (
+        supabase.table("attendance_sites")
+        .select("id, name, address, state")
+        .eq("tenant_id", tenant_id)
+        .execute()
+    )
+    att_sites_map: Dict[str, Dict[str, Any]] = {
+        s["id"]: s for s in (att_sites_res.data or [])
     }
 
     # Fetch employees & assignments
@@ -123,7 +141,7 @@ def _build_monthly_mis(
 
     assign_res = (
         supabase.table("employee_assignments")
-        .select("id, employee_id, client_id, site_id, designation, start_date, end_date, status, created_at")
+        .select("id, employee_id, client_id, site_id, attendance_site_id, site_address, designation, start_date, end_date, status, created_at")
         .eq("tenant_id", tenant_id)
         .order("created_at", desc=True)
         .execute()
@@ -352,6 +370,10 @@ def _build_monthly_mis(
         ).strip() or "Unnamed"
         c_name = clients_map.get(c_id, "Unassigned") if c_id else "Unassigned"
         s_name = sites_map.get(s_id, {}).get("site_name", "Unassigned") if s_id else "Unassigned"
+        as_id = primary_assign.get("attendance_site_id")
+        att_row = att_sites_map.get(as_id, {}) if as_id else {}
+        emp_state = att_row.get("state") or (sites_map.get(s_id, {}).get("state") if s_id else None) or s_name
+        emp_site_addr = att_row.get("address") or primary_assign.get("site_address") or s_name
 
         # Joined in month
         if doj and month_start <= doj <= month_end:
@@ -368,6 +390,8 @@ def _build_monthly_mis(
                     "client_name": c_name,
                     "site_id": s_id,
                     "site_name": s_name,
+                    "state_name": emp_state,
+                    "site_address": emp_site_addr,
                     "designation": primary_assign.get("designation") or "Employee",
                     "date_of_joining": doj.isoformat(),
                     "status": emp_status,
@@ -398,6 +422,8 @@ def _build_monthly_mis(
                     "client_name": c_name,
                     "site_id": s_id,
                     "site_name": s_name,
+                    "state_name": emp_state,
+                    "site_address": emp_site_addr,
                     "designation": primary_assign.get("designation") or "Employee",
                     "date_of_joining": doj.isoformat() if doj else None,
                     "exit_date": exit_d.isoformat(),
@@ -661,4 +687,463 @@ def export_monthly_mis_csv(
         iter([buf.getvalue()]),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _build_headcount_gap_mis(
+    supabase: Any,
+    tenant_id: str,
+    client_id_filter: Optional[str] = None,
+    state_site_id_filter: Optional[str] = None,
+    attendance_site_id_filter: Optional[str] = None,
+    position_id_filter: Optional[str] = None,
+    position_name_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build State -> Site -> Position headcount and gap report without returning PII."""
+    clients_res = (
+        supabase.table("clients")
+        .select("id, name")
+        .eq("tenant_id", tenant_id)
+        .execute()
+    )
+    clients_map: Dict[str, str] = {
+        c["id"]: c.get("name") or "Unnamed Client" for c in (clients_res.data or [])
+    }
+
+    states_res = (
+        supabase.table("client_sites")
+        .select("id, client_id, site_name, state")
+        .eq("tenant_id", tenant_id)
+        .execute()
+    )
+    states_map: Dict[str, Dict[str, Any]] = {
+        s["id"]: s for s in (states_res.data or [])
+    }
+
+    att_sites_res = (
+        supabase.table("attendance_sites")
+        .select("id, client_id, state_site_id, state, code, name, address, status")
+        .eq("tenant_id", tenant_id)
+        .execute()
+    )
+    att_sites_map: Dict[str, Dict[str, Any]] = {}
+    sites_filter: List[Dict[str, Any]] = []
+    for s in att_sites_res.data or []:
+        if (s.get("name") or "").startswith("[Merged]"):
+            continue
+        if client_id_filter and s.get("client_id") != client_id_filter:
+            continue
+        if state_site_id_filter and s.get("state_site_id") != state_site_id_filter:
+            continue
+        sites_filter.append(
+            {
+                "id": s["id"],
+                "name": s.get("name") or s.get("address") or "Unnamed Site",
+                "state_site_id": s.get("state_site_id"),
+            }
+        )
+        if attendance_site_id_filter and s["id"] != attendance_site_id_filter:
+            continue
+        att_sites_map[s["id"]] = s
+    sites_filter.sort(key=lambda x: x["name"].lower())
+
+    positions_res = (
+        supabase.table("positions")
+        .select("id, client_id, code, name, status")
+        .eq("tenant_id", tenant_id)
+        .execute()
+    )
+    positions_map: Dict[str, Dict[str, Any]] = {
+        p["id"]: p for p in (positions_res.data or [])
+    }
+
+    # Drive folder structure positions (applications.role_name per client + state)
+    apps_res = (
+        supabase.table("applications")
+        .select("client_id, site_id, role_name")
+        .eq("tenant_id", tenant_id)
+        .execute()
+    )
+    drive_positions_by_state: Dict[str, set] = {}
+    drive_positions_all: Dict[str, str] = {}
+    for app_row in apps_res.data or []:
+        c_id = app_row.get("client_id")
+        st_id = app_row.get("site_id")
+        r_name = (app_row.get("role_name") or "").strip()
+        if not r_name:
+            continue
+        if client_id_filter and c_id != client_id_filter:
+            continue
+        if state_site_id_filter and st_id != state_site_id_filter:
+            continue
+        drive_positions_all.setdefault(r_name.lower(), r_name)
+        if st_id:
+            drive_positions_by_state.setdefault(st_id, set()).add(r_name)
+
+    def _resolve_pos_name(pos_id: Optional[str], fallback_name: Optional[str] = None) -> str:
+        if pos_id and pos_id in positions_map:
+            return (positions_map[pos_id].get("name") or "").strip() or (fallback_name or "").strip() or "Unassigned"
+        return (fallback_name or "").strip() or "Unassigned"
+
+    def _pos_matches_filter(pos_id: Optional[str], pos_name: str) -> bool:
+        if position_id_filter and pos_id != position_id_filter:
+            return False
+        if position_name_filter and pos_name.strip().lower() != position_name_filter.strip().lower():
+            return False
+        return True
+
+    sp_res = (
+        supabase.table("site_positions")
+        .select("attendance_site_id, position_id, headcount_required")
+        .eq("tenant_id", tenant_id)
+        .execute()
+    )
+    required_map: Dict[Tuple[str, str], int] = {}
+    pos_meta_by_key: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for row in sp_res.data or []:
+        as_id = row.get("attendance_site_id")
+        pos_id = row.get("position_id")
+        if not as_id or as_id not in att_sites_map:
+            continue
+        pos_name = _resolve_pos_name(pos_id)
+        if not _pos_matches_filter(pos_id, pos_name):
+            continue
+        pos_key = pos_name.lower()
+        required_map[(as_id, pos_key)] = required_map.get((as_id, pos_key), 0) + int(row.get("headcount_required") or 0)
+        pos_meta_by_key[(as_id, pos_key)] = {
+            "position_id": pos_id or pos_key,
+            "position_code": (positions_map.get(pos_id or "", {}).get("code") or ""),
+            "position_name": pos_name,
+        }
+
+    assign_res = (
+        supabase.table("employee_assignments")
+        .select("client_id, site_id, attendance_site_id, position_id, designation, site_address, status")
+        .eq("tenant_id", tenant_id)
+        .eq("status", "active")
+        .execute()
+    )
+    actual_map: Dict[Tuple[str, str], int] = {}
+    unmapped_actual = 0
+    for a in assign_res.data or []:
+        c_id = a.get("client_id")
+        st_id = a.get("site_id")
+        as_id = a.get("attendance_site_id")
+        pos_id = a.get("position_id")
+        pos_name = _resolve_pos_name(pos_id, a.get("designation"))
+        if client_id_filter and c_id != client_id_filter:
+            continue
+        if state_site_id_filter and st_id != state_site_id_filter:
+            continue
+        if attendance_site_id_filter and as_id != attendance_site_id_filter:
+            continue
+        if not _pos_matches_filter(pos_id, pos_name):
+            continue
+        if pos_name != "Unassigned":
+            drive_positions_all.setdefault(pos_name.lower(), pos_name)
+        if not as_id or as_id not in att_sites_map or pos_name == "Unassigned":
+            unmapped_actual += 1
+            continue
+        pos_key = pos_name.lower()
+        key = (as_id, pos_key)
+        actual_map[key] = actual_map.get(key, 0) + 1
+        pos_meta_by_key.setdefault(
+            key,
+            {
+                "position_id": pos_id or pos_key,
+                "position_code": (positions_map.get(pos_id or "", {}).get("code") or ""),
+                "position_name": pos_name,
+            },
+        )
+
+    all_keys = set(required_map.keys()) | set(actual_map.keys())
+
+    # Also include Drive positions per state for sites that don't have targets/actuals yet
+    for as_id, site_row in att_sites_map.items():
+        st_id = site_row.get("state_site_id")
+        for r_name in drive_positions_by_state.get(st_id, set()):
+            if not _pos_matches_filter(None, r_name):
+                continue
+            pos_key = r_name.lower()
+            key = (as_id, pos_key)
+            all_keys.add(key)
+            pos_meta_by_key.setdefault(
+                key,
+                {
+                    "position_id": pos_key,
+                    "position_code": "",
+                    "position_name": r_name,
+                },
+            )
+
+    # Group by state_site_id -> attendance_site_id -> position_id
+    state_buckets: Dict[str, Dict[str, Any]] = {}
+    global_pos_totals: Dict[str, Dict[str, Any]] = {}
+
+    # Seed states that have attendance_sites even if no positions configured yet
+    for as_id, site_row in att_sites_map.items():
+        st_id = site_row["state_site_id"]
+        st_info = states_map.get(st_id, {})
+        c_id = site_row.get("client_id") or st_info.get("client_id") or ""
+        if st_id not in state_buckets:
+            state_buckets[st_id] = {
+                "state_site_id": st_id,
+                "state_name": site_row.get("state") or st_info.get("state") or st_info.get("site_name") or "Unknown State",
+                "client_id": c_id,
+                "client_name": clients_map.get(c_id, "Unnamed Client"),
+                "sites": {},
+                "positions": {},
+                "required": 0,
+                "actual": 0,
+                "gap": 0,
+            }
+        state_buckets[st_id]["sites"].setdefault(
+            as_id,
+            {
+                "attendance_site_id": as_id,
+                "site_code": site_row.get("code") or "",
+                "site_name": site_row.get("name") or "Unnamed Site",
+                "site_address": site_row.get("address") or "",
+                "site_status": site_row.get("status") or "DRAFT",
+                "required": 0,
+                "actual": 0,
+                "gap": 0,
+                "positions": [],
+            },
+        )
+
+    for as_id, pos_key in all_keys:
+        site_row = att_sites_map.get(as_id)
+        if not site_row:
+            continue
+        st_id = site_row["state_site_id"]
+        meta = pos_meta_by_key.get((as_id, pos_key), {})
+        pos_id = meta.get("position_id") or pos_key
+        pos_code = meta.get("position_code") or ""
+        pos_name = meta.get("position_name") or pos_key
+        req_cnt = required_map.get((as_id, pos_key), 0)
+        act_cnt = actual_map.get((as_id, pos_key), 0)
+        gap_cnt = req_cnt - act_cnt
+
+        st_bucket = state_buckets[st_id]
+        site_bucket = st_bucket["sites"][as_id]
+        site_bucket["positions"].append(
+            {
+                "position_id": pos_id,
+                "position_code": pos_code,
+                "position_name": pos_name,
+                "required": req_cnt,
+                "actual": act_cnt,
+                "gap": gap_cnt,
+            }
+        )
+        site_bucket["required"] += req_cnt
+        site_bucket["actual"] += act_cnt
+        site_bucket["gap"] += gap_cnt
+
+        st_pos = st_bucket["positions"].setdefault(
+            pos_key,
+            {
+                "position_id": pos_id,
+                "position_code": pos_code,
+                "position_name": pos_name,
+                "required": 0,
+                "actual": 0,
+                "gap": 0,
+            },
+        )
+        st_pos["required"] += req_cnt
+        st_pos["actual"] += act_cnt
+        st_pos["gap"] += gap_cnt
+
+        st_bucket["required"] += req_cnt
+        st_bucket["actual"] += act_cnt
+        st_bucket["gap"] += gap_cnt
+
+        g_pos = global_pos_totals.setdefault(
+            pos_key,
+            {
+                "position_id": pos_id,
+                "position_code": pos_code,
+                "position_name": pos_name,
+                "required": 0,
+                "actual": 0,
+                "gap": 0,
+            },
+        )
+        g_pos["required"] += req_cnt
+        g_pos["actual"] += act_cnt
+        g_pos["gap"] += gap_cnt
+
+    states_list: List[Dict[str, Any]] = []
+    total_sites = 0
+    total_required = 0
+    total_actual = 0
+
+    for st_bucket in state_buckets.values():
+        sites_list = sorted(st_bucket["sites"].values(), key=lambda x: x["site_name"].lower())
+        for s_item in sites_list:
+            s_item["positions"].sort(key=lambda x: x["position_name"].lower())
+        st_positions = sorted(st_bucket["positions"].values(), key=lambda x: x["position_name"].lower())
+        total_sites += len(sites_list)
+        total_required += st_bucket["required"]
+        total_actual += st_bucket["actual"]
+        states_list.append(
+            {
+                "state_site_id": st_bucket["state_site_id"],
+                "state_name": st_bucket["state_name"],
+                "client_id": st_bucket["client_id"],
+                "client_name": st_bucket["client_name"],
+                "total_sites": len(sites_list),
+                "required": st_bucket["required"],
+                "actual": st_bucket["actual"],
+                "gap": st_bucket["gap"],
+                "positions": st_positions,
+                "sites": sites_list,
+            }
+        )
+
+    states_list.sort(key=lambda x: (x["client_name"].lower(), x["state_name"].lower()))
+    by_position = sorted(global_pos_totals.values(), key=lambda x: x["position_name"].lower())
+
+    merged_pos_names: Dict[str, str] = {}
+    if not state_site_id_filter:
+        for p in positions_map.values():
+            if (p.get("status") or "ACTIVE") != "ACTIVE":
+                continue
+            if client_id_filter and p.get("client_id") and p.get("client_id") != client_id_filter:
+                continue
+            p_name = (p.get("name") or "").strip()
+            if p_name:
+                merged_pos_names.setdefault(p_name.lower(), p_name)
+    for k, v in drive_positions_all.items():
+        merged_pos_names.setdefault(k, v)
+    for g_pos in global_pos_totals.values():
+        p_name = (g_pos.get("position_name") or "").strip()
+        if p_name:
+            merged_pos_names.setdefault(p_name.lower(), p_name)
+
+    positions_filter = sorted(
+        [{"id": name, "name": name} for name in merged_pos_names.values()],
+        key=lambda x: x["name"].lower(),
+    )
+
+    return {
+        "summary": {
+            "total_states": len(states_list),
+            "total_sites": total_sites,
+            "total_required": total_required,
+            "total_actual": total_actual,
+            "total_gap": total_required - total_actual,
+            "unmapped_actual": unmapped_actual,
+        },
+        "states": states_list,
+        "by_position": by_position,
+        "positions": positions_filter,
+        "sites": sites_filter,
+    }
+
+
+@router.get("/headcount-gap")
+def get_headcount_gap_mis(
+    client_id: Optional[str] = None,
+    state_site_id: Optional[str] = None,
+    attendance_site_id: Optional[str] = None,
+    position_id: Optional[str] = None,
+    position_name: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    _require_mis_view(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    if not t_id:
+        raise HTTPException(status_code=400, detail="Missing tenant_id.")
+
+    supabase = get_supabase()
+    return _build_headcount_gap_mis(
+        supabase=supabase,
+        tenant_id=t_id,
+        client_id_filter=client_id,
+        state_site_id_filter=state_site_id,
+        attendance_site_id_filter=attendance_site_id,
+        position_id_filter=position_id,
+        position_name_filter=position_name,
+    )
+
+
+@router.get("/headcount-gap/export")
+def export_headcount_gap_csv(
+    client_id: Optional[str] = None,
+    state_site_id: Optional[str] = None,
+    attendance_site_id: Optional[str] = None,
+    position_id: Optional[str] = None,
+    position_name: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    _require_mis_export(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    if not t_id:
+        raise HTTPException(status_code=400, detail="Missing tenant_id.")
+
+    supabase = get_supabase()
+    report = _build_headcount_gap_mis(
+        supabase=supabase,
+        tenant_id=t_id,
+        client_id_filter=client_id,
+        state_site_id_filter=state_site_id,
+        attendance_site_id_filter=attendance_site_id,
+        position_id_filter=position_id,
+        position_name_filter=position_name,
+    )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Client",
+        "State",
+        "Site Code",
+        "Site Name",
+        "Site Address",
+        "Position Code",
+        "Position",
+        "Required Headcount",
+        "Actual Headcount",
+        "Gap",
+    ])
+    for st in report["states"]:
+        for site in st["sites"]:
+            if not site["positions"]:
+                writer.writerow([
+                    _csv_safe(st["client_name"]),
+                    _csv_safe(st["state_name"]),
+                    _csv_safe(site["site_code"]),
+                    _csv_safe(site["site_name"]),
+                    _csv_safe(site.get("site_address") or ""),
+                    "",
+                    "",
+                    site["required"],
+                    site["actual"],
+                    site["gap"],
+                ])
+                continue
+            for pos in site["positions"]:
+                writer.writerow([
+                    _csv_safe(st["client_name"]),
+                    _csv_safe(st["state_name"]),
+                    _csv_safe(site["site_code"]),
+                    _csv_safe(site["site_name"]),
+                    _csv_safe(site.get("site_address") or ""),
+                    _csv_safe(pos["position_code"]),
+                    _csv_safe(pos["position_name"]),
+                    pos["required"],
+                    pos["actual"],
+                    pos["gap"],
+                ])
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="mis_headcount_gap.csv"'},
     )
