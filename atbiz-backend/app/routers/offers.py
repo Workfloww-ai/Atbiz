@@ -336,6 +336,8 @@ def _fetch_offer_context_record(supabase, t_id: str, offer: Dict[str, Any]) -> D
         "client_id": offer["client_id"],
         "client_name": client.get("name") if client else "Client",
         "site_id": offer["site_id"],
+        "attendance_site_id": offer.get("attendance_site_id"),
+        "address_snapshot": offer.get("address_snapshot"),
         "site_name": (
             (breakup.get("_site_address") if isinstance(breakup, dict) else None)
             or ((site.get("site_name") or site.get("state")) if site else "Site")
