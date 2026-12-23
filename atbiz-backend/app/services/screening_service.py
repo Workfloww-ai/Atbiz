@@ -1433,6 +1433,14 @@ class ScreeningService:
                             tenant_id,
                             webhook_app_id,
                         )
+                    elif not interaction_id and attempt_id and not recording_url and background_tasks is not None:
+                        background_tasks.add_task(
+                            self._resolve_and_store_recording,
+                            attempt_id,
+                            user_identifier,
+                            tenant_id,
+                            webhook_app_id,
+                        )
 
         elif is_failed and cycle.get("status") not in ("COMPLETED", "FAILED"):
             await asyncio.to_thread(
@@ -1519,6 +1527,79 @@ class ScreeningService:
             )
         except Exception as exc:
             logger.exception(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
+
+    async def _resolve_and_store_recording(
+        self,
+        attempt_id: str,
+        cycle_id: str,
+        tenant_id: str,
+        app_id: Optional[str] = None,
+        retry_delays: tuple = (5, 15, 30),
+    ) -> None:
+        """
+        Background fallback when a COMPLETED webhook omits interaction_id/recording_url:
+        looks up the interaction_id from Sarvam Analytics by attempt_id or cycle_id,
+        persists sarvam_analytics_interaction_id, and downloads the WAV into storage.
+        """
+        try:
+            resolved_interaction_id: Optional[str] = None
+            now_utc = datetime.now(timezone.utc)
+            start_iso = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_iso = (now_utc + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            for delay in retry_delays:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                page = await self.sarvam.fetch_analytics_attempts(
+                    start_datetime=start_iso,
+                    end_datetime=end_iso,
+                    offset=0,
+                    limit=500,
+                    app_id=app_id,
+                )
+                for item in (page.get("items") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    item_attempt = str(item.get("attempt_id") or "").strip()
+                    item_user = str(item.get("user_identifier") or item.get("bot_contact_identifier") or "").strip()
+                    cand_iid = str(item.get("interaction_id") or "").strip()
+                    if not cand_iid or cand_iid == "NO_INTERACTION_ID":
+                        continue
+                    if (attempt_id and item_attempt == attempt_id) or (cycle_id and item_user == cycle_id):
+                        resolved_interaction_id = cand_iid
+                        break
+                if resolved_interaction_id:
+                    break
+
+            if not resolved_interaction_id:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "recording_download",
+                    tenant_id=tenant_id,
+                    screening_cycle_id=cycle_id,
+                    reconciliation_outcome="interaction_id_unresolved",
+                )
+                return
+
+            await asyncio.to_thread(
+                lambda: (
+                    self.supabase.table("screening_call_interactions")
+                    .update({"sarvam_analytics_interaction_id": resolved_interaction_id})
+                    .eq("tenant_id", tenant_id)
+                    .eq("sarvam_interaction_id", attempt_id)
+                    .execute()
+                )
+            )
+            await self._download_and_store_recording(
+                interaction_id=resolved_interaction_id,
+                cycle_id=cycle_id,
+                tenant_id=tenant_id,
+                app_id=app_id,
+                retry_delays=(0, 10, 20),
+            )
+        except Exception as exc:
+            logger.exception(f"Background recording lookup failed for cycle '{cycle_id}': {exc}")
 
     SIGNED_URL_TTL_SECONDS = 900
 
