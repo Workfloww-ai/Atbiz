@@ -233,7 +233,7 @@ export default function AppHeader({
               </Link>
             )}
 
-            {(isAdmin || canAccessModule("attendance")) && (
+            {(isAdmin || canAccessModule("sites")) && (
               <Link href="/sites" className={navItemClass(activeNav === "sites")}>
                 Sites
               </Link>

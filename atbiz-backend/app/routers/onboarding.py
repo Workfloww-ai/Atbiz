@@ -1388,18 +1388,19 @@ def _provision_employee_from_onboarding_case(
     # Ensure active site assignment exists
     if client_id and site_id:
         auto_floor_id: Optional[str] = None
-        auto_attendance_site_id: Optional[str] = None
-        auto_position_id: Optional[str] = None
+        auto_attendance_site_id: Optional[str] = offer_row.get("attendance_site_id") or None
+        auto_position_id: Optional[str] = offer_row.get("position_id") or None
         if site_address:
             from app.services.attendance_service import ensure_attendance_site_for_offer_address
             from app.services.site_master_service import find_or_create_attendance_site_for_address
             auto_floor_id = ensure_attendance_site_for_offer_address(
                 supabase, t_id, client_id, site_id, site_address
             )
-            auto_attendance_site_id = find_or_create_attendance_site_for_address(
-                supabase, t_id, client_id, site_id, site_address
-            )
-        if designation:
+            if not auto_attendance_site_id:
+                auto_attendance_site_id = find_or_create_attendance_site_for_address(
+                    supabase, t_id, client_id, site_id, site_address
+                )
+        if not auto_position_id and designation:
             from app.services.shift_rules_service import find_or_create_position_for_designation
             auto_position_id = find_or_create_position_for_designation(
                 supabase, t_id, client_id, designation

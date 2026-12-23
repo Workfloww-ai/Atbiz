@@ -37,6 +37,18 @@ interface SiteMasterItem {
   status: "DRAFT" | "ACTIVE";
   punch_go_live_date?: string | null;
   assigned_employee_count: number;
+  positions?: Array<{
+    position_id: string;
+    headcount_required: number;
+    positions?: { id: string; code: string; name: string };
+  }>;
+}
+
+interface MetaPosition {
+  id: string;
+  client_id?: string | null;
+  code: string;
+  name: string;
 }
 
 interface MetaClient {
@@ -87,6 +99,7 @@ export default function SiteMasterPage() {
   const [clients, setClients] = useState<MetaClient[]>([]);
   const [states, setStates] = useState<MetaState[]>([]);
   const [supervisors, setSupervisors] = useState<MetaSupervisor[]>([]);
+  const [positions, setPositions] = useState<MetaPosition[]>([]);
   const [loading, setLoading] = useState(false);
 
   const [clientFilter, setClientFilter] = useState("");
@@ -113,6 +126,9 @@ export default function SiteMasterPage() {
     status: "DRAFT" as "DRAFT" | "ACTIVE",
     punch_go_live_date: "",
   });
+  const [sitePositions, setSitePositions] = useState<Array<{ position_id: string; headcount_required: number }>>([]);
+  const [newPositionName, setNewPositionName] = useState("");
+  const [creatingPosition, setCreatingPosition] = useState(false);
 
   // Backfill dry-run & review queue
   const [backfillOpen, setBackfillOpen] = useState(false);
@@ -138,7 +154,7 @@ export default function SiteMasterPage() {
   useEffect(() => {
     if (!authLoading && !user) {
       router.replace("/login");
-    } else if (!authLoading && user && !isAdmin && !canAccessModule("attendance")) {
+    } else if (!authLoading && user && !isAdmin && !canAccessModule("sites")) {
       router.replace("/resume-desk");
     }
   }, [authLoading, user, isAdmin, canAccessModule, router]);
@@ -165,6 +181,7 @@ export default function SiteMasterPage() {
         setClients(m.clients || []);
         setStates(m.states || []);
         setSupervisors(m.supervisors || []);
+        setPositions(m.positions || []);
       }
     } finally {
       setLoading(false);
@@ -194,6 +211,13 @@ export default function SiteMasterPage() {
       status: s.status,
       punch_go_live_date: s.punch_go_live_date || "",
     });
+    setSitePositions(
+      (s.positions || []).map((p) => ({
+        position_id: p.position_id,
+        headcount_required: Number(p.headcount_required ?? 1),
+      }))
+    );
+    setNewPositionName("");
   };
 
   const openCreate = () => {
@@ -215,6 +239,43 @@ export default function SiteMasterPage() {
       status: "DRAFT",
       punch_go_live_date: "",
     });
+    setSitePositions([]);
+    setNewPositionName("");
+  };
+
+  const handleCreateInlinePosition = async () => {
+    const trimmed = newPositionName.trim();
+    if (trimmed.length < 2) {
+      setBannerError("Position name must be at least 2 characters.");
+      return;
+    }
+    setCreatingPosition(true);
+    setBannerError(null);
+    try {
+      const code = trimmed.replace(/[^a-zA-Z0-9]+/g, "_").toUpperCase().slice(0, 24) || "POS";
+      const res = await fetch("/api/sites/positions", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          client_id: form.client_id || null,
+          code,
+          name: trimmed,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Failed to create position");
+      }
+      if (data.position) {
+        setPositions((prev) => [...prev, data.position]);
+        setSitePositions((prev) => [...prev, { position_id: data.position.id, headcount_required: 1 }]);
+        setNewPositionName("");
+      }
+    } catch (err: unknown) {
+      setBannerError(err instanceof Error ? err.message : "Failed to create position");
+    } finally {
+      setCreatingPosition(false);
+    }
   };
 
   const handleSaveSite = async (e: React.FormEvent, activate = false) => {
@@ -222,6 +283,22 @@ export default function SiteMasterPage() {
     setBannerError(null);
     setBannerSuccess(null);
     const targetStatus = activate ? "ACTIVE" : form.status;
+    if (!form.client_id) {
+      setBannerError("Please select a Client.");
+      return;
+    }
+    if (!form.state_site_id) {
+      setBannerError("Please select a State.");
+      return;
+    }
+    if (form.name.trim().length < 2) {
+      setBannerError("Site Name must be at least 2 characters.");
+      return;
+    }
+    if (form.address.trim().length < 3) {
+      setBannerError("Address must be at least 3 characters.");
+      return;
+    }
     try {
       const payload = {
         client_id: form.client_id,
@@ -247,11 +324,31 @@ export default function SiteMasterPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(
-          typeof data.detail === "string"
-            ? data.detail
-            : data.detail?.message || "Failed to save site"
-        );
+        const msg = Array.isArray(data.detail)
+          ? data.detail
+              .map((d: { loc?: Array<string | number>; msg?: string }) =>
+                `${(d.loc || []).slice(-1)[0] || "field"}: ${d.msg || "invalid"}`
+              )
+              .join(", ")
+          : typeof data.detail === "string"
+          ? data.detail
+          : data.detail?.message || "Failed to save site";
+        throw new Error(msg);
+      }
+      const savedSiteId = setupSite?.id || data.site?.id;
+      const cleanPositions = sitePositions.filter((p) => p.position_id && p.headcount_required >= 0);
+      if (savedSiteId && (cleanPositions.length > 0 || setupSite)) {
+        const posRes = await fetch(`/api/sites/${savedSiteId}/positions`, {
+          method: "PUT",
+          headers: authHeaders(),
+          body: JSON.stringify({ positions: cleanPositions }),
+        });
+        if (!posRes.ok) {
+          const posData = await posRes.json().catch(() => ({}));
+          throw new Error(
+            typeof posData.detail === "string" ? posData.detail : "Site saved, but failed to save position vacancies"
+          );
+        }
       }
       setSetupSite(null);
       setCreateOpen(false);
@@ -424,14 +521,20 @@ export default function SiteMasterPage() {
             <option value="DRAFT">DRAFT (Setup pending)</option>
             <option value="ACTIVE">ACTIVE</option>
           </select>
-          <button
-            type="button"
-            onClick={loadData}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
+          <div className="relative group">
+            <button
+              type="button"
+              onClick={loadData}
+              aria-label="Refresh Sites"
+              title="Refresh Sites"
+              className="p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+            <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute right-0 top-full mt-1.5 whitespace-nowrap rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md z-20">
+              Refresh
+            </span>
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -524,7 +627,7 @@ export default function SiteMasterPage() {
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <form
             onSubmit={(e) => handleSaveSite(e, false)}
-            className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-lg p-5 space-y-4 text-xs"
+            className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-5 space-y-4 text-xs"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold">
@@ -544,7 +647,9 @@ export default function SiteMasterPage() {
               {!setupSite && (
                 <>
                   <div>
-                    <label className="block text-slate-600 mb-1">Client *</label>
+                    <label className="block text-slate-600 mb-1">
+                      Client <span className="text-rose-600">*</span>
+                    </label>
                     <select
                       required
                       value={form.client_id}
@@ -564,7 +669,9 @@ export default function SiteMasterPage() {
                     </select>
                   </div>
                   <div>
-                    <label className="block text-slate-600 mb-1">State *</label>
+                    <label className="block text-slate-600 mb-1">
+                      State <span className="text-rose-600">*</span>
+                    </label>
                     <select
                       required
                       value={form.state_site_id}
@@ -584,7 +691,9 @@ export default function SiteMasterPage() {
                 </>
               )}
               <div className="col-span-2">
-                <label className="block text-slate-600 mb-1">Site Name *</label>
+                <label className="block text-slate-600 mb-1">
+                  Site Name <span className="text-rose-600">*</span>
+                </label>
                 <input
                   required
                   type="text"
@@ -594,7 +703,9 @@ export default function SiteMasterPage() {
                 />
               </div>
               <div className="col-span-2">
-                <label className="block text-slate-600 mb-1">Address *</label>
+                <label className="block text-slate-600 mb-1">
+                  Address <span className="text-rose-600">*</span>
+                </label>
                 <input
                   required
                   type="text"
@@ -681,6 +792,99 @@ export default function SiteMasterPage() {
                   onChange={(e) => setForm({ ...form, punch_go_live_date: e.target.value })}
                   className="w-full px-2.5 py-1.5 border border-slate-200 rounded-md"
                 />
+              </div>
+            </div>
+
+            {/* Position Vacancies (Required Headcount) */}
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-800">Position Vacancies (Required Headcount)</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const available = positions.filter(
+                      (p) =>
+                        (!p.client_id || p.client_id === form.client_id) &&
+                        !sitePositions.some((sp) => sp.position_id === p.id)
+                    );
+                    const nextPosId = available[0]?.id || "";
+                    setSitePositions((prev) => [...prev, { position_id: nextPosId, headcount_required: 1 }]);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-medium cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Add Position
+                </button>
+              </div>
+
+              {sitePositions.length > 0 ? (
+                <div className="space-y-2">
+                  {sitePositions.map((sp, idx) => (
+                    <div key={`${sp.position_id}-${idx}`} className="flex items-center gap-2">
+                      <select
+                        value={sp.position_id}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSitePositions((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, position_id: val } : row))
+                          );
+                        }}
+                        className="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-md bg-white text-slate-800"
+                      >
+                        <option value="">Select Position...</option>
+                        {positions
+                          .filter((p) => !p.client_id || p.client_id === form.client_id)
+                          .map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={0}
+                        value={sp.headcount_required}
+                        onChange={(e) => {
+                          const cnt = Math.max(0, Number(e.target.value || 0));
+                          setSitePositions((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, headcount_required: cnt } : row))
+                          );
+                        }}
+                        title="Required headcount"
+                        className="w-20 px-2.5 py-1.5 border border-slate-200 rounded-md bg-white text-right text-slate-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setSitePositions((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        title="Remove position"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-500">
+                  No position vacancies added yet. Click &quot;+ Add Position&quot; to set required headcount.
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 pt-1 border-t border-slate-200/70">
+                <input
+                  type="text"
+                  value={newPositionName}
+                  onChange={(e) => setNewPositionName(e.target.value)}
+                  placeholder="New position name (e.g. Supervisor)"
+                  className="flex-1 px-2.5 py-1 border border-slate-200 rounded-md bg-white text-[11px]"
+                />
+                <button
+                  type="button"
+                  disabled={creatingPosition || !newPositionName.trim()}
+                  onClick={handleCreateInlinePosition}
+                  className="px-2.5 py-1 rounded-md bg-slate-800 text-white text-[11px] font-medium disabled:opacity-50 cursor-pointer"
+                >
+                  {creatingPosition ? "Adding..." : "+ Create Position"}
+                </button>
               </div>
             </div>
 

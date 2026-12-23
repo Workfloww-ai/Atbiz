@@ -111,6 +111,8 @@ class OfferUpdateRequest(BaseModel):
     salary_breakup: Optional[Dict[str, Any]] = None
     joining_date: Optional[str] = None
     valid_until: Optional[str] = None
+    custom_template_content: Optional[str] = None
+    revision_reason: Optional[str] = None
 
 
 class OfferStatusUpdateRequest(BaseModel):
@@ -122,6 +124,7 @@ class SendOfferEmailRequest(BaseModel):
     recipient_email: Optional[str] = None
     subject: Optional[str] = None
     message: Optional[str] = None
+    email_body: Optional[str] = None
     cc: Optional[List[str]] = None
     bcc: Optional[List[str]] = None
 
@@ -345,7 +348,11 @@ def _fetch_offer_context_record(supabase, t_id: str, offer: Dict[str, Any]) -> D
         "joining_date": offer["joining_date"],
         "valid_until": offer["valid_until"],
         "created_at": offer.get("created_at"),
-        "template_content": template.get("content") if template else DEFAULT_OFFER_TEMPLATE_CONTENT,
+        "template_content": (
+            breakup.get("_custom_template_content")
+            if isinstance(breakup, dict) and breakup.get("_custom_template_content")
+            else (template.get("content") if template else DEFAULT_OFFER_TEMPLATE_CONTENT)
+        ),
         "variables_schema": template.get("variables_schema") if template else {},
         "pdf_layout": merged_layout,
         "logo_storage_path": template.get("logo_storage_path") if template else None,
@@ -1543,6 +1550,55 @@ def _merge_offer_meta_into_breakup(
     return sb
 
 
+def _validate_offer_attendance_site(
+    supabase: Any,
+    tenant_id: str,
+    client_id: Optional[str],
+    state_site_id: Optional[str],
+    attendance_site_id: str,
+) -> Dict[str, Any]:
+    """Ensure the selected attendance site belongs to the tenant, client, and state."""
+    q = (
+        supabase.table("attendance_sites")
+        .select("id, address, name, state_site_id")
+        .eq("tenant_id", tenant_id)
+        .eq("id", attendance_site_id)
+    )
+    if client_id:
+        q = q.eq("client_id", client_id)
+    if state_site_id:
+        q = q.eq("state_site_id", state_site_id)
+    as_res = q.execute()
+    if not as_res.data:
+        raise HTTPException(
+            status_code=404,
+            detail="Selected attendance site not found for this client and state.",
+        )
+    return as_res.data[0]
+
+
+def _validate_offer_position(
+    supabase: Any,
+    tenant_id: str,
+    client_id: Optional[str],
+    position_id: str,
+) -> None:
+    """Ensure the selected position belongs to the tenant (and client if client-scoped)."""
+    pos_res = (
+        supabase.table("positions")
+        .select("id, client_id")
+        .eq("tenant_id", tenant_id)
+        .eq("id", position_id)
+        .limit(1)
+        .execute()
+    )
+    if not pos_res.data:
+        raise HTTPException(status_code=404, detail="Selected position not found for this tenant.")
+    pos_client_id = pos_res.data[0].get("client_id")
+    if pos_client_id and client_id and pos_client_id != client_id:
+        raise HTTPException(status_code=403, detail="Selected position does not belong to this client.")
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_offer(
     req: OfferCreateRequest,
@@ -1580,6 +1636,12 @@ def create_offer(
     client_id = req.client_id or app_row["client_id"]
     site_id = req.site_id or app_row["site_id"]
 
+    if not client_id or not site_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Candidate application is missing a client or site assignment. Please assign a client and site before creating an offer.",
+        )
+
     if not user.is_admin and not user.can_access_client(client_id):
         raise HTTPException(status_code=403, detail="Access denied for this client.")
 
@@ -1593,17 +1655,10 @@ def create_offer(
     resolved_site_address = req.site_address
     resolved_address_snapshot = req.address_snapshot
     if req.attendance_site_id:
-        as_res = (
-            supabase.table("attendance_sites")
-            .select("id, address, name")
-            .eq("tenant_id", t_id)
-            .eq("client_id", client_id)
-            .eq("id", req.attendance_site_id)
-            .execute()
+        site_row = _validate_offer_attendance_site(
+            supabase, t_id, client_id, site_id, req.attendance_site_id
         )
-        if not as_res.data:
-            raise HTTPException(status_code=404, detail="Selected attendance site not found for this client.")
-        resolved_address_snapshot = resolved_address_snapshot or as_res.data[0].get("address")
+        resolved_address_snapshot = resolved_address_snapshot or site_row.get("address")
         if not resolved_site_address:
             resolved_site_address = resolved_address_snapshot
 
@@ -1616,7 +1671,9 @@ def create_offer(
     )
 
     resolved_position_id = req.position_id
-    if not resolved_position_id and req.designation:
+    if resolved_position_id:
+        _validate_offer_position(supabase, t_id, client_id, resolved_position_id)
+    elif req.designation:
         from app.services.shift_rules_service import find_or_create_position_for_designation
         resolved_position_id = find_or_create_position_for_designation(
             supabase, t_id, client_id, req.designation
@@ -1654,7 +1711,10 @@ def create_offer(
                 fallback_payload["salary_breakup"] = sb
             offer_res = supabase.table("offers").insert(fallback_payload).execute()
         else:
-            raise
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to create offer record: {ins_err}",
+            )
     offer = (offer_res.data or [{}])[0]
 
     offer_site_addr = merged_breakup.get("_site_address")
@@ -1674,8 +1734,16 @@ def create_offer(
 
     document_meta = None
     if req.generate_pdf:
-        pdf_result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
-        document_meta = pdf_result["document"]
+        try:
+            pdf_result = _generate_and_store_offer_pdf(supabase, t_id, offer, user)
+            document_meta = pdf_result["document"]
+        except HTTPException:
+            raise
+        except Exception as pdf_err:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Offer drafted, but failed to generate PDF: {pdf_err}",
+            )
 
     return {
         "status": "success",
@@ -1826,7 +1894,7 @@ def update_offer(
 
     if not user.is_admin and not user.can_access_client(offer["client_id"]):
         raise HTTPException(status_code=403, detail="Access denied for this offer's client.")
-    if offer.get("offer_status") not in ("draft", "generated"):
+    if offer.get("offer_status") not in ("draft", "generated", "sent"):
         raise HTTPException(
             status_code=400,
             detail=f"Cannot edit offer fields when status is '{offer.get('offer_status')}'.",
@@ -1844,34 +1912,61 @@ def update_offer(
     if req.ctc_annual is not None:
         updates["ctc_annual"] = req.ctc_annual
     if req.salary_breakup is not None or any(
-        x is not None for x in (req.salutation, req.candidate_location, req.site_address, req.offer_date)
+        x is not None for x in (
+            req.salutation, req.candidate_location, req.site_address, req.offer_date, req.custom_template_content
+        )
     ):
         base_sb = req.salary_breakup if req.salary_breakup is not None else offer.get("salary_breakup")
-        updates["salary_breakup"] = _merge_offer_meta_into_breakup(
+        merged_sb = _merge_offer_meta_into_breakup(
             base_sb,
             salutation=req.salutation,
             candidate_location=req.candidate_location,
             site_address=req.site_address,
             offer_date=req.offer_date,
         )
+        if req.custom_template_content is not None:
+            sb_dict = dict(merged_sb) if isinstance(merged_sb, dict) else {}
+            if req.custom_template_content.strip():
+                sb_dict["_custom_template_content"] = req.custom_template_content
+            else:
+                sb_dict.pop("_custom_template_content", None)
+            merged_sb = sb_dict
+        updates["salary_breakup"] = merged_sb
+
+    # Keep Annexure A salary breakup rows in sync when gross_salary_monthly is edited directly
+    if req.gross_salary_monthly is not None and req.salary_breakup is None:
+        sb_curr = dict(updates.get("salary_breakup") or offer.get("salary_breakup") or {})
+        ann_a = sb_curr.get("_annexure_a")
+        old_gross = float(offer.get("gross_salary_monthly") or 0)
+        new_gross = float(req.gross_salary_monthly)
+        if isinstance(ann_a, dict) and isinstance(ann_a.get("rows"), dict) and old_gross > 0 and new_gross != old_gross:
+            ratio = new_gross / old_gross
+            scaled_rows = {}
+            for k, v in ann_a["rows"].items():
+                if isinstance(v, dict):
+                    m = round(float(v.get("monthly") or 0) * ratio, 2)
+                    a = round(m * 12.0, 2)
+                    scaled_rows[k] = {"monthly": m, "annual": a}
+                else:
+                    scaled_rows[k] = v
+            sb_curr["_annexure_a"] = {**ann_a, "rows": scaled_rows}
+            updates["salary_breakup"] = sb_curr
     if req.joining_date is not None:
         updates["joining_date"] = _normalize_date(req.joining_date, "joining_date")
     if req.valid_until is not None:
         updates["valid_until"] = _normalize_timestamptz(req.valid_until, "valid_until")
     if req.attendance_site_id is not None:
-        as_res = (
-            supabase.table("attendance_sites")
-            .select("id, address")
-            .eq("tenant_id", t_id)
-            .eq("client_id", offer.get("client_id"))
-            .eq("id", req.attendance_site_id)
-            .execute()
+        site_row = _validate_offer_attendance_site(
+            supabase,
+            t_id,
+            offer.get("client_id"),
+            offer.get("site_id"),
+            req.attendance_site_id,
         )
-        if not as_res.data:
-            raise HTTPException(status_code=404, detail="Selected attendance site not found.")
         updates["attendance_site_id"] = req.attendance_site_id
-        updates["address_snapshot"] = req.address_snapshot or as_res.data[0].get("address")
+        updates["address_snapshot"] = req.address_snapshot or site_row.get("address")
     if req.position_id is not None:
+        _validate_offer_position(supabase, t_id, offer.get("client_id"), req.position_id)
         updates["position_id"] = req.position_id
 
     try:
@@ -1890,6 +1985,16 @@ def update_offer(
         else:
             raise
     updated_offer = (upd_res.data or [{}])[0]
+    if offer.get("offer_status") == "sent":
+        _record_offer_status_history(
+            supabase,
+            t_id,
+            offer_id,
+            "sent",
+            "sent",
+            user,
+            reason=(req.revision_reason or "").strip() or "Offer amended/revised after sending",
+        )
     upd_sb = updated_offer.get("salary_breakup") or {}
     if isinstance(upd_sb, dict) and upd_sb.get("_site_address"):
         from app.services.attendance_service import ensure_attendance_site_for_offer_address
@@ -2007,7 +2112,10 @@ def download_offer_document(
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+        },
     )
 
 
@@ -2094,6 +2202,7 @@ def send_offer_letter_email(
         pdf_filename=filename,
         custom_subject=req.subject,
         custom_message=req.message,
+        custom_body=req.email_body,
         email_config=offer_email_config,
         cc_emails=cc_list,
         bcc_emails=bcc_list,

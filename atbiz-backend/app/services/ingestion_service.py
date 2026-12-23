@@ -18,53 +18,76 @@ class IngestionService:
         full = f"{first_name or ''} {last_name or ''}".strip()
         return re.sub(r'\s+', ' ', full).lower()
 
-    def _find_duplicate_candidate(
+    @staticmethod
+    def _normalize_phone_last10(phone: Optional[str]) -> Optional[str]:
+        if not phone or phone.strip() == "+91-0000000000":
+            return None
+        raw_digits = re.sub(r'\D', '', phone)[-10:]
+        if len(raw_digits) == 10 and not raw_digits.startswith("0000"):
+            return raw_digits
+        return None
+
+    @staticmethod
+    def _normalize_email(email: Optional[str]) -> Optional[str]:
+        if not email or not email.strip():
+            return None
+        return email.strip().lower()
+
+    def _find_duplicate_candidate_detailed(
         self,
-        first_name: str,
+        first_name: Optional[str],
         last_name: Optional[str],
         phone: Optional[str],
         email: Optional[str],
-    ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        name_is_low_confidence: bool = False,
+        phone_is_unverified: bool = False,
+    ) -> Dict[str, Any]:
         """
         Check candidate duplicacy using (name, mobile, email) combination:
-        1. Exact (name + mobile + email) or (mobile + email)
-        2. Mobile match (preferring same name)
-        3. Email match (preferring same name)
-        4. Exact full name match when both mobile and email are missing
-        Returns (existing_candidate_row, match_reason).
+        - Mobile match: +4 (skipped if phone_is_unverified)
+        - Email match: +4
+        - Exact full name match: +2
+        - Exact full name fallback (+2) when both mobile and email are missing
+          (skipped if name_is_low_confidence).
+        Returns dict with candidate, match_reason, matched_fields, matching_score.
         """
         norm_name = self._norm_full_name(first_name, last_name)
         has_real_name = bool(norm_name and norm_name != "candidate" and len(norm_name) >= 3)
 
-        digits_10 = None
-        if phone and phone != "+91-0000000000":
-            raw_digits = re.sub(r'\D', '', phone)[-10:]
-            if len(raw_digits) == 10 and not raw_digits.startswith("0000"):
-                digits_10 = raw_digits
+        digits_10 = None if phone_is_unverified else self._normalize_phone_last10(phone)
+        email_norm = self._normalize_email(email)
 
-        email_norm = email.strip().lower() if email and email.strip() else None
-
-        select_cols = "id, first_name, last_name, phone, email, drive_folder_path, extracted_attributes"
+        select_cols = (
+            "id, first_name, last_name, phone, email, location, last_qualification, "
+            "experience_years, dob, raw_resume_text, drive_file_id, drive_folder_path, extracted_attributes"
+        )
         phone_matches: List[Dict[str, Any]] = []
         email_matches: List[Dict[str, Any]] = []
 
         if digits_10:
+            # Query by last 4 digits so formatted numbers (+91 98765 43210, 98765-43210) are still fetched,
+            # then verify exact 10-digit match in Python.
             res = self.supabase.table("candidates")\
                 .select(select_cols)\
                 .eq("tenant_id", self.tenant_id)\
-                .ilike("phone", f"%{digits_10}%")\
+                .ilike("phone", f"%{digits_10[-4:]}%")\
                 .execute()
-            phone_matches = res.data or []
+            phone_matches = [
+                r for r in (res.data or [])
+                if self._normalize_phone_last10(r.get("phone")) == digits_10
+            ]
 
         if email_norm:
             res = self.supabase.table("candidates")\
                 .select(select_cols)\
                 .eq("tenant_id", self.tenant_id)\
-                .ilike("email", email_norm)\
+                .ilike("email", f"%{email_norm}%")\
                 .execute()
-            email_matches = res.data or []
+            email_matches = [
+                r for r in (res.data or [])
+                if self._normalize_email(r.get("email")) == email_norm
+            ]
 
-        # Combine unique candidates from phone & email matches and score by (name, phone, email)
         by_id: Dict[str, Dict[str, Any]] = {}
         for row in phone_matches + email_matches:
             by_id[row["id"]] = row
@@ -75,6 +98,7 @@ class IngestionService:
             best_row = None
             best_score = -1
             best_reason = None
+            best_fields: List[str] = []
 
             for cid, row in by_id.items():
                 row_name = self._norm_full_name(row.get("first_name"), row.get("last_name"))
@@ -92,23 +116,93 @@ class IngestionService:
                         parts.append("mobile")
                     if e_match:
                         parts.append("email")
+                    best_fields = parts
                     best_reason = "+".join(parts)
 
-            return best_row, best_reason
+            return {
+                "candidate": best_row,
+                "match_reason": best_reason,
+                "matched_fields": best_fields,
+                "matching_score": best_score,
+            }
 
         # Fallback: when both phone and email are missing, check exact name match so
         # partial/unparsed resumes for the same person don't create duplicate rows.
-        if not digits_10 and not email_norm and has_real_name:
+        # Low-confidence names (e.g. filename fallback) must NOT independently trigger merging.
+        if not digits_10 and not email_norm and has_real_name and not name_is_low_confidence:
             name_res = self.supabase.table("candidates")\
                 .select(select_cols)\
                 .eq("tenant_id", self.tenant_id)\
-                .ilike("first_name", first_name.strip())\
+                .ilike("first_name", (first_name or "").strip())\
                 .execute()
             for row in (name_res.data or []):
                 if self._norm_full_name(row.get("first_name"), row.get("last_name")) == norm_name:
-                    return row, "name"
+                    return {
+                        "candidate": row,
+                        "match_reason": "name",
+                        "matched_fields": ["name"],
+                        "matching_score": 2,
+                    }
 
-        return None, None
+        return {
+            "candidate": None,
+            "match_reason": None,
+            "matched_fields": [],
+            "matching_score": None,
+        }
+
+    def _find_duplicate_candidate(
+        self,
+        first_name: str,
+        last_name: Optional[str],
+        phone: Optional[str],
+        email: Optional[str],
+    ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Backward-compatible wrapper returning (existing_candidate_row, match_reason)."""
+        res = self._find_duplicate_candidate_detailed(first_name, last_name, phone, email)
+        return res["candidate"], res["match_reason"]
+
+    def _record_duplicate_audit_event(
+        self,
+        *,
+        candidate_id: str,
+        uploaded_file_id: str,
+        matched_file_id: Optional[str],
+        detection_type: str,
+        matched_fields: List[str],
+        matching_score: Optional[int],
+        uploaded_file_name: Optional[str],
+        matched_file_name: Optional[str],
+        uploaded_folder_path: Optional[str],
+        matched_folder_path: Optional[str],
+        action_taken: str,
+        fields_backfilled: Optional[List[str]] = None,
+        fields_changed: Optional[Dict[str, Any]] = None,
+        application_id: Optional[str] = None,
+        application_created: bool = False,
+    ) -> None:
+        """Persist a file-level duplicate detection audit event (safe if table not yet migrated)."""
+        try:
+            self.supabase.table("duplicate_audit_events").insert({
+                "tenant_id": self.tenant_id,
+                "candidate_id": candidate_id,
+                "uploaded_file_id": uploaded_file_id,
+                "matched_file_id": matched_file_id,
+                "detection_type": detection_type,
+                "matched_fields": matched_fields,
+                "matching_score": matching_score,
+                "uploaded_file_name": uploaded_file_name,
+                "matched_file_name": matched_file_name,
+                "uploaded_folder_path": uploaded_folder_path,
+                "matched_folder_path": matched_folder_path,
+                "action_taken": action_taken,
+                "fields_backfilled": fields_backfilled or [],
+                "fields_changed": fields_changed or {},
+                "application_id": application_id,
+                "application_created": application_created,
+            }).execute()
+        except Exception as audit_err:
+            print(f"Warning: could not persist duplicate_audit_events: {audit_err}")
 
     def _resolve_client_and_site(self, client_name: str, site_name: str) -> tuple[Optional[str], Optional[str]]:
         """Resolve client_id and site_id from folder names with fuzzy normalization."""
@@ -177,24 +271,36 @@ class IngestionService:
             flags = list(set(existing_attrs.get("flags", []) + ["multiple_locations", "already_present"]))
             existing_attrs["flags"] = flags
 
-        # Ensure application exists in applications table for this site
+        # Ensure application exists in applications table for this site & role
+        app_id: Optional[str] = None
+        app_created = False
         if client_id and site_id:
+            norm_role = (role_name or "").strip()
             existing_app = self.supabase.table("applications")\
                 .select("id")\
                 .eq("tenant_id", self.tenant_id)\
                 .eq("candidate_id", candidate_id)\
                 .eq("site_id", site_id)\
+                .eq("role_name", norm_role)\
                 .execute()
 
-            if not existing_app.data:
-                self.supabase.table("applications").insert({
+            if existing_app.data:
+                app_id = existing_app.data[0]["id"]
+            else:
+                ins_app = self.supabase.table("applications").insert({
                     "tenant_id": self.tenant_id,
                     "candidate_id": candidate_id,
                     "client_id": client_id,
                     "site_id": site_id,
+                    "role_name": norm_role,
                     "stage": "applied",
                     "status": "active"
                 }).execute()
+                app_created = True
+                if ins_app.data:
+                    app_id = ins_app.data[0]["id"]
+
+        self._last_recorded_app = (app_id, app_created)
 
         # Update candidate extracted_attributes in Supabase
         self.supabase.table("candidates").update({
@@ -331,8 +437,9 @@ class IngestionService:
                 except Exception as c_err:
                     print(f"Error updating candidate on move: {c_err}")
 
-                # 3. Migrate application: clean up orphaned old site application if candidate has no other files there
+                # 3. Migrate application: clean up orphaned old site application only if still in 'applied' stage
                 try:
+                    new_role_norm = (new_role or "").strip()
                     if old_site_id and site_id and old_site_id != site_id:
                         other_files = self.supabase.table("candidate_files")\
                             .select("id")\
@@ -347,6 +454,7 @@ class IngestionService:
                                 .eq("tenant_id", self.tenant_id)\
                                 .eq("candidate_id", candidate_id)\
                                 .eq("site_id", old_site_id)\
+                                .eq("stage", "applied")\
                                 .execute()
 
                     if client_id and site_id:
@@ -355,30 +463,91 @@ class IngestionService:
                             "candidate_id": candidate_id,
                             "client_id": client_id,
                             "site_id": site_id,
+                            "role_name": new_role_norm,
                             "stage": "applied",
                             "status": "active"
-                        }, on_conflict="tenant_id, candidate_id, client_id, site_id").execute()
+                        }, on_conflict="tenant_id, candidate_id, client_id, site_id, role_name").execute()
                 except Exception as app_err:
                     print(f"Error migrating application on move: {app_err}")
+
+                self._record_duplicate_audit_event(
+                    candidate_id=candidate_id,
+                    uploaded_file_id=drive_file_id,
+                    matched_file_id=drive_file_id,
+                    detection_type="drive_file_id_match",
+                    matched_fields=["drive_file_id"],
+                    matching_score=None,
+                    uploaded_file_name=file_data.get("file_name"),
+                    matched_file_name=(old_path or "").split("/")[-1] if old_path else None,
+                    uploaded_folder_path=current_path,
+                    matched_folder_path=old_path,
+                    action_taken="path_updated",
+                )
 
                 return {
                     "status": "renamed",
                     "flag": "already_present_renamed",
+                    "detection_type": "drive_file_id_match",
+                    "action_taken": "path_updated",
                     "message": f"Resume moved in Drive from '{old_path}' to '{current_path}'.",
                     "candidate_id": candidate_id
                 }
 
             # If folder path is identical and file hash is identical, skip immediately
+            # UNLESS the existing candidate still has a missing/placeholder phone (+91-0000000000).
             existing_hash = (
                 existing_cf.get("file_hash")
                 if existing_cf
                 else (existing_cand.get("extracted_attributes") or {}).get("file_hash")
             )
+            needs_reparse = False
             if not existing_hash or existing_hash == file_hash:
+                try:
+                    cand_check = self.supabase.table("candidates")\
+                        .select("id, phone, email, first_name, last_name, location")\
+                        .eq("id", candidate_id)\
+                        .limit(1)\
+                        .execute()
+                    if cand_check.data:
+                        c_row = cand_check.data[0]
+                        if (c_row.get("phone") or "").strip() in ("", "+91-0000000000"):
+                            needs_reparse = True
+                except Exception:
+                    pass
+
+                if not needs_reparse:
+                    return {
+                        "status": "skipped",
+                        "flag": "already_present",
+                        "message": "Already ingested (unchanged in Drive)",
+                        "candidate_id": candidate_id
+                    }
+
+            if needs_reparse:
+                parsed_re = ResumeParser.parse(
+                    file_bytes=file_bytes,
+                    file_name=file_data["file_name"],
+                    fallback_site=file_data["site_name"]
+                )
+                re_updates: Dict[str, Any] = {}
+                if parsed_re.phone and parsed_re.phone != "+91-0000000000":
+                    re_updates["phone"] = parsed_re.phone
+                if parsed_re.email:
+                    re_updates["email"] = parsed_re.email
+                if parsed_re.first_name and parsed_re.first_name != "Candidate":
+                    re_updates["first_name"] = parsed_re.first_name
+                    re_updates["last_name"] = parsed_re.last_name
+                if parsed_re.location:
+                    re_updates["location"] = parsed_re.location
+                if parsed_re.raw_text:
+                    re_updates["raw_resume_text"] = parsed_re.raw_text[:5000]
+                if re_updates:
+                    re_updates["updated_at"] = datetime.utcnow().isoformat()
+                    self.supabase.table("candidates").update(re_updates).eq("id", candidate_id).execute()
                 return {
-                    "status": "skipped",
-                    "flag": "already_present",
-                    "message": "Already ingested (unchanged in Drive)",
+                    "status": "success" if re_updates.get("phone") else "skipped",
+                    "flag": "reparsed_placeholder" if re_updates.get("phone") else "already_present",
+                    "message": "Re-parsed previously unextracted contact details." if re_updates.get("phone") else "Already ingested (unchanged in Drive)",
                     "candidate_id": candidate_id
                 }
 
@@ -400,11 +569,14 @@ class IngestionService:
                 cand_attrs.setdefault("flags", []).append("unresolved_site_folder")
                 cand_attrs["unresolved_folder_path"] = file_data["folder_path"]
 
+            phone_ft_rpc = (parsed.field_tracking or {}).get("phone") or {}
+            phone_unverified_rpc = bool(phone_ft_rpc.get("ocr_corrected")) or phone_ft_rpc.get("validation_status") == "unverified"
+
             candidate_payload = {
                 "first_name": parsed.first_name,
                 "last_name": parsed.last_name,
                 "email": parsed.email,
-                "phone": parsed.phone,
+                "phone": None if phone_unverified_rpc else parsed.phone,
                 "dob": parsed.dob if (parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob)) else None,
                 "location": parsed.location,
                 "last_qualification": parsed.last_qualification,
@@ -425,7 +597,11 @@ class IngestionService:
                 "mime_type": cand_attrs.get("mime_type")
             }
 
-            app_payload = {"stage": "applied", "status": "active"} if (client_id and site_id) else None
+            app_payload = {
+                "stage": "applied",
+                "status": "active",
+                "role_name": (file_data.get("role_name") or "").strip(),
+            } if (client_id and site_id) else None
             task_payload = {
                 "module_id": "screening",
                 "title": f"Screen Candidate: {parsed.first_name} {parsed.last_name or ''} ({file_data['role_name']})",
@@ -446,15 +622,32 @@ class IngestionService:
                 return {
                     "status": "skipped",
                     "flag": "already_present",
+                    "detection_type": data.get("detection_type") or "drive_file_id_match",
+                    "matched_fields": data.get("matched_fields") or ["drive_file_id"],
+                    "action_taken": data.get("action_taken") or "skipped",
                     "message": "Already ingested (Google Drive File ID match)",
                     "candidate_id": data.get("candidate_id")
                 }
             elif data.get("is_existing_candidate"):
+                det_type = data.get("detection_type") or "identity_match"
+                status_val = "duplicate_content" if det_type == "file_hash_match" else "duplicate_identity"
+                flag_val = "duplicate_file_already_present" if det_type == "file_hash_match" else "person_already_present"
                 return {
-                    "status": "duplicate_identity",
-                    "flag": "person_already_present",
-                    "message": f"Candidate with phone/email matched existing candidate. Recorded application and file.",
-                    "candidate_id": data.get("candidate_id")
+                    "status": status_val,
+                    "flag": flag_val,
+                    "detection_type": det_type,
+                    "matched_fields": data.get("matched_fields") or [],
+                    "matching_score": data.get("matching_score"),
+                    "fields_backfilled": data.get("fields_backfilled") or [],
+                    "fields_changed": data.get("fields_changed") or {},
+                    "matched_file_id": data.get("matched_file_id"),
+                    "matched_file_name": data.get("matched_file_name"),
+                    "matched_folder_path": data.get("matched_folder_path"),
+                    "action_taken": data.get("action_taken") or "existing_candidate_updated",
+                    "message": f"Matched existing candidate ({det_type}). Recorded application and file.",
+                    "candidate_id": data.get("candidate_id"),
+                    "application_id": data.get("application_id"),
+                    "application_created": data.get("application_created"),
                 }
             else:
                 return {
@@ -500,9 +693,25 @@ class IngestionService:
                     "extracted_attributes": attrs
                 }).eq("id", existing["id"]).execute()
 
+                self._record_duplicate_audit_event(
+                    candidate_id=existing["id"],
+                    uploaded_file_id=drive_file_id,
+                    matched_file_id=drive_file_id,
+                    detection_type="drive_file_id_match",
+                    matched_fields=["drive_file_id"],
+                    matching_score=None,
+                    uploaded_file_name=file_data.get("file_name"),
+                    matched_file_name=(old_path or "").split("/")[-1] if old_path else None,
+                    uploaded_folder_path=current_path,
+                    matched_folder_path=old_path,
+                    action_taken="path_updated",
+                )
+
                 return {
                     "status": "renamed",
                     "flag": "already_present_renamed",
+                    "detection_type": "drive_file_id_match",
+                    "action_taken": "path_updated",
                     "message": f"Resume was renamed in Google Drive from '{old_path}' to '{current_path}'.",
                     "candidate_id": existing["id"],
                     "candidate_name": f"{existing['first_name']} {existing.get('last_name') or ''}".strip()
@@ -511,6 +720,8 @@ class IngestionService:
             return {
                 "status": "skipped",
                 "flag": "already_present",
+                "detection_type": "drive_file_id_match",
+                "action_taken": "skipped",
                 "message": "Already ingested (Google Drive File ID match)",
                 "candidate_id": existing["id"]
             }
@@ -519,7 +730,7 @@ class IngestionService:
         # CHECK 2: File Content Hash (Exact duplicate PDF file uploaded)
         # -------------------------------------------------------------
         existing_by_hash = self.supabase.table("candidates")\
-            .select("id, first_name, last_name, drive_folder_path, extracted_attributes")\
+            .select("id, first_name, last_name, drive_file_id, drive_folder_path, extracted_attributes")\
             .eq("tenant_id", self.tenant_id)\
             .contains("extracted_attributes", {"file_hash": file_hash})\
             .execute()
@@ -534,14 +745,56 @@ class IngestionService:
             if curr_path not in dup_files and curr_path != existing.get("drive_folder_path"):
                 dup_files.append(curr_path)
             attrs["duplicate_files"] = dup_files
-            
+
             # Record location & ensure application exists for this site
-            self._record_candidate_location(existing["id"], file_data, attrs)
+            self._last_recorded_app = (None, False)
+            c_id_rec, s_id_rec = self._record_candidate_location(existing["id"], file_data, attrs)
+            app_id_rec, app_created_rec = self._last_recorded_app
+
+            try:
+                self.supabase.table("candidate_files").upsert({
+                    "tenant_id": self.tenant_id,
+                    "candidate_id": existing["id"],
+                    "drive_file_id": drive_file_id,
+                    "file_hash": file_hash,
+                    "file_name": file_data.get("file_name") or drive_file_id,
+                    "folder_path": curr_path,
+                    "client_id": c_id_rec,
+                    "site_id": s_id_rec,
+                    "role_name": (file_data.get("role_name") or "").strip() or None,
+                    "is_unresolved": (s_id_rec is None),
+                    "updated_at": datetime.utcnow().isoformat()
+                }, on_conflict="tenant_id, drive_file_id").execute()
+            except Exception:
+                pass
+
+            matched_path = existing.get("drive_folder_path")
+            matched_name = matched_path.split("/")[-1] if matched_path else None
+            self._record_duplicate_audit_event(
+                candidate_id=existing["id"],
+                uploaded_file_id=drive_file_id,
+                matched_file_id=existing.get("drive_file_id"),
+                detection_type="file_hash_match",
+                matched_fields=["file_hash"],
+                matching_score=None,
+                uploaded_file_name=file_data.get("file_name"),
+                matched_file_name=matched_name,
+                uploaded_folder_path=curr_path,
+                matched_folder_path=matched_path,
+                action_taken="duplicate_content_detected",
+                application_id=app_id_rec,
+                application_created=app_created_rec,
+            )
 
             return {
                 "status": "duplicate_content",
                 "flag": "duplicate_file_already_present",
-                "message": f"Exact duplicate resume file already exists for {existing['first_name']} {existing.get('last_name') or ''} (Path: {existing.get('drive_folder_path')}). Recorded location and application.",
+                "detection_type": "file_hash_match",
+                "matched_fields": ["file_hash"],
+                "action_taken": "duplicate_content_detected",
+                "application_id": app_id_rec,
+                "application_created": app_created_rec,
+                "message": f"Exact duplicate resume file already exists for {existing['first_name']} {existing.get('last_name') or ''} (Path: {matched_path}). Recorded location and application.",
                 "candidate_id": existing["id"]
             }
 
@@ -557,12 +810,25 @@ class IngestionService:
         # -------------------------------------------------------------
         # CHECK 3: Candidate Identity Match (Name + Mobile + Email combination)
         # -------------------------------------------------------------
-        existing, match_reason = self._find_duplicate_candidate(
+        phone_ft = (parsed.field_tracking or {}).get("phone") or {}
+        name_ft = (parsed.field_tracking or {}).get("name") or {}
+        phone_is_unverified = bool(phone_ft.get("ocr_corrected")) or phone_ft.get("validation_status") == "unverified"
+        name_is_low_confidence = (
+            bool(name_ft.get("needs_manual_review"))
+            or name_ft.get("source") == "filename_fallback"
+            or name_ft.get("confidence") == "low"
+        )
+
+        match_detail = self._find_duplicate_candidate_detailed(
             first_name=parsed.first_name,
             last_name=parsed.last_name,
             phone=parsed.phone,
             email=parsed.email,
+            name_is_low_confidence=name_is_low_confidence,
+            phone_is_unverified=phone_is_unverified,
         )
+        existing = match_detail["candidate"]
+        match_reason = match_detail["match_reason"]
         if existing:
             attrs = existing.get("extracted_attributes") or {}
             flags = list(set(attrs.get("flags", []) + ["duplicate_resume_uploaded", "already_present"]))
@@ -573,26 +839,113 @@ class IngestionService:
                 dup_files.append(curr_path)
             attrs["duplicate_files"] = dup_files
 
-            # Backfill missing phone / email / name on existing candidate
+            # Backfill missing fields on existing candidate without overwriting valid existing info
+            # and without using low-confidence / unverified OCR values.
             patch_fields: Dict[str, Any] = {}
+            fields_backfilled: List[str] = []
+            fields_changed: Dict[str, Any] = {}
+
             existing_phone = (existing.get("phone") or "").strip()
-            if (not existing_phone or existing_phone == "+91-0000000000") and parsed.phone and parsed.phone != "+91-0000000000":
+            existing_phone_10 = self._normalize_phone_last10(existing_phone)
+            parsed_phone_10 = self._normalize_phone_last10(parsed.phone)
+            if (not existing_phone or existing_phone == "+91-0000000000") and parsed_phone_10 and not phone_is_unverified:
                 patch_fields["phone"] = parsed.phone
-            if not existing.get("email") and parsed.email:
+                fields_backfilled.append("phone")
+            elif parsed_phone_10 and existing_phone_10 and parsed_phone_10 != existing_phone_10 and not phone_is_unverified:
+                fields_changed["phone"] = {"existing": existing_phone, "uploaded": parsed.phone}
+
+            existing_email_norm = self._normalize_email(existing.get("email"))
+            parsed_email_norm = self._normalize_email(parsed.email)
+            if not existing_email_norm and parsed_email_norm:
                 patch_fields["email"] = parsed.email.strip()
-            if existing.get("first_name") == "Candidate" and parsed.first_name and parsed.first_name != "Candidate":
+                fields_backfilled.append("email")
+            elif parsed_email_norm and existing_email_norm and parsed_email_norm != existing_email_norm:
+                fields_changed["email"] = {"existing": existing.get("email"), "uploaded": parsed.email.strip()}
+
+            if (not existing.get("first_name") or existing.get("first_name") == "Candidate") and parsed.first_name and parsed.first_name != "Candidate" and not name_is_low_confidence:
                 patch_fields["first_name"] = parsed.first_name
-                if parsed.last_name:
-                    patch_fields["last_name"] = parsed.last_name
+                fields_backfilled.append("first_name")
+            if not (existing.get("last_name") or "").strip() and parsed.last_name and not name_is_low_confidence:
+                patch_fields["last_name"] = parsed.last_name
+                fields_backfilled.append("last_name")
+            if not (existing.get("location") or "").strip() and parsed.location:
+                patch_fields["location"] = parsed.location
+                fields_backfilled.append("location")
+            if not (existing.get("last_qualification") or "").strip() and parsed.last_qualification:
+                patch_fields["last_qualification"] = parsed.last_qualification
+                fields_backfilled.append("last_qualification")
+            if existing.get("experience_years") is None and parsed.experience_years is not None:
+                patch_fields["experience_years"] = parsed.experience_years
+                fields_backfilled.append("experience_years")
+            if not existing.get("dob") and parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob):
+                patch_fields["dob"] = parsed.dob
+                fields_backfilled.append("dob")
+            if not (existing.get("raw_resume_text") or "").strip() and parsed.raw_text:
+                patch_fields["raw_resume_text"] = parsed.raw_text[:5000]
+                fields_backfilled.append("raw_resume_text")
+
             if patch_fields:
+                patch_fields["updated_at"] = datetime.utcnow().isoformat()
                 self.supabase.table("candidates").update(patch_fields).eq("id", existing["id"]).execute()
 
             # Record location & ensure application exists for this site
-            self._record_candidate_location(existing["id"], file_data, attrs)
+            self._last_recorded_app = (None, False)
+            c_id_rec, s_id_rec = self._record_candidate_location(existing["id"], file_data, attrs)
+            app_id_rec, app_created_rec = self._last_recorded_app
+
+            try:
+                self.supabase.table("candidate_files").upsert({
+                    "tenant_id": self.tenant_id,
+                    "candidate_id": existing["id"],
+                    "drive_file_id": drive_file_id,
+                    "file_hash": file_hash,
+                    "file_name": file_data.get("file_name") or drive_file_id,
+                    "folder_path": curr_path,
+                    "client_id": c_id_rec,
+                    "site_id": s_id_rec,
+                    "role_name": (file_data.get("role_name") or "").strip() or None,
+                    "is_unresolved": (s_id_rec is None),
+                    "updated_at": datetime.utcnow().isoformat()
+                }, on_conflict="tenant_id, drive_file_id").execute()
+            except Exception:
+                pass
+
+            action_taken = "existing_candidate_updated" if fields_backfilled else ("application_created" if app_created_rec else "existing_candidate_matched")
+            matched_path = existing.get("drive_folder_path")
+            matched_name = matched_path.split("/")[-1] if matched_path else None
+
+            self._record_duplicate_audit_event(
+                candidate_id=existing["id"],
+                uploaded_file_id=drive_file_id,
+                matched_file_id=existing.get("drive_file_id"),
+                detection_type="identity_match",
+                matched_fields=match_detail["matched_fields"],
+                matching_score=match_detail["matching_score"],
+                uploaded_file_name=file_data.get("file_name"),
+                matched_file_name=matched_name,
+                uploaded_folder_path=curr_path,
+                matched_folder_path=matched_path,
+                action_taken=action_taken,
+                fields_backfilled=fields_backfilled,
+                fields_changed=fields_changed,
+                application_id=app_id_rec,
+                application_created=app_created_rec,
+            )
 
             return {
                 "status": "duplicate_identity",
                 "flag": "person_already_present",
+                "detection_type": "identity_match",
+                "matched_fields": match_detail["matched_fields"],
+                "matching_score": match_detail["matching_score"],
+                "fields_backfilled": fields_backfilled,
+                "fields_changed": fields_changed,
+                "matched_file_id": existing.get("drive_file_id"),
+                "matched_file_name": matched_name,
+                "matched_folder_path": matched_path,
+                "action_taken": action_taken,
+                "application_id": app_id_rec,
+                "application_created": app_created_rec,
                 "message": f"Candidate matched existing record ({match_reason}) as {existing['first_name']} {existing.get('last_name') or ''}. Recorded location and application.",
                 "candidate_id": existing["id"]
             }
@@ -611,10 +964,10 @@ class IngestionService:
 
         candidate_payload = {
             "tenant_id": self.tenant_id,
-            "first_name": parsed.first_name,
+            "first_name": parsed.first_name or "Candidate",
             "last_name": parsed.last_name,
             "email": parsed.email,
-            "phone": parsed.phone,
+            "phone": parsed.phone or "+91-0000000000",
             "dob": parsed.dob if (parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob)) else None,
             "location": parsed.location,
             "last_qualification": parsed.last_qualification,
@@ -639,6 +992,7 @@ class IngestionService:
                 "candidate_id": candidate_id,
                 "client_id": client_id,
                 "site_id": site_id,
+                "role_name": (file_data.get("role_name") or "").strip(),
                 "stage": "applied",
                 "status": "active"
             }
@@ -698,15 +1052,16 @@ class IngestionService:
                             "is_unresolved": False
                         }).eq("id", item["id"]).execute()
 
-                        # Ensure application exists
+                        # Ensure application exists per role
                         self.supabase.table("applications").upsert({
                             "tenant_id": self.tenant_id,
                             "candidate_id": item["candidate_id"],
                             "client_id": c_id,
                             "site_id": s_id,
+                            "role_name": (role_name or "").strip(),
                             "stage": "applied",
                             "status": "active"
-                        }, on_conflict="tenant_id, candidate_id, client_id, site_id").execute()
+                        }, on_conflict="tenant_id, candidate_id, client_id, site_id, role_name").execute()
 
                         reconciled_count += 1
         except Exception:

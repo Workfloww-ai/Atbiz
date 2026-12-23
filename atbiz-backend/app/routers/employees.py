@@ -753,22 +753,29 @@ def rollback_employee_provisioning(
         raise HTTPException(status_code=404, detail="Employee not found.")
     emp_row = emp_res.data[0]
 
-    att_res = (
-        supabase.table("attendance_records")
-        .select("id")
-        .eq("tenant_id", t_id)
-        .eq("employee_id", employee_id)
-        .limit(1)
-        .execute()
-    )
-    if att_res.data:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Cannot rollback: attendance records already exist for this employee. "
-                "Mark the employee as terminated/resigned or remove attendance records first."
-            ),
-        )
+    for att_table in ("attendance_records", "attendance_days", "punches"):
+        try:
+            att_res = (
+                supabase.table(att_table)
+                .select("id")
+                .eq("tenant_id", t_id)
+                .eq("employee_id", employee_id)
+                .limit(1)
+                .execute()
+            )
+            if att_res.data:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Cannot rollback: attendance records already exist for this employee. "
+                        "Mark the employee as terminated/resigned instead."
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            # Table may not exist in older schemas; continue checking others.
+            pass
 
     onboarding_case_id = emp_row.get("onboarding_case_id")
     app_id: Optional[str] = None
@@ -784,7 +791,19 @@ def rollback_employee_provisioning(
         if case_res.data:
             app_id = case_res.data[0].get("application_id")
 
-    supabase.table("employees").delete().eq("id", employee_id).eq("tenant_id", t_id).execute()
+    try:
+        supabase.table("employees").delete().eq("id", employee_id).eq("tenant_id", t_id).execute()
+    except Exception as exc:
+        err_msg = str(exc)
+        if "attendance_audit" in err_msg.lower() or "immutable" in err_msg.lower():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cannot rollback: immutable attendance audit logs exist for this employee. "
+                    "Mark the employee as terminated/resigned instead."
+                ),
+            )
+        raise HTTPException(status_code=500, detail=f"Failed to rollback employee: {err_msg}")
 
     if onboarding_case_id:
         supabase.table("onboarding_cases").update(

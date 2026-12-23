@@ -34,6 +34,16 @@ import {
   X,
 } from "lucide-react";
 
+async function parseJsonSafe(res: Response): Promise<any> {
+  const rawText = await res.text();
+  if (!rawText) return {};
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    return { detail: rawText || `Server error (${res.status} ${res.statusText})` };
+  }
+}
+
 interface PdfLayoutConfig {
   page_size: "A4" | "LETTER";
   font_family: "Helvetica" | "Times-Roman" | "Courier";
@@ -201,6 +211,9 @@ interface CandidateOption {
   phone: string;
   location?: string | null;
   application_id?: string | null;
+  client_id?: string | null;
+  site_id?: string | null;
+  role_name?: string | null;
   display_status?: string;
   contextual_role?: string;
   contextual_site?: string;
@@ -470,6 +483,20 @@ export default function OffersPage() {
   const [bccError, setBccError] = useState<string | null>(null);
   const [sendSubject, setSendSubject] = useState("");
   const [sendMessage, setSendMessage] = useState("");
+  const [sendEmailBody, setSendEmailBody] = useState("");
+  const [sendVerified, setSendVerified] = useState(false);
+  const [showEditOfferPdf, setShowEditOfferPdf] = useState(false);
+  const [editOfferForm, setEditOfferForm] = useState({
+    designation: "",
+    gross_salary_monthly: "",
+    ctc_annual: "",
+    joining_date: "",
+    valid_until: "",
+    candidate_address: "",
+    site_address: "",
+    custom_template_content: "",
+    revision_reason: "",
+  });
   const [statusReason, setStatusReason] = useState("");
 
   // Template Modal
@@ -693,13 +720,24 @@ export default function OffersPage() {
       setFormSiteAddress(siteName);
     }
 
-    const clientId = selectedCandidateObj.locations_present?.[0]?.client_id;
-    if (clientId && session?.access_token) {
-      fetch(`/api/sites?client_id=${encodeURIComponent(clientId)}`, { headers: authHeaders() })
+    const loc0 = selectedCandidateObj.locations_present?.[0];
+    const clientId = selectedCandidateObj.client_id || loc0?.client_id;
+    const stateSiteId = selectedCandidateObj.site_id || loc0?.site_id;
+    if (session?.access_token && stateSiteId) {
+      const siteParams = new URLSearchParams();
+      if (clientId) siteParams.set("client_id", clientId);
+      siteParams.set("state_site_id", stateSiteId);
+      fetch(`/api/sites?${siteParams.toString()}`, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : { sites: [] }))
-        .then((d) => setAttendanceSitesList(d.sites || []))
+        .then((d) => {
+          const allSites = d.sites || [];
+          setAttendanceSitesList(allSites.filter((s: any) => s.state_site_id === stateSiteId));
+        })
         .catch(() => setAttendanceSitesList([]));
-      fetch(`/api/sites/positions?client_id=${encodeURIComponent(clientId)}`, { headers: authHeaders() })
+      const posUrl = clientId
+        ? `/api/sites/positions?client_id=${encodeURIComponent(clientId)}`
+        : "/api/sites/positions";
+      fetch(posUrl, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : { positions: [] }))
         .then((d) => setPositionsList(d.positions || []))
         .catch(() => setPositionsList([]));
@@ -714,7 +752,9 @@ export default function OffersPage() {
 
   const handleCreateDraftSiteInline = async (ignoreWarnings = false) => {
     const loc = selectedCandidateObj?.locations_present?.[0];
-    if (!loc?.client_id || !loc?.site_id) {
+    const targetClientId = selectedCandidateObj?.client_id || loc?.client_id;
+    const targetStateSiteId = selectedCandidateObj?.site_id || loc?.site_id;
+    if (!targetClientId || !targetStateSiteId) {
       setCreateError("Candidate must have an application client and state before creating a site.");
       return;
     }
@@ -729,8 +769,8 @@ export default function OffersPage() {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
-          client_id: loc.client_id,
-          state_site_id: loc.site_id,
+          client_id: targetClientId,
+          state_site_id: targetStateSiteId,
           name: draftSiteName.trim(),
           address: formSiteAddress.trim(),
           status: "DRAFT",
@@ -762,7 +802,10 @@ export default function OffersPage() {
   // Open Offer Detail
   const loadOfferPdfPreview = async (offerId: string) => {
     try {
-      const res = await fetch(`/api/offers/${offerId}/document`, { headers: authHeaders() });
+      const res = await fetch(`/api/offers/${offerId}/document?t=${Date.now()}`, {
+        headers: authHeaders(),
+        cache: "no-store",
+      });
       if (!res.ok) return;
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -781,6 +824,9 @@ export default function OffersPage() {
     setStatusReason("");
     setSendSubject("");
     setSendMessage("");
+    setSendEmailBody("");
+    setSendVerified(false);
+    setShowEditOfferPdf(false);
     setShowPdfPreview(true);
     setActivePdfPreviewUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
@@ -795,6 +841,31 @@ export default function OffersPage() {
         setActiveStatusHistory(data.status_history || []);
         setActiveEmailLogs(data.email_logs || []);
         setSendRecipient(data.offer?.candidate_email || "");
+        const o = data.offer || {};
+        const orgName = o.organization_name || "AT BiZ Workforce Solutions Ltd.";
+        setSendSubject(`Offer of Employment: ${o.designation || ""} (${o.client_name || ""}) - ${orgName}`);
+        setSendEmailBody(
+          `Dear ${o.candidate_name || "Candidate"},\n\n` +
+          `Congratulations! We are pleased to extend an offer for the position of ${o.designation || ""} for ${o.client_name || ""} (${o.site_name || ""}).\n\n` +
+          `Offer Summary:\n` +
+          `- Role: ${o.designation || ""}\n` +
+          `- Client & Site: ${o.client_name || ""} — ${o.site_name || ""}\n` +
+          `- Monthly Gross / Annual CTC: INR ${o.gross_salary_monthly ?? ""} / INR ${o.ctc_annual ?? ""}\n` +
+          `- Expected Joining Date: ${o.joining_date ? String(o.joining_date).slice(0, 10) : "TBD"}\n` +
+          `- Offer Valid Until: ${o.valid_until ? String(o.valid_until).slice(0, 10) : "TBD"}\n\n` +
+          `Please find your detailed Offer Letter attached as a PDF document. Kindly review all terms and reply to confirm your acceptance.`
+        );
+        setEditOfferForm({
+          designation: o.designation || "",
+          gross_salary_monthly: o.gross_salary_monthly != null ? String(o.gross_salary_monthly) : "",
+          ctc_annual: o.ctc_annual != null ? String(o.ctc_annual) : "",
+          joining_date: o.joining_date ? String(o.joining_date).slice(0, 10) : "",
+          valid_until: o.valid_until ? String(o.valid_until).slice(0, 10) : "",
+          candidate_address: o.candidate_address || "",
+          site_address: o.site_name || "",
+          custom_template_content: o.template_content || "",
+          revision_reason: "",
+        });
         setSendCc([]);
         setSendCcInput("");
         setCcError(null);
@@ -802,7 +873,7 @@ export default function OffersPage() {
         setSendBccInput("");
         setBccError(null);
         if ((data.documents || []).length > 0) {
-          loadOfferPdfPreview(offerId);
+          await loadOfferPdfPreview(offerId);
         }
       }
     } catch (err) {
@@ -861,9 +932,9 @@ export default function OffersPage() {
           generate_pdf: formGeneratePdf,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        setCreateError(data.detail || "Failed to create offer.");
+        setCreateError(data.detail || `Failed to create offer (${res.status}).`);
         setCreatingOffer(false);
         return;
       }
@@ -898,9 +969,9 @@ export default function OffersPage() {
         method: "POST",
         headers: authHeaders(),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        setBannerError(data.detail || "Failed to generate PDF.");
+        setBannerError(data.detail || `Failed to generate PDF (${res.status}).`);
         return;
       }
       setBannerSuccess("Offer letter PDF generated and stored.");
@@ -1085,6 +1156,84 @@ export default function OffersPage() {
     }
   };
 
+  // Save Offer PDF Edits & Regenerate
+  const handleSaveOfferPdfEdits = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeOfferId) return;
+    setActionBusy("edit-pdf");
+    setBannerError(null);
+    try {
+      const patchRes = await fetch(`/api/offers/${activeOfferId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          designation: editOfferForm.designation.trim() || undefined,
+          gross_salary_monthly:
+            editOfferForm.gross_salary_monthly !== "" ? Number(editOfferForm.gross_salary_monthly) : undefined,
+          ctc_annual: editOfferForm.ctc_annual !== "" ? Number(editOfferForm.ctc_annual) : undefined,
+          joining_date: editOfferForm.joining_date || undefined,
+          valid_until: editOfferForm.valid_until || undefined,
+          candidate_address: editOfferForm.candidate_address,
+          site_address: editOfferForm.site_address.trim() || undefined,
+          revision_reason:
+            activeOffer?.offer_status === "sent"
+              ? (editOfferForm.revision_reason.trim() || "Offer amended/revised after sending")
+              : undefined,
+        }),
+      });
+      const patchData = await patchRes.json().catch(() => ({}));
+      if (!patchRes.ok) {
+        setBannerError(patchData.detail || "Failed to update offer details.");
+        return;
+      }
+      const genRes = await fetch(`/api/offers/${activeOfferId}/generate-pdf`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const genData = await genRes.json().catch(() => ({}));
+      if (!genRes.ok) {
+        setBannerError(genData.detail || "Offer updated, but PDF regeneration failed.");
+        return;
+      }
+      const wasSent = activeOffer?.offer_status === "sent";
+      setShowEditOfferPdf(false);
+      setSendVerified(false);
+      setBannerSuccess(
+        wasSent
+          ? "Revised Offer PDF regenerated. Email prefilled as Revised Offer — review & re-send below."
+          : "Offer PDF updated and regenerated."
+      );
+      setTimeout(() => setBannerSuccess(null), 5000);
+      await fetchOffers();
+      await openOfferDetail(activeOfferId);
+      if (wasSent && activeOffer) {
+        const orgName = (activeOffer as any).organization_name || "AT BiZ Workforce Solutions Ltd.";
+        const newDesig = editOfferForm.designation.trim() || activeOffer.designation;
+        const newGross = editOfferForm.gross_salary_monthly || String(activeOffer.gross_salary_monthly ?? "");
+        const newCtc = editOfferForm.ctc_annual || String(activeOffer.ctc_annual ?? "");
+        const newJoin = editOfferForm.joining_date || (activeOffer.joining_date ? String(activeOffer.joining_date).slice(0, 10) : "TBD");
+        const newValid = editOfferForm.valid_until || (activeOffer.valid_until ? String(activeOffer.valid_until).slice(0, 10) : "TBD");
+        const newSite = editOfferForm.site_address.trim() || activeOffer.site_name || "";
+        setSendSubject(`Revised Offer of Employment: ${newDesig} (${activeOffer.client_name}) - ${orgName}`);
+        setSendEmailBody(
+          `Dear ${activeOffer.candidate_name || "Candidate"},\n\n` +
+          `Please disregard our earlier offer email and find the revised/corrected Offer Letter attached for the position of ${newDesig} for ${activeOffer.client_name || ""} (${newSite}).\n\n` +
+          `Revised Offer Summary:\n` +
+          `- Role: ${newDesig}\n` +
+          `- Client & Site: ${activeOffer.client_name || ""} — ${newSite}\n` +
+          `- Monthly Gross / Annual CTC: INR ${newGross} / INR ${newCtc}\n` +
+          `- Expected Joining Date: ${newJoin}\n` +
+          `- Offer Valid Until: ${newValid}\n\n` +
+          `Kindly review the attached revised Offer Letter PDF and confirm your acceptance.`
+        );
+      }
+    } catch (err: any) {
+      setBannerError(err.message || "Error updating offer PDF.");
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
   // Send Email
   const handleSendOfferEmail = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1105,6 +1254,7 @@ export default function OffersPage() {
           bcc: sendBcc.length > 0 ? sendBcc.map((b) => b.email) : undefined,
           subject: sendSubject.trim() || undefined,
           message: sendMessage.trim() || undefined,
+          email_body: sendEmailBody.trim() || undefined,
         }),
       });
       const data = await res.json();
@@ -1483,16 +1633,29 @@ export default function OffersPage() {
     };
   }, [offers]);
 
+  const offeredCandidateIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const o of offers) {
+      if (o.candidate_id && (o.offer_status === "sent" || o.offer_status === "accepted")) {
+        ids.add(o.candidate_id);
+      }
+    }
+    return ids;
+  }, [offers]);
+
   const filteredCandidates = useMemo(() => {
     const q = candSearch.trim().toLowerCase();
-    if (!q) return candidatesList.slice(0, 50);
     return candidatesList
       .filter((c) => {
+        if (offeredCandidateIds.has(c.id)) return false;
+        const st = (c.display_status || "").toLowerCase();
+        if (st === "offer sent" || st === "accepted") return false;
+        if (!q) return true;
         const name = `${c.first_name} ${c.last_name || ""}`.toLowerCase();
         return name.includes(q) || (c.email || "").toLowerCase().includes(q) || c.phone.includes(q);
       })
       .slice(0, 50);
-  }, [candidatesList, candSearch]);
+  }, [candidatesList, candSearch, offeredCandidateIds]);
 
   if (authLoading) {
     return (
@@ -2092,8 +2255,11 @@ export default function OffersPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Salutation</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Salutation <span className="text-rose-600">*</span>
+                  </label>
                   <select
+                    required
                     value={formSalutation}
                     onChange={(e) => setFormSalutation(e.target.value as "Mr./Ms." | "Mr." | "Ms.")}
                     className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg"
@@ -2160,9 +2326,10 @@ export default function OffersPage() {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Employee Address
+                    Employee Address <span className="text-rose-600">*</span>
                   </label>
                   <textarea
+                    required
                     rows={2}
                     value={formCandidateAddress}
                     onChange={(e) => setFormCandidateAddress(e.target.value)}
@@ -2172,9 +2339,10 @@ export default function OffersPage() {
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Location (City, State)
+                    Location (City, State) <span className="text-rose-600">*</span>
                   </label>
                   <input
+                    required
                     type="text"
                     value={formCandidateLocation}
                     onChange={(e) => setFormCandidateLocation(e.target.value)}
@@ -2184,51 +2352,38 @@ export default function OffersPage() {
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Site / Office Address (Place of Work)
+                    Site / Office Address (Place of Work) <span className="text-rose-600">*</span>
                   </label>
-                  <textarea
-                    rows={2}
-                    value={formSiteAddress}
-                    onChange={(e) => setFormSiteAddress(e.target.value)}
-                    placeholder="e.g. 3rd Floor, Rolex Square, Gwalior / Client Site Address"
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs"
-                  />
-                  {attendanceSitesList.length > 0 && (() => {
-                    const q = formSiteAddress.trim().toLowerCase();
-                    const suggestions = q
-                      ? attendanceSitesList.filter(
-                          (s) =>
-                            s.address.toLowerCase().includes(q) ||
-                            s.name.toLowerCase().includes(q)
-                        )
-                      : attendanceSitesList;
-                    if (suggestions.length === 0) return null;
-                    return (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-slate-500">Suggested addresses:</span>
-                        {suggestions.slice(0, 6).map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onClick={() => {
-                              setFormSiteAddress(s.address);
-                              setSelectedAttendanceSiteId(s.id);
-                            }}
-                            className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] truncate max-w-[280px] cursor-pointer"
-                            title={s.address}
-                          >
-                            {s.address}
-                          </button>
-                        ))}
-                      </div>
-                    );
-                  })()}
+                  <select
+                    required
+                    value={selectedAttendanceSiteId}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setSelectedAttendanceSiteId(id);
+                      const picked = attendanceSitesList.find((s) => s.id === id);
+                      setFormSiteAddress(picked ? picked.address || picked.name : "");
+                    }}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs bg-white text-slate-800"
+                  >
+                    <option value="">
+                      {attendanceSitesList.length > 0
+                        ? "Select a Site..."
+                        : "No saved sites found for this Client/State"}
+                    </option>
+                    {attendanceSitesList.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} — {s.address}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Offer Sharing Date</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Offer Sharing Date <span className="text-rose-600">*</span>
+                  </label>
                   <input
                     type="date"
                     required
@@ -2238,7 +2393,9 @@ export default function OffersPage() {
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Date of Joining</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Date of Joining <span className="text-rose-600">*</span>
+                  </label>
                   <input
                     type="date"
                     required
@@ -2248,7 +2405,9 @@ export default function OffersPage() {
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Valid Until</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Valid Until <span className="text-rose-600">*</span>
+                  </label>
                   <input
                     type="date"
                     required
@@ -2498,6 +2657,27 @@ export default function OffersPage() {
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {(activeOffer.offer_status === "draft" ||
+                      activeOffer.offer_status === "generated" ||
+                      activeOffer.offer_status === "sent") && (
+                      <button
+                        type="button"
+                        onClick={() => setShowEditOfferPdf((p) => !p)}
+                        title={
+                          activeOffer.offer_status === "sent"
+                            ? "Amend Offer Details & Regenerate Revised PDF"
+                            : "Edit Offer PDF Details"
+                        }
+                        className={`px-2.5 h-8 inline-flex items-center gap-1 text-[11px] font-semibold border rounded-lg transition cursor-pointer ${
+                          showEditOfferPdf
+                            ? "border-amber-300 bg-amber-50 text-amber-900"
+                            : "border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
+                        }`}
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>{activeOffer.offer_status === "sent" ? "Amend & Revise PDF" : "Edit PDF"}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={actionBusy === "generate"}
@@ -2546,6 +2726,127 @@ export default function OffersPage() {
                     </button>
                   </div>
                 </div>
+
+                {/* Inline Offer PDF Editor */}
+                {showEditOfferPdf && (
+                  <form onSubmit={handleSaveOfferPdfEdits} className="p-4 border border-amber-200 bg-amber-50/40 rounded-xl space-y-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                        <Edit3 className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Edit Offer Letter PDF</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowEditOfferPdf(false)}
+                        className="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Designation</label>
+                        <input
+                          type="text"
+                          required
+                          value={editOfferForm.designation}
+                          onChange={(e) => setEditOfferForm((f) => ({ ...f, designation: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Monthly Gross (INR)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          required
+                          value={editOfferForm.gross_salary_monthly}
+                          onChange={(e) => setEditOfferForm((f) => ({ ...f, gross_salary_monthly: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Annual CTC (INR)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          required
+                          value={editOfferForm.ctc_annual}
+                          onChange={(e) => setEditOfferForm((f) => ({ ...f, ctc_annual: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Joining Date</label>
+                        <input
+                          type="date"
+                          value={editOfferForm.joining_date}
+                          onChange={(e) => setEditOfferForm((f) => ({ ...f, joining_date: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Valid Until</label>
+                        <input
+                          type="date"
+                          value={editOfferForm.valid_until}
+                          onChange={(e) => setEditOfferForm((f) => ({ ...f, valid_until: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Work Site / Location</label>
+                        <input
+                          type="text"
+                          value={editOfferForm.site_address}
+                          onChange={(e) => setEditOfferForm((f) => ({ ...f, site_address: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Candidate Address</label>
+                      <input
+                        type="text"
+                        value={editOfferForm.candidate_address}
+                        onChange={(e) => setEditOfferForm((f) => ({ ...f, candidate_address: e.target.value }))}
+                        className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
+                      />
+                    </div>
+                    {activeOffer.offer_status === "sent" && (
+                      <div>
+                        <label className="block text-[11px] font-semibold text-amber-900 mb-1">
+                          Revision Reason (Logged in Audit History)
+                        </label>
+                        <input
+                          type="text"
+                          value={editOfferForm.revision_reason}
+                          onChange={(e) => setEditOfferForm((f) => ({ ...f, revision_reason: e.target.value }))}
+                          placeholder="e.g. Corrected monthly gross salary / joining date"
+                          className="w-full px-2.5 py-1.5 border border-amber-300 rounded-lg bg-white"
+                        />
+                      </div>
+                    )}
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowEditOfferPdf(false)}
+                        className="px-3 py-1.5 text-xs font-medium border border-slate-200 bg-white rounded-lg text-slate-700 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={actionBusy === "edit-pdf"}
+                        className="px-3.5 py-1.5 text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded-lg cursor-pointer disabled:opacity-50"
+                      >
+                        {actionBusy === "edit-pdf" ? "Saving & Regenerating..." : "Save & Regenerate PDF"}
+                      </button>
+                    </div>
+                  </form>
+                )}
 
                 {/* Inline Offer Letter PDF Preview */}
                 {activeDocs.length > 0 && showPdfPreview && activePdfPreviewUrl && (
@@ -2725,24 +3026,49 @@ export default function OffersPage() {
                       </div>
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Additional Note to Candidate (Optional)
+                          Email Content (Editable before sending)
                         </label>
                         <textarea
-                          rows={2}
-                          value={sendMessage}
-                          onChange={(e) => setSendMessage(e.target.value)}
-                          placeholder="Add joining instructions or personalized greeting..."
-                          className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
+                          rows={7}
+                          value={sendEmailBody}
+                          onChange={(e) => setSendEmailBody(e.target.value)}
+                          placeholder="Write or edit the email content to send with the Offer Letter PDF..."
+                          className="w-full px-3 py-1.5 border border-slate-200 rounded-lg text-xs leading-relaxed"
                         />
+                      </div>
+                      {/* Pre-Send Review Guard */}
+                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-[11px]">
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-700">
+                          <span>Candidate: <strong>{activeOffer.candidate_name}</strong></span>
+                          <span>Role: <strong>{activeOffer.designation}</strong></span>
+                          <span>Monthly Gross: <strong>INR {activeOffer.gross_salary_monthly}</strong></span>
+                          <span>Joining: <strong>{formatDateOnly(activeOffer.joining_date)}</strong></span>
+                          <span>To: <strong>{sendRecipient || "—"}</strong></span>
+                        </div>
+                        <label className="flex items-center gap-2 text-slate-800 font-medium cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={sendVerified}
+                            onChange={(e) => setSendVerified(e.target.checked)}
+                            className="w-3.5 h-3.5 rounded border-slate-300 text-slate-900 cursor-pointer"
+                          />
+                          <span>I have previewed the Offer Letter PDF and verified all details above before sending.</span>
+                        </label>
                       </div>
                       <div className="flex justify-end">
                         <button
                           type="submit"
-                          disabled={actionBusy === "send"}
+                          disabled={actionBusy === "send" || !sendVerified}
                           className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-black text-white rounded-lg cursor-pointer disabled:opacity-50"
                         >
                           <Send className="w-3.5 h-3.5" />
-                          <span>{actionBusy === "send" ? "Sending..." : "Send Offer PDF via Email"}</span>
+                          <span>
+                            {actionBusy === "send"
+                              ? "Sending..."
+                              : activeOffer.offer_status === "sent"
+                              ? "Re-send Revised Offer PDF via Email"
+                              : "Send Offer PDF via Email"}
+                          </span>
                         </button>
                       </div>
                     </form>

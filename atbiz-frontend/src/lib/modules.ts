@@ -66,6 +66,16 @@ export const AVAILABLE_MODULES: ModuleOption[] = [
     ],
   },
   {
+    id: "sites",
+    name: "Sites",
+    desc: "Site master, geo-fencing & position headcounts",
+    subModules: [
+      { id: "sites:view", label: "Site View" },
+      { id: "sites:create", label: "Site Create" },
+      { id: "sites:assign", label: "Site Assign" },
+    ],
+  },
+  {
     id: "attendance",
     name: "Attendance",
     desc: "Shift logs, biometrics & site muster",
