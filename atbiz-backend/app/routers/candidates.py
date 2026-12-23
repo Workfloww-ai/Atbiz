@@ -109,7 +109,7 @@ def _apply_user_scope_to_app_query(app_query, user: AuthUser):
 
 
 def _fetch_latest_screening_cycles(supabase, t_id: str, app_ids: List[str]) -> Dict[str, Dict[str, Any]]:
-    """Fetch the latest non-deleted screening cycle per application ID."""
+    """Fetch the latest non-deleted, non-cancelled screening cycle per application ID."""
     cycles_map: Dict[str, Dict[str, Any]] = {}
     if not app_ids:
         return cycles_map
@@ -124,7 +124,12 @@ def _fetch_latest_screening_cycles(supabase, t_id: str, app_ids: List[str]) -> D
                     .is_("deleted_at", "null")
                     .order("created_at", desc=True)
             )
-            for cy in rows:
+            non_cancelled = [cy for cy in rows if (cy.get("status") or "").upper() != "CANCELLED"]
+            non_cancelled.sort(
+                key=lambda cy: (int(cy.get("cycle_number") or 0), str(cy.get("created_at") or "")),
+                reverse=True,
+            )
+            for cy in non_cancelled:
                 aid = cy.get("application_id")
                 if aid and aid not in cycles_map:
                     cycles_map[aid] = cy
@@ -285,7 +290,7 @@ def get_clients_and_sites_tree(
         used_tree_rpc = False
 
     if not used_tree_rpc:
-        apps = supabase.table("applications").select("client_id, site_id, candidate_id").eq("tenant_id", t_id).execute().data or []
+        apps = supabase.table("applications").select("client_id, site_id, candidate_id, role_name").eq("tenant_id", t_id).execute().data or []
         cands = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").eq("tenant_id", t_id).execute().data or []
         cands_map = {c["id"]: c for c in cands}
 
@@ -303,14 +308,16 @@ def get_clients_and_sites_tree(
                 client_counts[c_id] = client_counts.get(c_id, 0) + 1
             if s_id:
                 site_counts[s_id] = site_counts.get(s_id, 0) + 1
-                attrs = cand.get("extracted_attributes") or {}
-                locs = attrs.get("locations_present") or []
-                matched_loc = next((l for l in locs if l.get("site_id") == s_id), None)
-                if matched_loc and matched_loc.get("role_name"):
-                    role = matched_loc["role_name"]
-                else:
-                    parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
-                    role = parts[2] if len(parts) >= 3 else "General"
+                role = (a.get("role_name") or "").strip()
+                if not role:
+                    attrs = cand.get("extracted_attributes") or {}
+                    locs = attrs.get("locations_present") or []
+                    matched_loc = next((l for l in locs if l.get("site_id") == s_id), None)
+                    if matched_loc and matched_loc.get("role_name"):
+                        role = matched_loc["role_name"]
+                    else:
+                        parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
+                        role = parts[2] if len(parts) >= 3 else "General"
                 site_roles.setdefault(s_id, {})
                 site_roles[s_id][role] = site_roles[s_id].get(role, 0) + 1
 
@@ -490,26 +497,36 @@ def list_candidates(
         filtered_candidate_ids = None
 
         if role:
+            role_norm = role.strip()
+            app_role_q = supabase.table("applications").select("candidate_id").eq("tenant_id", t_id).ilike("role_name", role_norm)
+            cf_role_q = supabase.table("candidate_files").select("candidate_id").eq("tenant_id", t_id).ilike("role_name", role_norm)
             if site_id:
+                app_role_q = app_role_q.eq("site_id", site_id)
+                cf_role_q = cf_role_q.eq("site_id", site_id)
                 m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
-                    "extracted_attributes", {"locations_present": [{"site_id": site_id, "role_name": role}]}
+                    "extracted_attributes", {"locations_present": [{"site_id": site_id, "role_name": role_norm}]}
                 ).execute().data or []
-                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
-                role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
-                filtered_candidate_ids = role_cand_ids
+                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role_norm}/%").execute().data or []
             elif client_id:
+                app_role_q = app_role_q.eq("client_id", client_id)
+                cf_role_q = cf_role_q.eq("client_id", client_id)
                 m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
-                    "extracted_attributes", {"locations_present": [{"client_id": client_id, "role_name": role}]}
+                    "extracted_attributes", {"locations_present": [{"client_id": client_id, "role_name": role_norm}]}
                 ).execute().data or []
-                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
-                role_cand_ids = set(c["id"] for c in m1).union(c["id"] for c in m2)
-                filtered_candidate_ids = role_cand_ids
+                m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role_norm}/%").execute().data or []
             else:
-                m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role}/%").execute().data or []
+                m1 = supabase.table("candidates").select("id").eq("tenant_id", t_id).ilike("drive_folder_path", f"%/{role_norm}/%").execute().data or []
                 m2 = supabase.table("candidates").select("id").eq("tenant_id", t_id).contains(
-                    "extracted_attributes", {"locations_present": [{"role_name": role}]}
+                    "extracted_attributes", {"locations_present": [{"role_name": role_norm}]}
                 ).execute().data or []
-                filtered_candidate_ids = set([c["id"] for c in m1] + [c["id"] for c in m2])
+            m3 = app_role_q.execute().data or []
+            m4 = cf_role_q.execute().data or []
+            filtered_candidate_ids = (
+                {c["id"] for c in m1}
+                | {c["id"] for c in m2}
+                | {a["candidate_id"] for a in m3 if a.get("candidate_id")}
+                | {f["candidate_id"] for f in m4 if f.get("candidate_id")}
+            )
 
         status_filter = (status or "").strip()
         has_status_filter = bool(status_filter and status_filter.lower() != "all")
@@ -518,7 +535,7 @@ def list_candidates(
         if site_id or client_id or has_status_filter or not user.is_admin:
             def _build_elig_app_query():
                 q = supabase.table("applications")\
-                    .select("id, candidate_id, client_id, site_id, stage, status")\
+                    .select("id, candidate_id, client_id, site_id, role_name, stage, status")\
                     .eq("tenant_id", t_id)\
                     .order("id")
                 if site_id:
@@ -549,29 +566,50 @@ def list_candidates(
             else:
                 filtered_candidate_ids = app_cand_ids
 
-        # When both role and site_id/client_id are filtered, ensure exact alignment with meta/tree role resolution
+        # When both role and site_id/client_id are filtered, verify across ALL applications,
+        # locations_present entries, and fallback drive_folder_path (not just the first location).
         if role and (site_id or client_id) and filtered_candidate_ids:
+            role_lower = role.strip().lower()
+            apps_by_cand: Dict[str, List[str]] = {}
+            app_role_rows = supabase.table("applications")\
+                .select("candidate_id, client_id, site_id, role_name")\
+                .eq("tenant_id", t_id)\
+                .in_("candidate_id", list(filtered_candidate_ids))\
+                .execute().data or []
+            for ar in app_role_rows:
+                if site_id and ar.get("site_id") != site_id:
+                    continue
+                if client_id and ar.get("client_id") != client_id:
+                    continue
+                r_val = (ar.get("role_name") or "").strip().lower()
+                if r_val:
+                    apps_by_cand.setdefault(ar["candidate_id"], []).append(r_val)
+
             c_rows = supabase.table("candidates").select("id, drive_folder_path, extracted_attributes").in_("id", list(filtered_candidate_ids)).execute().data or []
             verified_ids = set()
             for cand in c_rows:
+                cid = cand["id"]
+                if role_lower in apps_by_cand.get(cid, []):
+                    verified_ids.add(cid)
+                    continue
+
                 attrs = cand.get("extracted_attributes") or {}
                 locs = attrs.get("locations_present") or []
-                cand_role = None
-                if site_id:
-                    matched_loc = next((l for l in locs if l.get("site_id") == site_id), None)
-                    if matched_loc and matched_loc.get("role_name"):
-                        cand_role = matched_loc["role_name"]
-                elif client_id:
-                    matched_loc = next((l for l in locs if l.get("client_id") == client_id), None)
-                    if matched_loc and matched_loc.get("role_name"):
-                        cand_role = matched_loc["role_name"]
+                loc_roles = [
+                    (l.get("role_name") or "").strip().lower()
+                    for l in locs
+                    if (not site_id or l.get("site_id") == site_id)
+                    and (not client_id or l.get("client_id") == client_id)
+                    and l.get("role_name")
+                ]
+                if role_lower in loc_roles:
+                    verified_ids.add(cid)
+                    continue
 
-                if not cand_role:
-                    parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
-                    cand_role = parts[2] if len(parts) >= 3 else "General"
-
-                if cand_role and cand_role.strip().lower() == role.strip().lower():
-                    verified_ids.add(cand["id"])
+                parts = [p.strip() for p in (cand.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
+                fallback_role = (parts[2] if len(parts) >= 3 else "General").strip().lower()
+                if fallback_role == role_lower:
+                    verified_ids.add(cid)
 
             filtered_candidate_ids = verified_ids
 
@@ -665,6 +703,9 @@ def list_candidates(
             app = apps_map.get(c["id"])
             attrs = c.get("extracted_attributes") or {}
             c["application_id"] = app["id"] if app else None
+            c["client_id"] = app.get("client_id") if app else None
+            c["site_id"] = app.get("site_id") if app else None
+            c["role_name"] = app.get("role_name") if app else None
             stage = app["stage"] if app else "applied"
             c["stage"] = stage
             c["app_status"] = app["status"] if app else "active"
@@ -677,7 +718,11 @@ def list_candidates(
             # Check screening cycle state to dynamically show AI Call In Progress / Completed
             cycle = cycles_map.get(c["application_id"]) if c.get("application_id") else None
             c["screening_status"] = cycle.get("status") if cycle else None
-            c["screening_recommendation"] = recommendations_map.get(c["application_id"]) if c.get("application_id") else None
+            c["screening_recommendation"] = (
+                recommendations_map.get(c["application_id"])
+                if (c.get("application_id") and c["screening_status"] == "COMPLETED")
+                else None
+            )
             default_badge = attrs.get("ai_call_badge", "AI Call")
             c["display_status"], c["ai_call_badge"] = _compute_display_status_and_badge(
                 stage,
@@ -687,23 +732,48 @@ def list_candidates(
             file_id = c.get("drive_file_id")
             c["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
             
-            # Locations Present support
-            locs = attrs.get("locations_present") or []
+            # Locations Present support (enrich missing site_name/role_name from path so "Also in ," never renders blank)
+            raw_locs = attrs.get("locations_present") or []
+            locs = []
+            for loc in raw_locs:
+                loc_copy = dict(loc)
+                path_parts = [p.strip() for p in (loc_copy.get("path") or "").strip("/").split("/") if p.strip()]
+                if not loc_copy.get("client_name") and len(path_parts) >= 1:
+                    loc_copy["client_name"] = path_parts[0]
+                if not loc_copy.get("site_name") and len(path_parts) >= 2:
+                    loc_copy["site_name"] = path_parts[1]
+                if not loc_copy.get("role_name") and len(path_parts) >= 3:
+                    loc_copy["role_name"] = path_parts[2]
+                locs.append(loc_copy)
             c["locations_present"] = locs
             c["is_multi_location"] = len(locs) > 1
 
-            # If user filtered by site_id, set contextual display for that site
+            # If user filtered by site_id (and/or role), set contextual display for that site/role
             if site_id and locs:
-                matched_loc = next((l for l in locs if l.get("site_id") == site_id), None)
+                matched_loc = None
+                if role:
+                    matched_loc = next(
+                        (
+                            l for l in locs
+                            if l.get("site_id") == site_id
+                            and (l.get("role_name") or "").strip().lower() == role.strip().lower()
+                        ),
+                        None,
+                    )
+                if not matched_loc:
+                    matched_loc = next((l for l in locs if l.get("site_id") == site_id), None)
                 if matched_loc:
-                    c["contextual_role"] = matched_loc.get("role_name")
+                    c["contextual_role"] = role or matched_loc.get("role_name")
                     c["contextual_path"] = matched_loc.get("path")
                     c["contextual_site"] = matched_loc.get("site_name")
-                    c["other_locations"] = [l for l in locs if l.get("site_id") != site_id]
+                    c["other_locations"] = [l for l in locs if l != matched_loc]
                 else:
                     c["other_locations"] = locs
             else:
                 c["other_locations"] = locs
+
+            if role and not c.get("contextual_role"):
+                c["contextual_role"] = role
 
             if not c.get("contextual_role"):
                 parts = [p.strip() for p in (c.get("drive_folder_path") or "").strip("/").split("/") if p.strip()]
@@ -1040,6 +1110,18 @@ def get_candidate(
     candidate["is_renamed"] = bool(attrs.get("is_renamed", False))
     file_id = candidate.get("drive_file_id")
     candidate["resume_url"] = f"https://drive.google.com/file/d/{file_id}/view" if file_id else None
+
+    try:
+        dup_res = supabase.table("duplicate_audit_events")\
+            .select("id, uploaded_file_id, matched_file_id, detection_type, matched_fields, matching_score, uploaded_file_name, matched_file_name, uploaded_folder_path, matched_folder_path, action_taken, fields_backfilled, fields_changed, application_id, application_created, created_at")\
+            .eq("tenant_id", t_id)\
+            .eq("candidate_id", candidate_id)\
+            .order("created_at", desc=True)\
+            .limit(25)\
+            .execute()
+        candidate["duplicate_events"] = dup_res.data or []
+    except Exception:
+        candidate["duplicate_events"] = []
 
     return candidate
 

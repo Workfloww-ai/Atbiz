@@ -647,6 +647,7 @@ class EmailService:
         pdf_filename: str = "Offer_Letter.pdf",
         custom_subject: Optional[str] = None,
         custom_message: Optional[str] = None,
+        custom_body: Optional[str] = None,
         email_config: Optional[Dict[str, Any]] = None,
         cc_emails: Optional[List[str]] = None,
         bcc_emails: Optional[List[str]] = None,
@@ -674,34 +675,49 @@ class EmailService:
             else ""
         )
 
-        html_content = f"""
-        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
-            <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
-                <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">{safe_org}</h2>
+        if custom_body and custom_body.strip():
+            safe_body = html.escape(custom_body.strip())
+            html_content = f"""
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
+                    <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">{safe_org}</h2>
+                </div>
+                <div style="color: #334155; font-size: 14px; line-height: 1.6; white-space: pre-line;">{safe_body}</div>
+                <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+                <p style="font-size: 11px; color: #94a3b8; margin: 0;">
+                    Dispatched via Sparq for {safe_org}.
+                </p>
             </div>
-            <p style="color: #334155; font-size: 15px;">Dear <strong>{safe_name}</strong>,</p>
-            <p style="color: #334155; font-size: 14px; line-height: 1.5;">
-                Congratulations! We are pleased to extend an offer for the position of <strong>{safe_designation}</strong>
-                for <strong>{safe_client}</strong> ({safe_site}).
-            </p>
-            {safe_custom_msg}
-            <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin: 20px 0;">
-                <p style="margin: 0 0 8px 0; font-size: 13px; color: #475569;"><strong>Offer Summary:</strong></p>
-                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Role:</strong> {safe_designation}</p>
-                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Client &amp; Site:</strong> {safe_client} — {safe_site}</p>
-                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Monthly Gross / Annual CTC:</strong> INR {html.escape(gross_salary_monthly)} / INR {html.escape(ctc_annual)}</p>
-                <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Expected Joining Date:</strong> {safe_joining}</p>
-                <p style="margin: 4px 0; font-size: 13px; color: #b45309;"><strong>Offer Valid Until:</strong> {safe_valid}</p>
+            """
+        else:
+            html_content = f"""
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
+                    <h2 style="color: #0f172a; margin: 0; font-size: 20px; font-weight: 700;">{safe_org}</h2>
+                </div>
+                <p style="color: #334155; font-size: 15px;">Dear <strong>{safe_name}</strong>,</p>
+                <p style="color: #334155; font-size: 14px; line-height: 1.5;">
+                    Congratulations! We are pleased to extend an offer for the position of <strong>{safe_designation}</strong>
+                    for <strong>{safe_client}</strong> ({safe_site}).
+                </p>
+                {safe_custom_msg}
+                <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin: 20px 0;">
+                    <p style="margin: 0 0 8px 0; font-size: 13px; color: #475569;"><strong>Offer Summary:</strong></p>
+                    <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Role:</strong> {safe_designation}</p>
+                    <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Client &amp; Site:</strong> {safe_client} — {safe_site}</p>
+                    <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Monthly Gross / Annual CTC:</strong> INR {html.escape(gross_salary_monthly)} / INR {html.escape(ctc_annual)}</p>
+                    <p style="margin: 4px 0; font-size: 13px; color: #1e293b;"><strong>Expected Joining Date:</strong> {safe_joining}</p>
+                    <p style="margin: 4px 0; font-size: 13px; color: #b45309;"><strong>Offer Valid Until:</strong> {safe_valid}</p>
+                </div>
+                <p style="color: #334155; font-size: 13px; line-height: 1.5;">
+                    Please find your detailed Offer Letter attached as a PDF document. Kindly review all terms and reply to confirm your acceptance before <strong>{safe_valid}</strong>.
+                </p>
+                <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+                <p style="font-size: 11px; color: #94a3b8; margin: 0;">
+                    Dispatched via Sparq for {safe_org}.
+                </p>
             </div>
-            <p style="color: #334155; font-size: 13px; line-height: 1.5;">
-                Please find your detailed Offer Letter attached as a PDF document. Kindly review all terms and reply to confirm your acceptance before <strong>{safe_valid}</strong>.
-            </p>
-            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
-            <p style="font-size: 11px; color: #94a3b8; margin: 0;">
-                Dispatched via Sparq for {safe_org}.
-            </p>
-        </div>
-        """
+            """
 
         clean_cc = [e.strip() for e in (cc_emails or []) if e and e.strip()]
         clean_bcc = [e.strip() for e in (bcc_emails or []) if e and e.strip()]

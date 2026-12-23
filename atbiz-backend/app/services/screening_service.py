@@ -690,6 +690,23 @@ class ScreeningService:
                 else:
                     raise exc
 
+            # Reset application stage on force_rescreen so stale 'interviewed' stage doesn't mask the new cycle
+            if force_rescreen and accepted:
+                rescreen_app_ids = [item["application_id"] for item in accepted]
+                try:
+                    await asyncio.to_thread(
+                        lambda ids=rescreen_app_ids: (
+                            self.supabase.table("applications")
+                            .update({"stage": "interview_scheduled"})
+                            .eq("tenant_id", tenant_id)
+                            .in_("id", ids)
+                            .in_("stage", ["applied", "screened", "interview_scheduled", "interviewed"])
+                            .execute()
+                        )
+                    )
+                except Exception as stg_err:
+                    logger.warning(f"Could not reset application stage on force_rescreen: {stg_err}")
+
         dispatch_started = time.monotonic()
 
         # 8. Automated Stream Cohort API Submission (POST /cohorts/stream)
@@ -1214,6 +1231,23 @@ class ScreeningService:
                 else:
                     raise exc
 
+            # Reset application stage on force_rescreen so stale 'interviewed' stage doesn't mask the new cycle
+            if force_rescreen and accepted:
+                rescreen_app_ids = [item["application_id"] for item in accepted]
+                try:
+                    await asyncio.to_thread(
+                        lambda ids=rescreen_app_ids: (
+                            self.supabase.table("applications")
+                            .update({"stage": "interview_scheduled"})
+                            .eq("tenant_id", tenant_id)
+                            .in_("id", ids)
+                            .in_("stage", ["applied", "screened", "interview_scheduled", "interviewed"])
+                            .execute()
+                        )
+                    )
+                except Exception as stg_err:
+                    logger.warning(f"Could not reset application stage on force_rescreen: {stg_err}")
+
         # 6. Log Webhook Audit Record in screening_webhook_events
         try:
             verified_ts = int(sarvam_timestamp.strip()) if (sarvam_timestamp and sarvam_timestamp.strip().isdigit()) else int(datetime.now(timezone.utc).timestamp())
@@ -1399,6 +1433,14 @@ class ScreeningService:
                             tenant_id,
                             webhook_app_id,
                         )
+                    elif not interaction_id and attempt_id and not recording_url and background_tasks is not None:
+                        background_tasks.add_task(
+                            self._resolve_and_store_recording,
+                            attempt_id,
+                            user_identifier,
+                            tenant_id,
+                            webhook_app_id,
+                        )
 
         elif is_failed and cycle.get("status") not in ("COMPLETED", "FAILED"):
             await asyncio.to_thread(
@@ -1485,6 +1527,79 @@ class ScreeningService:
             )
         except Exception as exc:
             logger.exception(f"Background recording sync failed for interaction '{interaction_id}': {exc}")
+
+    async def _resolve_and_store_recording(
+        self,
+        attempt_id: str,
+        cycle_id: str,
+        tenant_id: str,
+        app_id: Optional[str] = None,
+        retry_delays: tuple = (5, 15, 30),
+    ) -> None:
+        """
+        Background fallback when a COMPLETED webhook omits interaction_id/recording_url:
+        looks up the interaction_id from Sarvam Analytics by attempt_id or cycle_id,
+        persists sarvam_analytics_interaction_id, and downloads the WAV into storage.
+        """
+        try:
+            resolved_interaction_id: Optional[str] = None
+            now_utc = datetime.now(timezone.utc)
+            start_iso = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_iso = (now_utc + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            for delay in retry_delays:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                page = await self.sarvam.fetch_analytics_attempts(
+                    start_datetime=start_iso,
+                    end_datetime=end_iso,
+                    offset=0,
+                    limit=500,
+                    app_id=app_id,
+                )
+                for item in (page.get("items") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    item_attempt = str(item.get("attempt_id") or "").strip()
+                    item_user = str(item.get("user_identifier") or item.get("bot_contact_identifier") or "").strip()
+                    cand_iid = str(item.get("interaction_id") or "").strip()
+                    if not cand_iid or cand_iid == "NO_INTERACTION_ID":
+                        continue
+                    if (attempt_id and item_attempt == attempt_id) or (cycle_id and item_user == cycle_id):
+                        resolved_interaction_id = cand_iid
+                        break
+                if resolved_interaction_id:
+                    break
+
+            if not resolved_interaction_id:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "recording_download",
+                    tenant_id=tenant_id,
+                    screening_cycle_id=cycle_id,
+                    reconciliation_outcome="interaction_id_unresolved",
+                )
+                return
+
+            await asyncio.to_thread(
+                lambda: (
+                    self.supabase.table("screening_call_interactions")
+                    .update({"sarvam_analytics_interaction_id": resolved_interaction_id})
+                    .eq("tenant_id", tenant_id)
+                    .eq("sarvam_interaction_id", attempt_id)
+                    .execute()
+                )
+            )
+            await self._download_and_store_recording(
+                interaction_id=resolved_interaction_id,
+                cycle_id=cycle_id,
+                tenant_id=tenant_id,
+                app_id=app_id,
+                retry_delays=(0, 10, 20),
+            )
+        except Exception as exc:
+            logger.exception(f"Background recording lookup failed for cycle '{cycle_id}': {exc}")
 
     SIGNED_URL_TTL_SECONDS = 900
 
@@ -1589,12 +1704,14 @@ class ScreeningService:
             .execute()
         ).data or []
 
-        latest_cycle = cycles[0] if cycles else None
+        non_cancelled_cycles = [c for c in cycles if c.get("status") != "CANCELLED"]
+        latest_cycle = non_cancelled_cycles[0] if non_cancelled_cycles else (cycles[0] if cycles else None)
         latest_result = None
         all_results = []
         recordings = []
 
-        # 1. Fetch latest assessment / screening result for this application
+        # 1. Fetch screening results; tie latest_result to latest_cycle so force-rescreen
+        #    never displays an older cycle's result while the new cycle is active/failed.
         res = (
             self.supabase.table("screening_results")
             .select("id, cycle_id, match_score, recommendation, notes, created_at")
@@ -1604,9 +1721,15 @@ class ScreeningService:
             .execute()
         )
         all_results = res.data or []
-        latest_result = all_results[0] if all_results else None
+        if latest_cycle:
+            latest_result = next(
+                (r for r in all_results if r.get("cycle_id") == latest_cycle["id"]),
+                None,
+            )
+        else:
+            latest_result = all_results[0] if all_results else None
 
-        if not latest_result and latest_cycle:
+        if not latest_result and latest_cycle and latest_cycle.get("status") == "COMPLETED":
             res_c = (
                 self.supabase.table("screening_results")
                 .select("id, cycle_id, match_score, recommendation, notes, created_at")
@@ -1616,7 +1739,8 @@ class ScreeningService:
             )
             if res_c.data:
                 latest_result = res_c.data[0]
-                all_results = res_c.data
+                if not all_results:
+                    all_results = res_c.data
 
         # 2. Fetch all voice recordings for this application across all attempts, ordered latest first
         app_recs = (

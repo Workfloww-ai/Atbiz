@@ -133,6 +133,29 @@ interface Candidate {
   other_locations?: any[];
 }
 
+interface DuplicateAuditEvent {
+  id: string;
+  candidate_id: string;
+  candidate_name?: string;
+  candidate_phone?: string;
+  candidate_email?: string;
+  uploaded_file_id: string;
+  matched_file_id?: string | null;
+  detection_type: "drive_file_id_match" | "file_hash_match" | "identity_match" | string;
+  matched_fields: string[];
+  matching_score?: number | null;
+  uploaded_file_name?: string | null;
+  matched_file_name?: string | null;
+  uploaded_folder_path?: string | null;
+  matched_folder_path?: string | null;
+  action_taken: string;
+  fields_backfilled?: string[];
+  fields_changed?: Record<string, { existing?: string; uploaded?: string }>;
+  application_id?: string | null;
+  application_created?: boolean;
+  created_at: string;
+}
+
 interface SyncStatus {
   is_scheduler_active: boolean;
   sync_interval_hours: number;
@@ -145,6 +168,21 @@ interface SyncStatus {
   candidates_with_duplicates?: number;
   last_synced_resumes_count?: number;
 }
+
+const DETECTION_LABELS: Record<string, string> = {
+  drive_file_id_match: "Duplicate – File ID Match",
+  file_hash_match: "Duplicate – Content Match",
+  identity_match: "Duplicate – Identity Match",
+};
+
+const ACTION_LABELS: Record<string, string> = {
+  skipped: "Skipped",
+  path_updated: "Path Updated",
+  duplicate_content_detected: "Duplicate Content Detected",
+  existing_candidate_updated: "Existing Candidate Updated",
+  existing_candidate_matched: "Existing Candidate Matched",
+  application_created: "Application Created",
+};
 
 const API_BASE = "";
 
@@ -429,6 +467,13 @@ export default function ResumeDeskDashboard() {
 
   // Modals & Drawers
   const [activeCandidate, setActiveCandidate] = useState<Candidate | null>(null);
+  const [candidateDuplicates, setCandidateDuplicates] = useState<DuplicateAuditEvent[]>([]);
+  const [loadingCandidateDuplicates, setLoadingCandidateDuplicates] = useState(false);
+  const [expandedDuplicateId, setExpandedDuplicateId] = useState<string | null>(null);
+  const [showDuplicateAuditModal, setShowDuplicateAuditModal] = useState(false);
+  const [duplicateAuditEvents, setDuplicateAuditEvents] = useState<DuplicateAuditEvent[]>([]);
+  const [loadingDuplicateAudit, setLoadingDuplicateAudit] = useState(false);
+  const [duplicateTypeFilter, setDuplicateTypeFilter] = useState<string>("all");
   const [statusHistory, setStatusHistory] = useState<StatusHistoryEntry[]>([]);
   const [loadingStatusHistory, setLoadingStatusHistory] = useState(false);
   const [notesModalCandidate, setNotesModalCandidate] = useState<Candidate | null>(null);
@@ -696,17 +741,31 @@ export default function ResumeDeskDashboard() {
         if (isDeveloper && profile?.tenant_id) {
           headers["X-Tenant-Id"] = profile.tenant_id;
         }
-        const res = await fetch(`${API_BASE}/api/candidates/${activeCandidate.id}/status-history`, { headers });
-        if (res.ok && !cancelled) {
-          const data = await res.json();
+        const [histRes, dupRes] = await Promise.all([
+          fetch(`${API_BASE}/api/candidates/${activeCandidate.id}/status-history`, { headers }),
+          fetch(`${API_BASE}/api/ingest/duplicates?candidate_id=${activeCandidate.id}&limit=25`, { headers }),
+        ]);
+        if (histRes.ok && !cancelled) {
+          const data = await histRes.json();
           setStatusHistory(data.history || []);
+        }
+        if (dupRes.ok && !cancelled) {
+          const dupData = await dupRes.json();
+          const evs: DuplicateAuditEvent[] = dupData.events || [];
+          setCandidateDuplicates(evs);
+          setExpandedDuplicateId(evs[0]?.id || null);
         }
       } catch (err) {
         console.error("Error fetching status history:", err);
       } finally {
-        if (!cancelled) setLoadingStatusHistory(false);
+        if (!cancelled) {
+          setLoadingStatusHistory(false);
+          setLoadingCandidateDuplicates(false);
+        }
       }
     };
+    setCandidateDuplicates([]);
+    setLoadingCandidateDuplicates(true);
     loadHistory();
     return () => {
       cancelled = true;
@@ -2108,16 +2167,35 @@ export default function ResumeDeskDashboard() {
                       ({syncStatus?.total_candidates ?? 0} unique)
                     </span>
                   </span>
-                  <span
-                    className="inline-flex items-center gap-1 text-amber-900 font-medium bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200"
-                    title={`${syncStatus?.total_duplicates ?? 0} duplicate resumes blocked across ${syncStatus?.candidates_with_duplicates ?? 0} candidates`}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setShowDuplicateAuditModal(true);
+                      setLoadingDuplicateAudit(true);
+                      try {
+                        const headers: Record<string, string> = {};
+                        if (session?.access_token) headers["Authorization"] = `Bearer ${session.access_token}`;
+                        if (isDeveloper && profile?.tenant_id) headers["X-Tenant-Id"] = profile.tenant_id;
+                        const res = await fetch(`${API_BASE}/api/ingest/duplicates?limit=100`, { headers });
+                        if (res.ok) {
+                          const data = await res.json();
+                          setDuplicateAuditEvents(data.events || []);
+                        }
+                      } catch (e) {
+                        console.error("Error loading duplicate audit events:", e);
+                      } finally {
+                        setLoadingDuplicateAudit(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-amber-900 font-medium bg-amber-50 hover:bg-amber-100 px-2 py-0.5 rounded-full border border-amber-200 transition-colors cursor-pointer"
+                    title={`Click to inspect ${syncStatus?.total_duplicates ?? 0} duplicate resumes across ${syncStatus?.candidates_with_duplicates ?? 0} candidates`}
                   >
                     <span className="text-amber-500 font-bold">⚠️</span>
                     <span className="font-semibold text-amber-950">
                       {syncStatus?.total_duplicates ?? 0}
                     </span>
                     <span>duplicates</span>
-                  </span>
+                  </button>
                   {driveChanges.length > 0 && (() => {
                     const added = driveChanges.filter((e) => e.event_type === "added").length;
                     const edited = driveChanges.filter((e) => e.event_type === "edited").length;
@@ -2479,15 +2557,15 @@ export default function ResumeDeskDashboard() {
                                       </span>
                                     )}
 
-                                    {/* {hasDuplicate && (
-                                  <span
-                                    title={`Duplicate resume uploaded in: ${(attrs.duplicate_files || []).join(", ")}`}
-                                    className="px-1.5 py-0.2 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded flex items-center gap-1 shadow-2xs"
-                                  >
-                                    <AlertCircle className="w-2.5 h-2.5 text-amber-700" />
-                                    <span>Duplicate in Drive</span>
-                                  </span>
-                                )} */}
+                                    {hasDuplicate && (
+                                      <span
+                                        title={`Duplicate detected in: ${(attrs.duplicate_files || []).join(", ")}`}
+                                        className="px-1.5 py-0.2 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded flex items-center gap-1 shadow-2xs"
+                                      >
+                                        <AlertCircle className="w-2.5 h-2.5 text-amber-700" />
+                                        <span>Duplicate</span>
+                                      </span>
+                                    )}
                                   </div>
 
                                   {displayPath && (
@@ -2907,29 +2985,140 @@ export default function ResumeDeskDashboard() {
                 </div>
               )}
 
-              {/* Duplicate in Drive Alert Card */}
-              {((activeCandidate.flags || []).includes("duplicate_resume_uploaded") ||
+              {/* Duplicate Detection & Audit Card */}
+              {(loadingCandidateDuplicates ||
+                candidateDuplicates.length > 0 ||
+                (activeCandidate.flags || []).includes("duplicate_resume_uploaded") ||
                 ((activeCandidate.extracted_attributes?.duplicate_files || []).length > 0)) && (
-                  <div className="p-3 bg-amber-50 border border-amber-300 rounded shadow-2xs">
-                    <div className="flex items-center gap-1.5 text-amber-900 font-semibold text-xs mb-1">
-                      <AlertCircle className="w-4 h-4 text-amber-600" />
-                      <span>Duplicate Resume Uploaded in Google Drive</span>
-                    </div>
-                    <p className="text-[11px] text-amber-800 mb-1.5">
-                      This candidate was already present in the dashboard. Duplicate resume uploads were blocked from creating another entry:
-                    </p>
-                    <div className="space-y-1">
-                      {(activeCandidate.extracted_attributes?.duplicate_files || []).map(
-                        (p: string, i: number) => (
-                          <div
-                            key={i}
-                            className="bg-amber-100/80 text-amber-900 px-2 py-1 rounded text-[11px] font-mono break-all border border-amber-200"
-                          >
-                            {p}
-                          </div>
-                        )
+                  <div className="p-3 bg-amber-50 border border-amber-300 rounded shadow-2xs space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-amber-950 font-semibold text-xs">
+                        <AlertCircle className="w-4 h-4 text-amber-600" />
+                        <span>Duplicate Detection Audit ({candidateDuplicates.length || (activeCandidate.extracted_attributes?.duplicate_files || []).length})</span>
+                      </div>
+                      {loadingCandidateDuplicates && (
+                        <span className="text-[10px] text-amber-700">Loading details...</span>
                       )}
                     </div>
+
+                    {candidateDuplicates.length > 0 ? (
+                      <div className="space-y-2">
+                        {candidateDuplicates.map((ev) => {
+                          const isExpanded = expandedDuplicateId === ev.id;
+                          const matchedSet = new Set(ev.matched_fields || []);
+                          const isIdentity = ev.detection_type === "identity_match";
+                          return (
+                            <div key={ev.id} className="bg-white/90 border border-amber-200 rounded p-2 text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedDuplicateId(isExpanded ? null : ev.id)}
+                                className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                                      {DETECTION_LABELS[ev.detection_type] || ev.detection_type}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                      {ACTION_LABELS[ev.action_taken] || ev.action_taken}
+                                    </span>
+                                    {ev.application_created && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-50 text-blue-800 border border-blue-200">
+                                        Application Created
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="font-mono text-[10px] text-slate-700 truncate mt-1">
+                                    {ev.uploaded_file_name || ev.uploaded_file_id}
+                                  </p>
+                                </div>
+                                <span className="text-[10px] text-amber-800 font-medium shrink-0">
+                                  {isExpanded ? "Hide" : "Details"}
+                                </span>
+                              </button>
+
+                              {isExpanded && (
+                                <div className="mt-2 pt-2 border-t border-amber-100 space-y-1.5 text-[11px]">
+                                  <div className="grid grid-cols-2 gap-x-2 gap-y-1">
+                                    <span className="text-slate-500">Uploaded File:</span>
+                                    <span className="font-mono text-slate-900 break-all">{ev.uploaded_file_name || ev.uploaded_file_id}</span>
+
+                                    <span className="text-slate-500">Existing Resume:</span>
+                                    <span className="font-mono text-slate-900 break-all">{ev.matched_file_name || ev.matched_file_id || "—"}</span>
+
+                                    <span className="text-slate-500">Uploaded Path:</span>
+                                    <span className="font-mono text-slate-700 break-all">{ev.uploaded_folder_path || "—"}</span>
+
+                                    <span className="text-slate-500">Existing Path:</span>
+                                    <span className="font-mono text-slate-700 break-all">{ev.matched_folder_path || "—"}</span>
+
+                                    {isIdentity && (
+                                      <>
+                                        <span className="text-slate-500">Mobile Match:</span>
+                                        <span className={matchedSet.has("mobile") ? "text-emerald-700 font-semibold" : "text-slate-500"}>
+                                          {matchedSet.has("mobile") ? "Yes (+4)" : "No"}
+                                        </span>
+
+                                        <span className="text-slate-500">Email Match:</span>
+                                        <span className={matchedSet.has("email") ? "text-emerald-700 font-semibold" : "text-slate-500"}>
+                                          {matchedSet.has("email") ? "Yes (+4)" : "No"}
+                                        </span>
+
+                                        <span className="text-slate-500">Name Match:</span>
+                                        <span className={matchedSet.has("name") ? "text-emerald-700 font-semibold" : "text-slate-500"}>
+                                          {matchedSet.has("name") ? "Yes (+2)" : "No"}
+                                        </span>
+
+                                        <span className="text-slate-500">Matching Score:</span>
+                                        <span className="font-semibold text-slate-900">
+                                          {ev.matching_score != null ? `${ev.matching_score}/10` : "—"}
+                                        </span>
+                                      </>
+                                    )}
+
+                                    {ev.fields_backfilled && ev.fields_backfilled.length > 0 && (
+                                      <>
+                                        <span className="text-slate-500">Fields Backfilled:</span>
+                                        <span className="text-emerald-800 font-medium">{ev.fields_backfilled.join(", ")}</span>
+                                      </>
+                                    )}
+
+                                    {ev.fields_changed && Object.keys(ev.fields_changed).length > 0 && (
+                                      <>
+                                        <span className="text-slate-500">Changed Info:</span>
+                                        <span className="text-amber-900">
+                                          {Object.entries(ev.fields_changed)
+                                            .map(([k, v]) => `${k}: "${v?.existing || ""}" → "${v?.uploaded || ""}"`)
+                                            .join("; ")}
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <>
+                        <p className="text-[11px] text-amber-800">
+                          This candidate was already present in the dashboard. Duplicate resume uploads were linked to this record:
+                        </p>
+                        <div className="space-y-1">
+                          {(activeCandidate.extracted_attributes?.duplicate_files || []).map(
+                            (p: string, i: number) => (
+                              <div
+                                key={i}
+                                className="bg-amber-100/80 text-amber-900 px-2 py-1 rounded text-[11px] font-mono break-all border border-amber-200"
+                              >
+                                {p}
+                              </div>
+                            )
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -3770,6 +3959,134 @@ export default function ResumeDeskDashboard() {
         onDownloadPdf={handleDownloadReportPdf}
         downloadingPdf={downloadingReportPdf}
       />
+
+      {/* Global Duplicate Audit Modal */}
+      {showDuplicateAuditModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[85vh] flex flex-col">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600" />
+                  <span>Duplicate Detection Audit Log</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  File-level explanation of every duplicate detected across Google Drive File ID, Content Hash, and Candidate Identity.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDuplicateAuditModal(false)}
+                className="text-slate-400 hover:text-slate-700 text-sm font-semibold px-2 py-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="px-5 py-2.5 border-b border-slate-100 flex items-center gap-2 flex-wrap bg-slate-50/70">
+              {[
+                { key: "all", label: "All" },
+                { key: "identity_match", label: "Duplicate – Identity Match" },
+                { key: "file_hash_match", label: "Duplicate – Content Match" },
+                { key: "drive_file_id_match", label: "Duplicate – File ID Match" },
+              ].map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setDuplicateTypeFilter(tab.key)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                    duplicateTypeFilter === tab.key
+                      ? "bg-amber-100 text-amber-950 border-amber-300"
+                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-3 flex-1">
+              {loadingDuplicateAudit ? (
+                <p className="text-xs text-slate-500 text-center py-8">Loading duplicate audit events...</p>
+              ) : (
+                (() => {
+                  const filtered = duplicateAuditEvents.filter(
+                    (ev) => duplicateTypeFilter === "all" || ev.detection_type === duplicateTypeFilter
+                  );
+                  if (filtered.length === 0) {
+                    return (
+                      <p className="text-xs text-slate-500 text-center py-8">
+                        No duplicate audit events recorded for this filter yet.
+                      </p>
+                    );
+                  }
+                  return filtered.map((ev) => {
+                    const matchedSet = new Set(ev.matched_fields || []);
+                    return (
+                      <div key={ev.id} className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/50 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-slate-900">{ev.candidate_name || "Candidate"}</span>
+                            <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                              {DETECTION_LABELS[ev.detection_type] || ev.detection_type}
+                            </span>
+                            <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
+                              {ACTION_LABELS[ev.action_taken] || ev.action_taken}
+                            </span>
+                            {ev.application_created && (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-blue-50 text-blue-800 border border-blue-200">
+                                Application Created
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-400">
+                            {new Date(ev.created_at).toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px] bg-white p-2.5 rounded border border-slate-200">
+                          <div>
+                            <span className="text-slate-500">Uploaded File: </span>
+                            <span className="font-mono text-slate-900">{ev.uploaded_file_name || ev.uploaded_file_id}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">Existing Resume: </span>
+                            <span className="font-mono text-slate-900">{ev.matched_file_name || ev.matched_file_id || "—"}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">Uploaded Path: </span>
+                            <span className="font-mono text-slate-700 break-all">{ev.uploaded_folder_path || "—"}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">Existing Path: </span>
+                            <span className="font-mono text-slate-700 break-all">{ev.matched_folder_path || "—"}</span>
+                          </div>
+                          {ev.detection_type === "identity_match" && (
+                            <div className="md:col-span-2 flex items-center gap-4 flex-wrap pt-1 border-t border-slate-100">
+                              <span>
+                                Mobile Match: <strong className={matchedSet.has("mobile") ? "text-emerald-700" : "text-slate-500"}>{matchedSet.has("mobile") ? "Yes" : "No"}</strong>
+                              </span>
+                              <span>
+                                Email Match: <strong className={matchedSet.has("email") ? "text-emerald-700" : "text-slate-500"}>{matchedSet.has("email") ? "Yes" : "No"}</strong>
+                              </span>
+                              <span>
+                                Name Match: <strong className={matchedSet.has("name") ? "text-emerald-700" : "text-slate-500"}>{matchedSet.has("name") ? "Yes" : "No"}</strong>
+                              </span>
+                              <span>
+                                Score: <strong>{ev.matching_score != null ? `${ev.matching_score}/10` : "—"}</strong>
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  });
+                })()
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
