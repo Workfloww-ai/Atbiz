@@ -690,6 +690,23 @@ class ScreeningService:
                 else:
                     raise exc
 
+            # Reset application stage on force_rescreen so stale 'interviewed' stage doesn't mask the new cycle
+            if force_rescreen and accepted:
+                rescreen_app_ids = [item["application_id"] for item in accepted]
+                try:
+                    await asyncio.to_thread(
+                        lambda ids=rescreen_app_ids: (
+                            self.supabase.table("applications")
+                            .update({"stage": "interview_scheduled"})
+                            .eq("tenant_id", tenant_id)
+                            .in_("id", ids)
+                            .in_("stage", ["applied", "screened", "interview_scheduled", "interviewed"])
+                            .execute()
+                        )
+                    )
+                except Exception as stg_err:
+                    logger.warning(f"Could not reset application stage on force_rescreen: {stg_err}")
+
         dispatch_started = time.monotonic()
 
         # 8. Automated Stream Cohort API Submission (POST /cohorts/stream)
@@ -1214,6 +1231,23 @@ class ScreeningService:
                 else:
                     raise exc
 
+            # Reset application stage on force_rescreen so stale 'interviewed' stage doesn't mask the new cycle
+            if force_rescreen and accepted:
+                rescreen_app_ids = [item["application_id"] for item in accepted]
+                try:
+                    await asyncio.to_thread(
+                        lambda ids=rescreen_app_ids: (
+                            self.supabase.table("applications")
+                            .update({"stage": "interview_scheduled"})
+                            .eq("tenant_id", tenant_id)
+                            .in_("id", ids)
+                            .in_("stage", ["applied", "screened", "interview_scheduled", "interviewed"])
+                            .execute()
+                        )
+                    )
+                except Exception as stg_err:
+                    logger.warning(f"Could not reset application stage on force_rescreen: {stg_err}")
+
         # 6. Log Webhook Audit Record in screening_webhook_events
         try:
             verified_ts = int(sarvam_timestamp.strip()) if (sarvam_timestamp and sarvam_timestamp.strip().isdigit()) else int(datetime.now(timezone.utc).timestamp())
@@ -1589,12 +1623,14 @@ class ScreeningService:
             .execute()
         ).data or []
 
-        latest_cycle = cycles[0] if cycles else None
+        non_cancelled_cycles = [c for c in cycles if c.get("status") != "CANCELLED"]
+        latest_cycle = non_cancelled_cycles[0] if non_cancelled_cycles else (cycles[0] if cycles else None)
         latest_result = None
         all_results = []
         recordings = []
 
-        # 1. Fetch latest assessment / screening result for this application
+        # 1. Fetch screening results; tie latest_result to latest_cycle so force-rescreen
+        #    never displays an older cycle's result while the new cycle is active/failed.
         res = (
             self.supabase.table("screening_results")
             .select("id, cycle_id, match_score, recommendation, notes, created_at")
@@ -1604,9 +1640,15 @@ class ScreeningService:
             .execute()
         )
         all_results = res.data or []
-        latest_result = all_results[0] if all_results else None
+        if latest_cycle:
+            latest_result = next(
+                (r for r in all_results if r.get("cycle_id") == latest_cycle["id"]),
+                None,
+            )
+        else:
+            latest_result = all_results[0] if all_results else None
 
-        if not latest_result and latest_cycle:
+        if not latest_result and latest_cycle and latest_cycle.get("status") == "COMPLETED":
             res_c = (
                 self.supabase.table("screening_results")
                 .select("id, cycle_id, match_score, recommendation, notes, created_at")
@@ -1616,7 +1658,8 @@ class ScreeningService:
             )
             if res_c.data:
                 latest_result = res_c.data[0]
-                all_results = res_c.data
+                if not all_results:
+                    all_results = res_c.data
 
         # 2. Fetch all voice recordings for this application across all attempts, ordered latest first
         app_recs = (

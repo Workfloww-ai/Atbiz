@@ -368,3 +368,56 @@ def acknowledge_drive_change_events(
         return {"status": "error", "detail": str(e)}
 
 
+@router.get("/duplicates")
+def list_duplicate_audit_events(
+    limit: int = 50,
+    offset: int = 0,
+    candidate_id: Optional[str] = None,
+    detection_type: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Returns persistent, file-level duplicate detection audit events with candidate context."""
+    t_id = resolve_tenant_id(user, tenant_id)
+    sb = get_supabase()
+    try:
+        q = sb.table("duplicate_audit_events").select(
+            "id, candidate_id, uploaded_file_id, matched_file_id, detection_type, "
+            "matched_fields, matching_score, uploaded_file_name, matched_file_name, "
+            "uploaded_folder_path, matched_folder_path, action_taken, "
+            "fields_backfilled, fields_changed, application_id, application_created, created_at",
+            count="exact",
+        ).eq("tenant_id", t_id)
+
+        if candidate_id:
+            q = q.eq("candidate_id", candidate_id)
+        if detection_type:
+            q = q.eq("detection_type", detection_type)
+
+        res = q.order("created_at", desc=True).range(offset, offset + max(1, min(limit, 200)) - 1).execute()
+        events = res.data or []
+
+        cand_ids = list({e["candidate_id"] for e in events if e.get("candidate_id")})
+        cand_map = {}
+        if cand_ids:
+            c_res = sb.table("candidates").select(
+                "id, first_name, last_name, phone, email, drive_folder_path"
+            ).eq("tenant_id", t_id).in_("id", cand_ids).execute()
+            for c in (c_res.data or []):
+                cand_map[c["id"]] = c
+
+        for ev in events:
+            c = cand_map.get(ev.get("candidate_id")) or {}
+            ev["candidate_name"] = f"{c.get('first_name') or ''} {c.get('last_name') or ''}".strip() or "Candidate"
+            ev["candidate_phone"] = c.get("phone")
+            ev["candidate_email"] = c.get("email")
+
+        return {
+            "events": events,
+            "total": res.count if res.count is not None else len(events),
+        }
+    except Exception as e:
+        return {"events": [], "total": 0, "error": str(e)}
+
+
+
