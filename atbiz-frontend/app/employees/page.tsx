@@ -45,6 +45,8 @@ interface EmployeeItem {
   site_name: string;
   site_address: string;
   designation: string;
+  gross_salary_monthly?: number | null;
+  ctc_annual?: number | null;
   assignment_start_date?: string | null;
   created_at?: string | null;
 }
@@ -815,6 +817,7 @@ export default function EmployeesHeadcountPage() {
                     <th className="py-2.5 px-4">Client Code</th>
                     <th className="py-2.5 px-4">Employee</th>
                     <th className="py-2.5 px-4">Designation</th>
+                    <th className="py-2.5 px-4">Salary</th>
                     <th className="py-2.5 px-4">Client &amp; Site</th>
                     <th className="py-2.5 px-4">Assigned Site Address</th>
                     <th className="py-2.5 px-4">Joining Date</th>
@@ -896,6 +899,24 @@ export default function EmployeesHeadcountPage() {
                       </td>
                       <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
                         {emp.designation}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {emp.gross_salary_monthly != null || emp.ctc_annual != null ? (
+                          <div>
+                            {emp.gross_salary_monthly != null && (
+                              <div className="font-semibold text-slate-800">
+                                ₹{Number(emp.gross_salary_monthly).toLocaleString("en-IN")}/mo
+                              </div>
+                            )}
+                            {emp.ctc_annual != null && (
+                              <div className="text-[11px] text-slate-500">
+                                CTC: ₹{Number(emp.ctc_annual).toLocaleString("en-IN")}/yr
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-medium text-slate-800">{emp.client_name}</div>

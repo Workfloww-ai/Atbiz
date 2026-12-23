@@ -167,6 +167,63 @@ def list_employees_headcount(
         except Exception:
             att_sites_map = {}
 
+    all_case_ids = list({e["onboarding_case_id"] for e in raw_employees if e.get("onboarding_case_id")})
+    all_candidate_ids = list({e["candidate_id"] for e in raw_employees if e.get("candidate_id")})
+    case_to_app: Dict[str, str] = {}
+    cand_to_app: Dict[str, str] = {}
+    if all_case_ids or all_candidate_ids:
+        try:
+            if all_candidate_ids:
+                oc_res = (
+                    supabase.table("onboarding_cases")
+                    .select("id, application_id, candidate_id")
+                    .eq("tenant_id", t_id)
+                    .in_("candidate_id", all_candidate_ids)
+                    .order("created_at", desc=True)
+                    .execute()
+                )
+                for oc in oc_res.data or []:
+                    if oc.get("id") and oc.get("application_id"):
+                        case_to_app[oc["id"]] = oc["application_id"]
+                    if oc.get("candidate_id") and oc.get("application_id") and oc["candidate_id"] not in cand_to_app:
+                        cand_to_app[oc["candidate_id"]] = oc["application_id"]
+            missing_case_ids = [cid for cid in all_case_ids if cid not in case_to_app]
+            if missing_case_ids:
+                oc_res2 = (
+                    supabase.table("onboarding_cases")
+                    .select("id, application_id, candidate_id")
+                    .eq("tenant_id", t_id)
+                    .in_("id", missing_case_ids)
+                    .execute()
+                )
+                for oc in oc_res2.data or []:
+                    if oc.get("id") and oc.get("application_id"):
+                        case_to_app[oc["id"]] = oc["application_id"]
+        except Exception:
+            pass
+
+    all_app_ids = list(set(case_to_app.values()) | set(cand_to_app.values()))
+    offers_by_app: Dict[str, Dict[str, Any]] = {}
+    if all_app_ids:
+        try:
+            off_res = (
+                supabase.table("offers")
+                .select("id, application_id, gross_salary_monthly, ctc_annual, offer_status")
+                .eq("tenant_id", t_id)
+                .in_("application_id", all_app_ids)
+                .order("created_at", desc=True)
+                .execute()
+            )
+            for o in off_res.data or []:
+                app_id = o.get("application_id")
+                if not app_id:
+                    continue
+                existing_offer = offers_by_app.get(app_id)
+                if not existing_offer or (existing_offer.get("offer_status") != "accepted" and o.get("offer_status") == "accepted"):
+                    offers_by_app[app_id] = o
+        except Exception:
+            offers_by_app = {}
+
     current_month_prefix = date.today().isoformat()[:7]
     enriched: List[Dict[str, Any]] = []
 
@@ -200,6 +257,11 @@ def list_employees_headcount(
 
         f_id = assign.get("floor_id")
         floor_row = floors_map.get(f_id, {}) if f_id else {}
+        app_id = (
+            case_to_app.get(e.get("onboarding_case_id") or "")
+            or cand_to_app.get(e.get("candidate_id") or "")
+        )
+        offer_row = offers_by_app.get(app_id, {}) if app_id else {}
         full_name = f"{e.get('first_name') or ''} {e.get('last_name') or ''}".strip() or "Employee"
         enriched.append(
             {
@@ -230,6 +292,16 @@ def list_employees_headcount(
                 "floor_name": floor_row.get("floor_name") or "",
                 "site_address": site_address,
                 "designation": assign.get("designation") or "Employee",
+                "gross_salary_monthly": (
+                    e.get("gross_salary_monthly")
+                    if e.get("gross_salary_monthly") is not None
+                    else offer_row.get("gross_salary_monthly")
+                ),
+                "ctc_annual": (
+                    e.get("ctc_annual")
+                    if e.get("ctc_annual") is not None
+                    else offer_row.get("ctc_annual")
+                ),
                 "assignment_start_date": assign.get("start_date"),
                 "created_at": e.get("created_at"),
             }

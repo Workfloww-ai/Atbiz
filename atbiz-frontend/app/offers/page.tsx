@@ -147,6 +147,8 @@ interface OfferRecord {
   client_name: string;
   site_id: string;
   site_name: string;
+  attendance_site_id?: string | null;
+  address_snapshot?: string | null;
   template_id?: string | null;
   template_name?: string;
   designation: string;
@@ -275,6 +277,198 @@ function formatInr(n: number): string {
   return n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+interface AttendanceSiteOption {
+  id: string;
+  client_id: string;
+  state_site_id: string;
+  code: string;
+  name: string;
+  address: string;
+  status: string;
+}
+
+function computeAnnexureTotals(values: AnnexureValuesMap) {
+  const num = (v: string) => {
+    const parsed = parseFloat(v);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const sumSection = (sec: "A" | "B" | "D") => {
+    let monthly = 0;
+    let annual = 0;
+    for (const item of ANNEXURE_A_ITEMS) {
+      if (item.section !== sec) continue;
+      const row = values[item.key];
+      if (row) {
+        monthly += num(row.monthly);
+        annual += num(row.annual);
+      }
+    }
+    return { monthly, annual };
+  };
+  const A = sumSection("A");
+  const B = sumSection("B");
+  const D = sumSection("D");
+  const C = { monthly: A.monthly - B.monthly, annual: A.annual - B.annual };
+  const E = { monthly: A.monthly + D.monthly, annual: A.annual + D.annual };
+  return { A, B, C, D, E };
+}
+
+function annexureValuesFromBreakup(salaryBreakup?: Record<string, any> | null): AnnexureValuesMap {
+  const map = createEmptyAnnexureValues();
+  const rows = salaryBreakup?._annexure_a?.rows;
+  if (!rows || typeof rows !== "object") return map;
+  for (const item of ANNEXURE_A_ITEMS) {
+    const r = rows[item.key];
+    if (r && typeof r === "object") {
+      const m = Number(r.monthly ?? 0);
+      const a = Number(r.annual ?? 0);
+      map[item.key] = {
+        monthly: Number.isFinite(m) && m !== 0 ? String(m) : "",
+        annual: Number.isFinite(a) && a !== 0 ? String(a) : "",
+      };
+    }
+  }
+  return map;
+}
+
+function buildAnnexurePayload(values: AnnexureValuesMap): Record<string, { monthly: number; annual: number }> {
+  const payload: Record<string, { monthly: number; annual: number }> = {};
+  for (const item of ANNEXURE_A_ITEMS) {
+    const row = values[item.key];
+    const m = parseFloat(row?.monthly || "0");
+    const a = parseFloat(row?.annual || "0");
+    payload[item.key] = {
+      monthly: Number.isFinite(m) ? m : 0,
+      annual: Number.isFinite(a) ? a : 0,
+    };
+  }
+  return payload;
+}
+
+function updateAnnexureMonthly(prev: AnnexureValuesMap, key: string, val: string): AnnexureValuesMap {
+  const trimmed = val.trim();
+  let annual = "";
+  if (trimmed !== "") {
+    const parsed = parseFloat(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      annual = String(Math.round(parsed * 12 * 100) / 100);
+    }
+  }
+  return {
+    ...prev,
+    [key]: { ...prev[key], monthly: val, annual },
+  };
+}
+
+function updateAnnexureAnnual(prev: AnnexureValuesMap, key: string, val: string): AnnexureValuesMap {
+  return {
+    ...prev,
+    [key]: { ...prev[key], annual: val },
+  };
+}
+
+function AnnexureATable({
+  values,
+  totals,
+  onMonthlyChange,
+  onAnnualChange,
+}: {
+  values: AnnexureValuesMap;
+  totals: ReturnType<typeof computeAnnexureTotals>;
+  onMonthlyChange: (key: string, val: string) => void;
+  onAnnualChange: (key: string, val: string) => void;
+}) {
+  const renderRows = (section: "A" | "B" | "D") =>
+    ANNEXURE_A_ITEMS.filter((i) => i.section === section).map((item) => (
+      <tr key={item.key} className="border-b border-slate-200 bg-white">
+        <td className="py-1 px-2 text-center text-slate-600 border-r border-slate-200">{item.srNo}</td>
+        <td className="py-1 px-2.5 text-slate-800 border-r border-slate-200">{item.label}</td>
+        <td className="py-1 px-1.5 border-r border-slate-200">
+          <input
+            type="number"
+            min="0"
+            step="0.01"
+            placeholder="0.00"
+            value={values[item.key]?.monthly || ""}
+            onChange={(e) => onMonthlyChange(item.key, e.target.value)}
+            className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+          />
+        </td>
+        <td className="py-1 px-1.5">
+          <input
+            type="number"
+            min="0"
+            step="0.01"
+            placeholder="0.00"
+            value={values[item.key]?.annual || ""}
+            onChange={(e) => onAnnualChange(item.key, e.target.value)}
+            className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
+          />
+        </td>
+      </tr>
+    ));
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-1.5">
+        <label className="font-semibold text-slate-700">
+          Annexure – A : Salary Package (INR)
+        </label>
+        <span className="text-[11px] text-slate-500">
+          Enter Monthly (auto-calculates Annually) or Annually amounts; totals A–E calculate automatically
+        </span>
+      </div>
+      <div className="border border-slate-300 rounded-lg overflow-hidden">
+        <table className="w-full text-xs border-collapse">
+          <thead>
+            <tr className="bg-slate-200 text-slate-900 font-bold border-b border-slate-300">
+              <th className="py-1.5 px-2 text-center w-12 border-r border-slate-300">Sr.No.</th>
+              <th className="py-1.5 px-2.5 text-left border-r border-slate-300">Particulars</th>
+              <th className="py-1.5 px-2 text-right w-32 border-r border-slate-300">Amount (Rs.) - Monthly</th>
+              <th className="py-1.5 px-2 text-right w-32">Amount (Rs.) - Annually</th>
+            </tr>
+          </thead>
+          <tbody>
+            {renderRows("A")}
+            <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+              <td className="py-1.5 px-2 border-r border-slate-300" />
+              <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Total Salary (A)</td>
+              <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(totals.A.monthly)}</td>
+              <td className="py-1.5 px-2 text-right">{formatInr(totals.A.annual)}</td>
+            </tr>
+            {renderRows("B")}
+            <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+              <td className="py-1.5 px-2 border-r border-slate-300" />
+              <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Employee Statutory Contributions (B)</td>
+              <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(totals.B.monthly)}</td>
+              <td className="py-1.5 px-2 text-right">{formatInr(totals.B.annual)}</td>
+            </tr>
+            <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+              <td className="py-1.5 px-2 border-r border-slate-300" />
+              <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Net Salary/ In Hand Salary (C = A-B)</td>
+              <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(totals.C.monthly)}</td>
+              <td className="py-1.5 px-2 text-right">{formatInr(totals.C.annual)}</td>
+            </tr>
+            {renderRows("D")}
+            <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
+              <td className="py-1.5 px-2 border-r border-slate-300" />
+              <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Employer Statutory Contributions (D)</td>
+              <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(totals.D.monthly)}</td>
+              <td className="py-1.5 px-2 text-right">{formatInr(totals.D.annual)}</td>
+            </tr>
+            <tr className="bg-slate-300/80 font-bold text-slate-950">
+              <td className="py-1.5 px-2 border-r border-slate-300" />
+              <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Total Compensation (E = A+D)</td>
+              <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(totals.E.monthly)}</td>
+              <td className="py-1.5 px-2 text-right">{formatInr(totals.E.annual)}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 const OFFER_STATUS_META: Record<
   string,
   { label: string; bg: string; text: string; border: string; dot: string }
@@ -383,9 +577,7 @@ export default function OffersPage() {
   const [formCandidateAddress, setFormCandidateAddress] = useState("");
   const [formCandidateLocation, setFormCandidateLocation] = useState("");
   const [formSiteAddress, setFormSiteAddress] = useState("");
-  const [attendanceSitesList, setAttendanceSitesList] = useState<
-    Array<{ id: string; client_id: string; state_site_id: string; code: string; name: string; address: string; status: string }>
-  >([]);
+  const [attendanceSitesList, setAttendanceSitesList] = useState<AttendanceSiteOption[]>([]);
   const [positionsList, setPositionsList] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [selectedAttendanceSiteId, setSelectedAttendanceSiteId] = useState("");
   const [showDraftSiteForm, setShowDraftSiteForm] = useState(false);
@@ -403,53 +595,14 @@ export default function OffersPage() {
   const [createError, setCreateError] = useState<string | null>(null);
 
   const handleAnnexureMonthlyChange = (key: string, val: string) => {
-    const trimmed = val.trim();
-    let annual = "";
-    if (trimmed !== "") {
-      const parsed = parseFloat(trimmed);
-      if (Number.isFinite(parsed) && parsed >= 0) {
-        const rounded = Math.round(parsed * 12 * 100) / 100;
-        annual = String(rounded);
-      }
-    }
-    setAnnexureValues((prev) => ({
-      ...prev,
-      [key]: { ...prev[key], monthly: val, annual },
-    }));
+    setAnnexureValues((prev) => updateAnnexureMonthly(prev, key, val));
   };
 
   const handleAnnexureAnnualChange = (key: string, val: string) => {
-    setAnnexureValues((prev) => ({
-      ...prev,
-      [key]: { ...prev[key], annual: val },
-    }));
+    setAnnexureValues((prev) => updateAnnexureAnnual(prev, key, val));
   };
 
-  const annexureTotals = useMemo(() => {
-    const num = (v: string) => {
-      const parsed = parseFloat(v);
-      return Number.isFinite(parsed) ? parsed : 0;
-    };
-    const sumSection = (sec: "A" | "B" | "D") => {
-      let monthly = 0;
-      let annual = 0;
-      for (const item of ANNEXURE_A_ITEMS) {
-        if (item.section !== sec) continue;
-        const row = annexureValues[item.key];
-        if (row) {
-          monthly += num(row.monthly);
-          annual += num(row.annual);
-        }
-      }
-      return { monthly, annual };
-    };
-    const A = sumSection("A");
-    const B = sumSection("B");
-    const D = sumSection("D");
-    const C = { monthly: A.monthly - B.monthly, annual: A.annual - B.annual };
-    const E = { monthly: A.monthly + D.monthly, annual: A.annual + D.annual };
-    return { A, B, C, D, E };
-  }, [annexureValues]);
+  const annexureTotals = useMemo(() => computeAnnexureTotals(annexureValues), [annexureValues]);
 
   // Offer Detail Drawer / Modal
   const [activeOfferId, setActiveOfferId] = useState<string | null>(null);
@@ -497,6 +650,10 @@ export default function OffersPage() {
     custom_template_content: "",
     revision_reason: "",
   });
+  const [editAnnexureValues, setEditAnnexureValues] = useState<AnnexureValuesMap>(() => createEmptyAnnexureValues());
+  const editAnnexureTotals = useMemo(() => computeAnnexureTotals(editAnnexureValues), [editAnnexureValues]);
+  const [editAttendanceSitesList, setEditAttendanceSitesList] = useState<AttendanceSiteOption[]>([]);
+  const [editSelectedAttendanceSiteId, setEditSelectedAttendanceSiteId] = useState("");
   const [statusReason, setStatusReason] = useState("");
 
   // Template Modal
@@ -866,6 +1023,36 @@ export default function OffersPage() {
           custom_template_content: o.template_content || "",
           revision_reason: "",
         });
+        setEditAnnexureValues(annexureValuesFromBreakup(o.salary_breakup));
+        setEditSelectedAttendanceSiteId(o.attendance_site_id || "");
+        if (o.client_id && o.site_id) {
+          const siteParams = new URLSearchParams({
+            client_id: o.client_id,
+            state_site_id: o.site_id,
+          });
+          fetch(`/api/sites?${siteParams.toString()}`, { headers: authHeaders() })
+            .then((r) => (r.ok ? r.json() : { sites: [] }))
+            .then((d) => {
+              const filtered: AttendanceSiteOption[] = (d.sites || []).filter(
+                (s: any) => s.state_site_id === o.site_id
+              );
+              setEditAttendanceSitesList(filtered);
+              if (!o.attendance_site_id) {
+                const targetAddr = (o.address_snapshot || o.site_name || "").trim().toLowerCase();
+                const matched = filtered.find(
+                  (s) =>
+                    (s.address || "").trim().toLowerCase() === targetAddr ||
+                    (s.name || "").trim().toLowerCase() === targetAddr
+                );
+                if (matched) {
+                  setEditSelectedAttendanceSiteId(matched.id);
+                }
+              }
+            })
+            .catch(() => setEditAttendanceSitesList([]));
+        } else {
+          setEditAttendanceSitesList([]);
+        }
         setSendCc([]);
         setSendCcInput("");
         setCcError(null);
@@ -893,16 +1080,7 @@ export default function OffersPage() {
     setCreateError(null);
     setCreatingOffer(true);
 
-    const annexureRowsPayload: Record<string, { monthly: number; annual: number }> = {};
-    for (const item of ANNEXURE_A_ITEMS) {
-      const row = annexureValues[item.key];
-      const m = parseFloat(row?.monthly || "0");
-      const a = parseFloat(row?.annual || "0");
-      annexureRowsPayload[item.key] = {
-        monthly: Number.isFinite(m) ? m : 0,
-        annual: Number.isFinite(a) ? a : 0,
-      };
-    }
+    const annexureRowsPayload = buildAnnexurePayload(annexureValues);
 
     try {
       const res = await fetch("/api/offers", {
@@ -1162,19 +1340,44 @@ export default function OffersPage() {
     if (!activeOfferId) return;
     setActionBusy("edit-pdf");
     setBannerError(null);
+    const editAnnexureRowsPayload = buildAnnexurePayload(editAnnexureValues);
+    const hasEditAnnexureValues = Object.values(editAnnexureRowsPayload).some(
+      (r) => r.monthly > 0 || r.annual > 0
+    );
+    const hadExistingAnnexure = Boolean(
+      activeOffer?.salary_breakup?._annexure_a?.rows &&
+      Object.keys(activeOffer.salary_breakup._annexure_a.rows).length > 0
+    );
+    const shouldSendAnnexure = hasEditAnnexureValues || hadExistingAnnexure;
+    const computedGross = shouldSendAnnexure
+      ? Math.max(0, editAnnexureTotals.A.monthly)
+      : (editOfferForm.gross_salary_monthly !== "" ? Number(editOfferForm.gross_salary_monthly) : undefined);
+    const computedCtc = shouldSendAnnexure
+      ? Math.max(0, editAnnexureTotals.E.annual)
+      : (editOfferForm.ctc_annual !== "" ? Number(editOfferForm.ctc_annual) : undefined);
+
     try {
       const patchRes = await fetch(`/api/offers/${activeOfferId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
           designation: editOfferForm.designation.trim() || undefined,
-          gross_salary_monthly:
-            editOfferForm.gross_salary_monthly !== "" ? Number(editOfferForm.gross_salary_monthly) : undefined,
-          ctc_annual: editOfferForm.ctc_annual !== "" ? Number(editOfferForm.ctc_annual) : undefined,
+          gross_salary_monthly: computedGross,
+          ctc_annual: computedCtc,
+          salary_breakup: shouldSendAnnexure
+            ? {
+                ...(activeOffer?.salary_breakup || {}),
+                _annexure_a: {
+                  rows: editAnnexureRowsPayload,
+                },
+              }
+            : undefined,
           joining_date: editOfferForm.joining_date || undefined,
           valid_until: editOfferForm.valid_until || undefined,
           candidate_address: editOfferForm.candidate_address,
           site_address: editOfferForm.site_address.trim() || undefined,
+          attendance_site_id: editSelectedAttendanceSiteId || undefined,
+          address_snapshot: editOfferForm.site_address.trim() || undefined,
           revision_reason:
             activeOffer?.offer_status === "sent"
               ? (editOfferForm.revision_reason.trim() || "Offer amended/revised after sending")
@@ -1209,8 +1412,8 @@ export default function OffersPage() {
       if (wasSent && activeOffer) {
         const orgName = (activeOffer as any).organization_name || "AT BiZ Workforce Solutions Ltd.";
         const newDesig = editOfferForm.designation.trim() || activeOffer.designation;
-        const newGross = editOfferForm.gross_salary_monthly || String(activeOffer.gross_salary_monthly ?? "");
-        const newCtc = editOfferForm.ctc_annual || String(activeOffer.ctc_annual ?? "");
+        const newGross = computedGross != null ? String(computedGross) : String(activeOffer.gross_salary_monthly ?? "");
+        const newCtc = computedCtc != null ? String(computedCtc) : String(activeOffer.ctc_annual ?? "");
         const newJoin = editOfferForm.joining_date || (activeOffer.joining_date ? String(activeOffer.joining_date).slice(0, 10) : "TBD");
         const newValid = editOfferForm.valid_until || (activeOffer.valid_until ? String(activeOffer.valid_until).slice(0, 10) : "TBD");
         const newSite = editOfferForm.site_address.trim() || activeOffer.site_name || "";
@@ -2419,146 +2622,12 @@ export default function OffersPage() {
               </div>
 
               {/* Annexure A : Salary Package */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="font-semibold text-slate-700">
-                    Annexure – A : Salary Package (INR)
-                  </label>
-                  <span className="text-[11px] text-slate-500">
-                    Enter Monthly (auto-calculates Annually) or Annually amounts; totals A–E calculate automatically
-                  </span>
-                </div>
-                <div className="border border-slate-300 rounded-lg overflow-hidden">
-                  <table className="w-full text-xs border-collapse">
-                    <thead>
-                      <tr className="bg-slate-200 text-slate-900 font-bold border-b border-slate-300">
-                        <th className="py-1.5 px-2 text-center w-12 border-r border-slate-300">Sr.No.</th>
-                        <th className="py-1.5 px-2.5 text-left border-r border-slate-300">Particulars</th>
-                        <th className="py-1.5 px-2 text-right w-32 border-r border-slate-300">Amount (Rs.) - Monthly</th>
-                        <th className="py-1.5 px-2 text-right w-32">Amount (Rs.) - Annually</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {ANNEXURE_A_ITEMS.filter((i) => i.section === "A").map((item) => (
-                        <tr key={item.key} className="border-b border-slate-200 bg-white">
-                          <td className="py-1 px-2 text-center text-slate-600 border-r border-slate-200">{item.srNo}</td>
-                          <td className="py-1 px-2.5 text-slate-800 border-r border-slate-200">{item.label}</td>
-                          <td className="py-1 px-1.5 border-r border-slate-200">
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              placeholder="0.00"
-                              value={annexureValues[item.key]?.monthly || ""}
-                              onChange={(e) => handleAnnexureMonthlyChange(item.key, e.target.value)}
-                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
-                            />
-                          </td>
-                          <td className="py-1 px-1.5">
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              placeholder="0.00"
-                              value={annexureValues[item.key]?.annual || ""}
-                              onChange={(e) => handleAnnexureAnnualChange(item.key, e.target.value)}
-                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
-                            />
-                          </td>
-                        </tr>
-                      ))}
-                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
-                        <td className="py-1.5 px-2 border-r border-slate-300" />
-                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Total Salary (A)</td>
-                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.A.monthly)}</td>
-                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.A.annual)}</td>
-                      </tr>
-
-                      {ANNEXURE_A_ITEMS.filter((i) => i.section === "B").map((item) => (
-                        <tr key={item.key} className="border-b border-slate-200 bg-white">
-                          <td className="py-1 px-2 text-center text-slate-600 border-r border-slate-200">{item.srNo}</td>
-                          <td className="py-1 px-2.5 text-slate-800 border-r border-slate-200">{item.label}</td>
-                          <td className="py-1 px-1.5 border-r border-slate-200">
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              placeholder="0.00"
-                              value={annexureValues[item.key]?.monthly || ""}
-                              onChange={(e) => handleAnnexureMonthlyChange(item.key, e.target.value)}
-                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
-                            />
-                          </td>
-                          <td className="py-1 px-1.5">
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              placeholder="0.00"
-                              value={annexureValues[item.key]?.annual || ""}
-                              onChange={(e) => handleAnnexureAnnualChange(item.key, e.target.value)}
-                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
-                            />
-                          </td>
-                        </tr>
-                      ))}
-                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
-                        <td className="py-1.5 px-2 border-r border-slate-300" />
-                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Employee Statutory Contributions (B)</td>
-                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.B.monthly)}</td>
-                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.B.annual)}</td>
-                      </tr>
-                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
-                        <td className="py-1.5 px-2 border-r border-slate-300" />
-                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Net Salary/ In Hand Salary (C = A-B)</td>
-                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.C.monthly)}</td>
-                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.C.annual)}</td>
-                      </tr>
-
-                      {ANNEXURE_A_ITEMS.filter((i) => i.section === "D").map((item) => (
-                        <tr key={item.key} className="border-b border-slate-200 bg-white">
-                          <td className="py-1 px-2 text-center text-slate-600 border-r border-slate-200">{item.srNo}</td>
-                          <td className="py-1 px-2.5 text-slate-800 border-r border-slate-200">{item.label}</td>
-                          <td className="py-1 px-1.5 border-r border-slate-200">
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              placeholder="0.00"
-                              value={annexureValues[item.key]?.monthly || ""}
-                              onChange={(e) => handleAnnexureMonthlyChange(item.key, e.target.value)}
-                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
-                            />
-                          </td>
-                          <td className="py-1 px-1.5">
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              placeholder="0.00"
-                              value={annexureValues[item.key]?.annual || ""}
-                              onChange={(e) => handleAnnexureAnnualChange(item.key, e.target.value)}
-                              className="w-full px-2 py-1 text-right border border-slate-200 rounded bg-white"
-                            />
-                          </td>
-                        </tr>
-                      ))}
-                      <tr className="bg-slate-200/80 font-bold text-slate-900 border-b border-slate-300">
-                        <td className="py-1.5 px-2 border-r border-slate-300" />
-                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Employer Statutory Contributions (D)</td>
-                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.D.monthly)}</td>
-                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.D.annual)}</td>
-                      </tr>
-                      <tr className="bg-slate-300/80 font-bold text-slate-950">
-                        <td className="py-1.5 px-2 border-r border-slate-300" />
-                        <td className="py-1.5 px-2.5 text-right border-r border-slate-300">Total Compensation (E = A+D)</td>
-                        <td className="py-1.5 px-2 text-right border-r border-slate-300">{formatInr(annexureTotals.E.monthly)}</td>
-                        <td className="py-1.5 px-2 text-right">{formatInr(annexureTotals.E.annual)}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+              <AnnexureATable
+                values={annexureValues}
+                totals={annexureTotals}
+                onMonthlyChange={handleAnnexureMonthlyChange}
+                onAnnualChange={handleAnnexureAnnualChange}
+              />
 
               <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                 <input
@@ -2743,7 +2812,7 @@ export default function OffersPage() {
                         Cancel
                       </button>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-600 mb-1">Designation</label>
                         <input
@@ -2755,29 +2824,40 @@ export default function OffersPage() {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Monthly Gross (INR)</label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="1"
-                          required
-                          value={editOfferForm.gross_salary_monthly}
-                          onChange={(e) => setEditOfferForm((f) => ({ ...f, gross_salary_monthly: e.target.value }))}
-                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
-                        />
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Site / Office Address (Place of Work)
+                        </label>
+                        <select
+                          value={editSelectedAttendanceSiteId}
+                          onChange={(e) => {
+                            const id = e.target.value;
+                            setEditSelectedAttendanceSiteId(id);
+                            const picked = editAttendanceSitesList.find((s) => s.id === id);
+                            if (picked) {
+                              setEditOfferForm((f) => ({
+                                ...f,
+                                site_address: picked.address || picked.name,
+                              }));
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-800"
+                        >
+                          <option value="">
+                            {editOfferForm.site_address && !editSelectedAttendanceSiteId
+                              ? `Current: ${editOfferForm.site_address}`
+                              : editAttendanceSitesList.length > 0
+                                ? "Select a Site..."
+                                : "No saved sites found for this Client/State"}
+                          </option>
+                          {editAttendanceSitesList.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name} — {s.address}
+                            </option>
+                          ))}
+                        </select>
                       </div>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Annual CTC (INR)</label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="1"
-                          required
-                          value={editOfferForm.ctc_annual}
-                          onChange={(e) => setEditOfferForm((f) => ({ ...f, ctc_annual: e.target.value }))}
-                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
-                        />
-                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-600 mb-1">Joining Date</label>
                         <input
@@ -2796,16 +2876,17 @@ export default function OffersPage() {
                           className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
                         />
                       </div>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Work Site / Location</label>
-                        <input
-                          type="text"
-                          value={editOfferForm.site_address}
-                          onChange={(e) => setEditOfferForm((f) => ({ ...f, site_address: e.target.value }))}
-                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
-                        />
-                      </div>
                     </div>
+                    <AnnexureATable
+                      values={editAnnexureValues}
+                      totals={editAnnexureTotals}
+                      onMonthlyChange={(key, val) =>
+                        setEditAnnexureValues((prev) => updateAnnexureMonthly(prev, key, val))
+                      }
+                      onAnnualChange={(key, val) =>
+                        setEditAnnexureValues((prev) => updateAnnexureAnnual(prev, key, val))
+                      }
+                    />
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 mb-1">Candidate Address</label>
                       <input

@@ -1287,7 +1287,7 @@ def _provision_employee_from_onboarding_case(
     if app_id:
         off_res = (
             supabase.table("offers")
-            .select("id, designation, joining_date, salary_breakup")
+            .select("id, designation, joining_date, salary_breakup, gross_salary_monthly, ctc_annual")
             .eq("tenant_id", t_id)
             .eq("application_id", app_id)
             .order("created_at", desc=True)
@@ -1343,6 +1343,8 @@ def _provision_employee_from_onboarding_case(
                 "email": (cand.get("email") or "").strip() or None,
                 "phone": (cand.get("phone") or "").strip() or "N/A",
                 "date_of_joining": joining_date,
+                "gross_salary_monthly": offer_row.get("gross_salary_monthly"),
+                "ctc_annual": offer_row.get("ctc_annual"),
                 "status": "active",
             }
             try:
@@ -1356,8 +1358,13 @@ def _provision_employee_from_onboarding_case(
                 err_msg = str(exc).lower()
                 if "uq_employees_code" in err_msg or "duplicate key" in err_msg:
                     continue
-                if "onboarding_case_id" in err_msg and ("pgrst204" in err_msg or "column" in err_msg):
-                    fallback_emp = {k: v for k, v in emp_payload.items() if k != "onboarding_case_id"}
+                if ("onboarding_case_id" in err_msg or "gross_salary_monthly" in err_msg or "ctc_annual" in err_msg) and ("pgrst204" in err_msg or "column" in err_msg):
+                    drop_keys = set()
+                    if "onboarding_case_id" in err_msg:
+                        drop_keys.add("onboarding_case_id")
+                    if "gross_salary_monthly" in err_msg or "ctc_annual" in err_msg:
+                        drop_keys.update({"gross_salary_monthly", "ctc_annual"})
+                    fallback_emp = {k: v for k, v in emp_payload.items() if k not in drop_keys}
                     try:
                         ins_res = supabase.table("employees").insert(fallback_emp).execute()
                         if ins_res.data:
