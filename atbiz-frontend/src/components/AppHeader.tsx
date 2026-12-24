@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
@@ -99,13 +99,20 @@ export default function AppHeader({
   const brandName = profile?.tenant_name || "AT BiZ";
   const logoUrl = profile?.tenant_logo_url;
 
-  const formattedDate = useMemo(() => {
-    return new Intl.DateTimeFormat("en-GB", {
-      weekday: "long",
-      day: "numeric",
-      month: "long",
-      year: "numeric",
-    }).format(new Date());
+  const [formattedDate, setFormattedDate] = useState("");
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setFormattedDate(
+        new Intl.DateTimeFormat("en-GB", {
+          weekday: "long",
+          day: "numeric",
+          month: "long",
+          year: "numeric",
+        }).format(new Date())
+      );
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   const roleLabel =
@@ -261,8 +268,12 @@ export default function AppHeader({
               {sectionMeta.title}
             </h1>
             <p className="text-xs text-white/55 mt-0.5 flex items-center gap-1.5 truncate">
-              <span>{formattedDate}</span>
-              <span className="text-red-500">·</span>
+              {formattedDate && (
+                <>
+                  <span>{formattedDate}</span>
+                  <span className="text-red-500">·</span>
+                </>
+              )}
               <span>{sectionMeta.subtitle}</span>
             </p>
           </div>

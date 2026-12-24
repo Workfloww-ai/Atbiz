@@ -192,18 +192,26 @@ export default function ExitsPage() {
     });
   }, [employees, clientFilter, exitTypeFilter, monthFilter, searchQuery]);
 
+  const [currentMonth, setCurrentMonth] = useState("");
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setCurrentMonth(new Date().toISOString().slice(0, 7));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
+
   const kpiStats = useMemo(() => {
-    const currentMonth = new Date().toISOString().slice(0, 7);
     let resigned = 0;
     let terminated = 0;
     let thisMonth = 0;
     for (const e of employees) {
       if (e.status === "resigned") resigned += 1;
       if (e.status === "terminated") terminated += 1;
-      if ((e.exit_date || "").startsWith(currentMonth)) thisMonth += 1;
+      if (currentMonth && (e.exit_date || "").startsWith(currentMonth)) thisMonth += 1;
     }
     return { total: employees.length, resigned, terminated, thisMonth };
-  }, [employees]);
+  }, [employees, currentMonth]);
 
   const handleSaveEditExit = async () => {
     if (!editTarget || !editExitDate) return;
