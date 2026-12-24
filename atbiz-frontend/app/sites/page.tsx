@@ -439,9 +439,7 @@ export default function SiteMasterPage() {
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h1 className="text-xl font-bold tracking-tight">Site Master & Setup</h1>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Tenant → Client → State → Site. Configure lat/long, altitude, radius circle, geofence mode, and supervisor.
-            </p>
+            
           </div>
           {isAdmin && (
             <div className="flex items-center gap-2">
