@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import { getPageCache, setPageCache, invalidatePageCache } from "@/src/lib/pageCache";
 import AppHeader from "@/src/components/AppHeader";
 import AppFooter from "@/src/components/AppFooter";
 import {
@@ -159,34 +160,76 @@ export default function SiteMasterPage() {
     }
   }, [authLoading, user, isAdmin, canAccessModule, router]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (forceRefresh = false) => {
     if (!session?.access_token) return;
-    setLoading(true);
-    try {
-      const params = new URLSearchParams();
-      if (clientFilter) params.set("client_id", clientFilter);
-      if (statusFilter !== "all") params.set("status_filter", statusFilter);
-      if (search.trim()) params.set("search", search.trim());
+    const params = new URLSearchParams();
+    if (clientFilter) params.set("client_id", clientFilter);
+    if (statusFilter !== "all") params.set("status_filter", statusFilter);
+    if (search.trim()) params.set("search", search.trim());
 
+    const cacheKey = `sites:${user?.id || "anon"}:${params.toString()}`;
+    const cached = !forceRefresh
+      ? getPageCache<{
+          sites: SiteMasterItem[];
+          clients: MetaClient[];
+          states: MetaState[];
+          supervisors: MetaSupervisor[];
+          positions: MetaPosition[];
+        }>(cacheKey)
+      : null;
+
+    if (cached) {
+      setSites(cached.data.sites);
+      setClients(cached.data.clients);
+      setStates(cached.data.states);
+      setSupervisors(cached.data.supervisors);
+      setPositions(cached.data.positions);
+      setLoading(false);
+      if (cached.isFresh) return;
+    } else {
+      setLoading(true);
+    }
+
+    try {
       const [sitesRes, metaRes] = await Promise.all([
         fetch(`/api/sites?${params.toString()}`, { headers: authHeaders() }),
         fetch("/api/sites/meta", { headers: authHeaders() }),
       ]);
+      let nextSites = cached?.data.sites || [];
+      let nextClients = cached?.data.clients || [];
+      let nextStates = cached?.data.states || [];
+      let nextSupervisors = cached?.data.supervisors || [];
+      let nextPositions = cached?.data.positions || [];
+
       if (sitesRes.ok) {
         const d = await sitesRes.json();
-        setSites(d.sites || []);
+        nextSites = d.sites || [];
+        setSites(nextSites);
       }
       if (metaRes.ok) {
         const m = await metaRes.json();
-        setClients(m.clients || []);
-        setStates(m.states || []);
-        setSupervisors(m.supervisors || []);
-        setPositions(m.positions || []);
+        nextClients = m.clients || [];
+        nextStates = m.states || [];
+        nextSupervisors = m.supervisors || [];
+        nextPositions = m.positions || [];
+        setClients(nextClients);
+        setStates(nextStates);
+        setSupervisors(nextSupervisors);
+        setPositions(nextPositions);
+      }
+      if (sitesRes.ok || metaRes.ok) {
+        setPageCache(cacheKey, {
+          sites: nextSites,
+          clients: nextClients,
+          states: nextStates,
+          supervisors: nextSupervisors,
+          positions: nextPositions,
+        });
       }
     } finally {
       setLoading(false);
     }
-  }, [session?.access_token, authHeaders, clientFilter, statusFilter, search]);
+  }, [session?.access_token, user?.id, authHeaders, clientFilter, statusFilter, search]);
 
   useEffect(() => {
     if (session?.access_token) {
@@ -522,7 +565,7 @@ export default function SiteMasterPage() {
           <div className="relative group">
             <button
               type="button"
-              onClick={loadData}
+              onClick={() => loadData(true)}
               aria-label="Refresh Sites"
               title="Refresh Sites"
               className="p-2 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer"

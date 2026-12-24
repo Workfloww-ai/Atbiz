@@ -57,6 +57,9 @@ class ParsedResume(BaseModel):
     needs_manual_review: bool = False
     is_password_protected: bool = False
     is_corrupt: bool = False
+    resume_status: str = "parsed"
+    unreadable_reason: Optional[str] = None
+    recruiter_message: Optional[str] = None
     confidence: str = "high"
     confidence_score: float = 1.0
 
@@ -87,13 +90,41 @@ class ParsedResume(BaseModel):
             "parser_version": self.extracted_attributes.get("parser_version", ResumeParser.PARSER_VERSION),
             "field_tracking": self.field_tracking,
             "needs_manual_review": self.needs_manual_review,
+            "resume_status": self.resume_status,
+            "unreadable_reason": self.unreadable_reason,
+            "recruiter_message": self.recruiter_message,
             "confidence": self.confidence,
             "confidence_score": self.confidence_score,
             "flags": self.extracted_attributes.get("flags", []),
         }
 
 class ResumeParser:
-    PARSER_VERSION = "2.0.0"
+    PARSER_VERSION = "2.1.0"
+
+    DEFAULT_QUALITY_THRESHOLDS: Dict[str, Any] = {
+        "min_image_width": 250,
+        "min_image_height": 250,
+        "min_image_pixels": 80000,
+        "min_mean_brightness": 45.0,
+        "min_p95_brightness": 90.0,
+        "min_blur_laplacian_var": 35.0,
+        "max_edge_cut_ratio": 0.28,
+        "min_readable_alpha_words": 8,
+        "min_readable_alnum_ratio": 0.50,
+    }
+
+    @classmethod
+    def get_quality_thresholds(cls, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        thresholds = dict(cls.DEFAULT_QUALITY_THRESHOLDS)
+        try:
+            from app.config import settings
+            if hasattr(settings, "get_resume_quality_thresholds"):
+                thresholds.update(settings.get_resume_quality_thresholds())
+        except Exception:
+            pass
+        if overrides:
+            thresholds.update(overrides)
+        return thresholds
 
     # Provisional scoring thresholds for layout-aware name extraction.
     # Tune on a broader labelled dataset before locking.
@@ -191,41 +222,174 @@ class ResumeParser:
 
     @staticmethod
     def _deskew_image(gray_img: Image.Image) -> Image.Image:
-        """Correct slight tilt (-3° to +3°) using horizontal projection variance on a downsampled copy."""
+        """Correct slight tilt (-6° to +6°) using horizontal projection variance on a downsampled copy."""
         try:
             w, h = gray_img.size
             if w < 100 or h < 100:
                 return gray_img
             scale = min(1.0, 600.0 / max(w, h))
             small = gray_img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
-            arr = 255.0 - np.asarray(small, dtype=np.float32)
+            arr_u8 = np.asarray(small, dtype=np.uint8)
+            if float(np.mean(arr_u8)) < 80.0:
+                return gray_img
+            arr = 255.0 - arr_u8.astype(np.float32)
 
             def _proj_var(a: np.ndarray) -> float:
-                row_sums = a.sum(axis=1)
+                # Ignore light-gray sidebar/background shading; measure variance of actual dark text strokes
+                ink = np.where(a > 80.0, a, 0.0)
+                row_sums = ink.sum(axis=1)
                 return float(np.var(row_sums))
 
             base_var = _proj_var(arr)
             best_angle = 0.0
             best_var = base_var
-            for angle in (-3.0, -1.5, 1.5, 3.0):
+            for angle in (-6.0, -4.0, -2.0, 2.0, 4.0, 6.0):
                 rot = small.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=255)
                 rot_arr = 255.0 - np.asarray(rot, dtype=np.float32)
                 v = _proj_var(rot_arr)
                 if v > best_var:
                     best_var = v
                     best_angle = angle
+            if best_angle != 0.0:
+                for delta in (-1.0, 1.0):
+                    cand_angle = best_angle + delta
+                    rot = small.rotate(cand_angle, resample=Image.Resampling.BILINEAR, fillcolor=255)
+                    rot_arr = 255.0 - np.asarray(rot, dtype=np.float32)
+                    v = _proj_var(rot_arr)
+                    if v > best_var:
+                        best_var = v
+                        best_angle = cand_angle
             if best_angle != 0.0 and best_var > base_var * 1.12:
                 return gray_img.rotate(best_angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=255)
         except Exception:
             pass
         return gray_img
 
+    @staticmethod
+    def _crop_borders(gray_img: Image.Image) -> Image.Image:
+        """Trim uniform white or dark outer borders (up to 25% per edge) before upscaling."""
+        try:
+            w, h = gray_img.size
+            if w < 80 or h < 80:
+                return gray_img
+            arr = np.asarray(gray_img, dtype=np.uint8)
+            max_trim_y = max(1, int(h * 0.25))
+            max_trim_x = max(1, int(w * 0.25))
+
+            def _is_dark_border_line(line: np.ndarray) -> bool:
+                return float(np.mean(line <= 45)) >= 0.90
+
+            top = 0
+            while top < max_trim_y and _is_dark_border_line(arr[top, :]):
+                top += 1
+            bottom = h - 1
+            while (h - 1 - bottom) < max_trim_y and bottom > top + 20 and _is_dark_border_line(arr[bottom, :]):
+                bottom -= 1
+            left = 0
+            while left < max_trim_x and _is_dark_border_line(arr[top:bottom + 1, left]):
+                left += 1
+            right = w - 1
+            while (w - 1 - right) < max_trim_x and right > left + 20 and _is_dark_border_line(arr[top:bottom + 1, right]):
+                right -= 1
+
+            # Keep a small margin if we trimmed anything
+            top = max(0, top - 4) if top > 0 else 0
+            left = max(0, left - 4) if left > 0 else 0
+            bottom = min(h - 1, bottom + 4) if bottom < h - 1 else h - 1
+            right = min(w - 1, right + 4) if right < w - 1 else w - 1
+
+            if (right - left + 1) >= 40 and (bottom - top + 1) >= 40:
+                return gray_img.crop((left, top, right + 1, bottom + 1))
+        except Exception:
+            pass
+        return gray_img
+
+    @staticmethod
+    def _upscale_for_ocr(gray_img: Image.Image) -> Image.Image:
+        """Upscale low-resolution images after rotation, deskew, and border cropping."""
+        w, h = gray_img.size
+        if 0 < w < 1400:
+            scale = 3 if w < 1050 else 2
+            new_w = min(3600, w * scale)
+            new_h = min(3600, int(h * (new_w / w)))
+            return gray_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        return gray_img
+
+    @classmethod
+    def _preprocess_gray_for_ocr(cls, gray_img: Image.Image) -> Tuple[Image.Image, Image.Image]:
+        """
+        Preprocess grayscale image in order: deskew -> crop borders -> upscale -> quiet padding.
+        Returns (cropped_unscaled_gray, final_ocr_gray).
+        """
+        deskewed = cls._deskew_image(gray_img)
+        cropped = cls._crop_borders(deskewed)
+        upscaled = cls._upscale_for_ocr(cropped)
+        padded = ImageOps.expand(upscaled, border=24, fill=255)
+        return cropped, padded
+
+    @staticmethod
+    def _assess_image_quality(raw_gray: Image.Image, cropped_gray: Image.Image) -> Dict[str, Any]:
+        """Compute resolution, brightness, Laplacian blur variance, and edge-cut ratio."""
+        raw_w, raw_h = raw_gray.size
+        raw_arr = np.asarray(raw_gray, dtype=np.float32)
+
+        # Edge-cut ratio: dark foreground strokes touching outer 2px edges on a non-uniform-dark page
+        edge_strips = [
+            raw_arr[:2, :].ravel(),
+            raw_arr[-2:, :].ravel(),
+            raw_arr[:, :2].ravel(),
+            raw_arr[:, -2:].ravel(),
+        ]
+        edge_ratios = []
+        for strip in edge_strips:
+            if strip.size == 0:
+                continue
+            dark_frac = float(np.mean(strip < 110.0))
+            # Ignore uniform dark border (>0.90) which is a tabletop/scanner lid, not cut-off text
+            if dark_frac < 0.90:
+                edge_ratios.append(dark_frac)
+        edge_cut_ratio = max(edge_ratios) if edge_ratios else 0.0
+
+        # Brightness on raw_gray (never polluted by deskew fillcolor); blur on cropped content
+        mean_brightness = float(np.mean(raw_arr))
+        p95_brightness = float(np.percentile(raw_arr, 95))
+
+        cw, ch = cropped_gray.size
+        scale = min(1.0, 800.0 / max(cw, ch, 1))
+        sample_img = cropped_gray.resize(
+            (max(8, int(cw * scale)), max(8, int(ch * scale))),
+            Image.Resampling.BILINEAR,
+        )
+        c_arr = np.asarray(sample_img, dtype=np.float32)
+
+        if c_arr.shape[0] >= 3 and c_arr.shape[1] >= 3:
+            lap = (
+                -4.0 * c_arr[1:-1, 1:-1]
+                + c_arr[:-2, 1:-1]
+                + c_arr[2:, 1:-1]
+                + c_arr[1:-1, :-2]
+                + c_arr[1:-1, 2:]
+            )
+            blur_lap_var = float(np.var(lap))
+        else:
+            blur_lap_var = 0.0
+
+        return {
+            "raw_width": raw_w,
+            "raw_height": raw_h,
+            "raw_pixels": raw_w * raw_h,
+            "mean_brightness": round(mean_brightness, 2),
+            "p95_brightness": round(p95_brightness, 2),
+            "content_std": round(float(np.std(c_arr)), 2),
+            "blur_laplacian_var": round(blur_lap_var, 2),
+            "edge_cut_ratio": round(edge_cut_ratio, 4),
+        }
+
     @classmethod
     def _build_ocr_variants(cls, gray_img: Image.Image) -> Dict[str, Image.Image]:
-        """Generate selective preprocessing variants (autocontrast, adaptive threshold, high-contrast sharp)."""
-        variants: Dict[str, Image.Image] = {}
-        auto = ImageOps.autocontrast(gray_img)
-        variants["autocontrast"] = auto
+        """Generate original + extra preprocessing variants (autocontrast, high_contrast_sharp, adaptive_thresh)."""
+        variants: Dict[str, Image.Image] = {"original": gray_img}
+        variants["autocontrast"] = ImageOps.autocontrast(gray_img)
 
         try:
             # Local adaptive thresholding: compare pixel against 31x31 local mean
@@ -275,11 +439,19 @@ class ResumeParser:
         return score
 
     @classmethod
-    def ocr_image_bytes_detailed(cls, image_bytes: bytes) -> Dict[str, Any]:
+    def ocr_image_bytes_detailed(
+        cls,
+        image_bytes: bytes,
+        quality_thresholds: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
-        Run multi-variant, orientation-aware Tesseract OCR and select the highest-quality
-        candidate without blindly concatenating outputs. Preserves alternative candidates.
+        Run orientation-aware, multi-variant Tesseract OCR:
+        1. Correct rotation and skew, then crop borders and upscale.
+        2. Run original as baseline; try contrast/sharpening as extra variants.
+        3. Compare variants and flag email/phone disagreements.
+        4. Assess readability & quality with configurable thresholds.
         """
+        thresholds = cls.get_quality_thresholds(quality_thresholds)
         tesseract_bin = cls._find_tesseract_bin()
         if not tesseract_bin:
             return {
@@ -290,6 +462,11 @@ class ResumeParser:
                 "best_score": 0,
                 "candidates": [],
                 "supplemental_texts": [],
+                "variant_disagreements": {"phone": [], "email": []},
+                "is_unreadable": False,
+                "unreadable_reason": None,
+                "quality_metrics": {},
+                "oriented_gray": None,
             }
 
         try:
@@ -297,16 +474,9 @@ class ResumeParser:
                 img = ImageOps.exif_transpose(raw_img)
                 if img.mode not in ("RGB", "L"):
                     img = img.convert("RGB")
-                w, h = img.size
-                if w > 0 and w < 1400:
-                    scale = 3 if w < 1050 else 2
-                    new_w = min(3600, w * scale)
-                    new_h = min(3600, int(h * (new_w / w)))
-                    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                gray = cls._deskew_image(img.convert("L"))
-                gray = ImageOps.expand(gray, border=24, fill=255)
+                raw_gray = img.convert("L")
         except Exception as exc:
-            logger.warning("Failed to preprocess image for OCR: %s", exc)
+            logger.warning("Failed to open image for OCR: %s", exc)
             return {
                 "text": "",
                 "best_variant": None,
@@ -315,70 +485,104 @@ class ResumeParser:
                 "best_score": 0,
                 "candidates": [],
                 "supplemental_texts": [],
+                "variant_disagreements": {"phone": [], "email": []},
+                "is_unreadable": True,
+                "unreadable_reason": "no_readable_text",
+                "quality_metrics": {},
+                "oriented_gray": None,
             }
 
-        variants = cls._build_ocr_variants(gray)
+        cropped_0, gray_0 = cls._preprocess_gray_for_ocr(raw_gray)
         candidates: List[Dict[str, Any]] = []
 
         def _try_candidate(pil_img: Image.Image, variant_name: str, psm: str, angle: int) -> Dict[str, Any]:
             txt = cls._run_tesseract_pil(tesseract_bin, pil_img, psm=psm)
             sc = cls._score_ocr_text(txt)
-            has_p = bool(cls.extract_phones_detailed(txt))
-            has_e = bool(cls.extract_emails_detailed(txt))
+            phones_d = cls.extract_phones_detailed(txt)
+            emails_d = cls.extract_emails_detailed(txt)
             cand = {
                 "variant": variant_name,
                 "psm": psm,
                 "angle": angle,
                 "score": sc,
-                "has_phone": has_p,
-                "has_email": has_e,
+                "has_phone": bool(phones_d),
+                "has_email": bool(emails_d),
+                "phones": [p["normalized_value"] for p in phones_d if p.get("normalized_value")],
+                "emails": [e["normalized_value"] for e in emails_d if e.get("normalized_value")],
                 "text": txt,
             }
             candidates.append(cand)
             return cand
 
-        # 1. Baseline: autocontrast @ 0 deg, psm 3
-        best = _try_candidate(variants["autocontrast"], "autocontrast", "3", 0)
+        # 1. Baseline: "original" @ 0 deg, psm 3 (never replaced blindly by contrast/sharpening)
+        best = _try_candidate(gray_0, "original", "3", 0)
+        winning_raw_gray = raw_gray
+        winning_cropped = cropped_0
+        winning_ocr_gray = gray_0
 
-        # 2. Check rotations if 0 deg has poor text or is missing BOTH phone and email,
-        #    OR if either contact field is missing and 0 deg has low readable word density.
+        # 2. Check coarse rotations (270, 90, 180) if 0 deg has poor text or missing contact fields
         alpha_count_0 = len(re.findall(r'\b[a-zA-Z]{3,}\b', best["text"]))
         if (not best["has_phone"] and not best["has_email"]) or alpha_count_0 < 12:
             for angle in (270, 90, 180):
-                rot_img = variants["autocontrast"].rotate(angle, expand=True)
-                rot_cand = _try_candidate(rot_img, "autocontrast", "3", angle)
+                rot_raw = raw_gray.rotate(angle, expand=True)
+                rot_cropped, rot_gray = cls._preprocess_gray_for_ocr(rot_raw)
+                rot_cand = _try_candidate(rot_gray, "original", "3", angle)
                 if rot_cand["score"] > best["score"]:
                     best = rot_cand
+                    winning_raw_gray = rot_raw
+                    winning_cropped = rot_cropped
+                    winning_ocr_gray = rot_gray
                 if best["has_phone"] and best["has_email"] and len(re.findall(r'\b[a-zA-Z]{3,}\b', best["text"])) >= 15:
                     break
 
         winning_angle = best["angle"]
-        base_gray = gray.rotate(winning_angle, expand=True) if winning_angle else gray
-        oriented_variants = cls._build_ocr_variants(base_gray) if winning_angle else variants
+        quality_metrics = cls._assess_image_quality(winning_raw_gray, winning_cropped)
+        oriented_variants = cls._build_ocr_variants(winning_ocr_gray)
 
-        # 3. If EITHER phone OR email is still missing, try alternate PSMs (6=block, 11=sparse/sidebars)
+        # 3. Try sharpening and contrast as EXTRA variants (not replacements) and compare results
+        for vname in ("autocontrast", "high_contrast_sharp"):
+            vimg = oriented_variants.get(vname)
+            if vimg is None:
+                continue
+            cand = _try_candidate(vimg, vname, "3", winning_angle)
+            if cand["score"] > best["score"]:
+                best = cand
+
+        # 4. If EITHER phone OR email is still missing, try alternate PSMs on original & adaptive_thresh
         if not best["has_phone"] or not best["has_email"]:
             for psm in ("6", "11"):
-                cand = _try_candidate(oriented_variants["autocontrast"], "autocontrast", psm, winning_angle)
+                cand = _try_candidate(oriented_variants["original"], "original", psm, winning_angle)
                 if cand["score"] > best["score"]:
                     best = cand
                 if best["has_phone"] and best["has_email"]:
                     break
 
-        # 4. If EITHER phone OR email is still missing (or low score), try adaptive_thresh & high_contrast_sharp
         if not best["has_phone"] or not best["has_email"] or best["score"] < 80:
-            for vname in ("adaptive_thresh", "high_contrast_sharp"):
-                vimg = oriented_variants.get(vname)
-                if vimg is None:
-                    continue
+            adap_img = oriented_variants.get("adaptive_thresh")
+            if adap_img is not None:
                 for psm in ("3", "6"):
-                    cand = _try_candidate(vimg, vname, psm, winning_angle)
+                    cand = _try_candidate(adap_img, "adaptive_thresh", psm, winning_angle)
                     if cand["score"] > best["score"]:
                         best = cand
                     if best["has_phone"] and best["has_email"]:
                         break
-                if best["has_phone"] and best["has_email"]:
-                    break
+
+        # 5. Compare variants on winning orientation for email/phone disagreements
+        oriented_cands = [c for c in candidates if c["angle"] == winning_angle]
+        distinct_phones: List[str] = []
+        distinct_emails: List[str] = []
+        for c in oriented_cands:
+            for p in c["phones"]:
+                if p not in distinct_phones:
+                    distinct_phones.append(p)
+            for e in c["emails"]:
+                if e not in distinct_emails:
+                    distinct_emails.append(e)
+
+        variant_disagreements = {
+            "phone": distinct_phones if len(distinct_phones) > 1 else [],
+            "email": distinct_emails if len(distinct_emails) > 1 else [],
+        }
 
         # Preserve supplemental candidates that uniquely recovered a missing contact field
         supplemental_texts: List[str] = []
@@ -393,6 +597,48 @@ class ResumeParser:
                 top_e = max(email_cands, key=lambda c: c["score"])
                 if top_e["text"] not in supplemental_texts:
                     supplemental_texts.append(top_e["text"])
+
+        # 6. Assess readability & unreadable reason (a clear resume with a missing field is NOT unreadable)
+        combined_text = "\n".join([best["text"]] + supplemental_texts).strip()
+        alpha_words = len(re.findall(r'\b[a-zA-Z]{3,}\b', combined_text))
+        non_ws = re.sub(r'\s+', '', combined_text)
+        alnum_ratio = (sum(1 for ch in non_ws if ch.isalnum()) / len(non_ws)) if non_ws else 0.0
+        has_any_contact = bool(distinct_phones or distinct_emails)
+
+        is_too_small = (
+            quality_metrics["raw_width"] < thresholds["min_image_width"]
+            or quality_metrics["raw_height"] < thresholds["min_image_height"]
+            or quality_metrics["raw_pixels"] < thresholds["min_image_pixels"]
+        )
+        is_dark = (
+            quality_metrics["mean_brightness"] < thresholds["min_mean_brightness"]
+            and quality_metrics["p95_brightness"] < thresholds["min_p95_brightness"]
+        )
+        is_blurred = (
+            quality_metrics.get("content_std", 0.0) >= 5.0
+            and quality_metrics["blur_laplacian_var"] < thresholds["min_blur_laplacian_var"]
+        )
+        is_cut_off = quality_metrics["edge_cut_ratio"] > thresholds["max_edge_cut_ratio"]
+
+        # Readable if enough valid words were extracted (or contact + >=4 words with decent alnum ratio)
+        text_is_readable = (
+            (alpha_words >= thresholds["min_readable_alpha_words"] and alnum_ratio >= thresholds["min_readable_alnum_ratio"])
+            or (has_any_contact and alpha_words >= 4 and alnum_ratio >= thresholds["min_readable_alnum_ratio"])
+        )
+
+        is_unreadable = not text_is_readable
+        unreadable_reason: Optional[str] = None
+        if is_unreadable:
+            if is_too_small:
+                unreadable_reason = "too_small"
+            elif is_dark:
+                unreadable_reason = "dark"
+            elif is_blurred:
+                unreadable_reason = "blurred"
+            elif is_cut_off:
+                unreadable_reason = "cut_off"
+            else:
+                unreadable_reason = "no_readable_text"
 
         return {
             "text": best["text"],
@@ -413,21 +659,35 @@ class ResumeParser:
                 for c in candidates
             ],
             "supplemental_texts": supplemental_texts,
+            "variant_disagreements": variant_disagreements,
+            "is_unreadable": is_unreadable,
+            "unreadable_reason": unreadable_reason,
+            "quality_metrics": quality_metrics,
+            "oriented_gray": winning_ocr_gray,
         }
 
     @classmethod
-    def ocr_image_bytes(cls, image_bytes: bytes) -> str:
+    def ocr_image_bytes(
+        cls,
+        image_bytes: bytes,
+        quality_thresholds: Optional[Dict[str, Any]] = None,
+    ) -> str:
         """
-        Run Tesseract OCR on image bytes with EXIF orientation, deskewing,
-        multi-variant preprocessing, multi-PSM fallback, and auto-rotation.
+        Run Tesseract OCR on image bytes with rotation, deskewing, border cropping,
+        upscaling, multi-variant preprocessing, and multi-PSM fallback.
         """
-        return cls.ocr_image_bytes_detailed(image_bytes)["text"]
+        return cls.ocr_image_bytes_detailed(image_bytes, quality_thresholds=quality_thresholds)["text"]
 
     @classmethod
-    def extract_text_from_pdf(cls, file_bytes: bytes) -> Tuple[str, bool, bool]:
+    def extract_text_from_pdf_detailed(
+        cls,
+        file_bytes: bytes,
+        quality_thresholds: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
-        Extract text from PDF bytes using pypdf, PyMuPDF fallback, and OCR for scanned/image PDFs.
-        Returns (text, is_password_protected, used_ocr).
+        Extract text from PDF bytes using pypdf, PyMuPDF fallback, and full OCR pipeline for scanned/image PDFs.
+        Returns dict with text, is_password_protected, used_ocr, ocr_meta, variant_disagreements,
+        is_unreadable, unreadable_reason, supplemental_texts, oriented_pages.
         """
         text = ""
         try:
@@ -436,7 +696,17 @@ class ResumeParser:
                 try:
                     reader.decrypt("")
                 except Exception:
-                    return "", True, False
+                    return {
+                        "text": "",
+                        "is_password_protected": True,
+                        "used_ocr": False,
+                        "ocr_meta": {},
+                        "variant_disagreements": {"phone": [], "email": []},
+                        "is_unreadable": False,
+                        "unreadable_reason": None,
+                        "supplemental_texts": [],
+                        "oriented_pages": {},
+                    }
             text_parts = []
             for page in reader.pages:
                 extracted = page.extract_text()
@@ -444,7 +714,17 @@ class ResumeParser:
                     text_parts.append(extracted)
             text = "\n".join(text_parts).strip()
         except (FileNotDecryptedError, PdfReadError):
-            return "", True, False
+            return {
+                "text": "",
+                "is_password_protected": True,
+                "used_ocr": False,
+                "ocr_meta": {},
+                "variant_disagreements": {"phone": [], "email": []},
+                "is_unreadable": False,
+                "unreadable_reason": None,
+                "supplemental_texts": [],
+                "oriented_pages": {},
+            }
         except Exception as exc:
             logger.warning("pypdf extraction failed: %s", exc)
             text = ""
@@ -458,7 +738,18 @@ class ResumeParser:
             try:
                 doc = pymupdf.open(stream=file_bytes, filetype="pdf")
                 if doc.needs_pass and not doc.authenticate(""):
-                    return "", True, False
+                    doc.close()
+                    return {
+                        "text": "",
+                        "is_password_protected": True,
+                        "used_ocr": False,
+                        "ocr_meta": {},
+                        "variant_disagreements": {"phone": [], "email": []},
+                        "is_unreadable": False,
+                        "unreadable_reason": None,
+                        "supplemental_texts": [],
+                        "oriented_pages": {},
+                    }
                 mupdf_parts = [p.get_text("text") or "" for p in doc]
                 mupdf_text = "\n".join(part for part in mupdf_parts if part.strip()).strip()
                 if len(mupdf_text) > len(text) or (
@@ -472,8 +763,17 @@ class ResumeParser:
 
         # OCR fallback for scanned PDFs or PDFs where contact header/sidebar is an embedded image
         used_ocr = False
+        ocr_meta: Dict[str, Any] = {}
+        variant_disagreements: Dict[str, List[str]] = {"phone": [], "email": []}
+        supplemental_texts: List[str] = []
+        oriented_pages: Dict[int, Image.Image] = {}
+        page_unreadable_reasons: List[str] = []
+        any_page_readable = len(text.strip()) >= 50
+
+        has_cid_garbage = len(re.findall(r'\(cid:\d+\)', text)) >= 3
         needs_ocr = (
-            len(text.strip()) < 50
+            has_cid_garbage
+            or len(text.strip()) < 50
             or cls.extract_phone(text) is None
             or cls.extract_email(text) is None
         )
@@ -485,18 +785,73 @@ class ResumeParser:
                     if idx >= 5:
                         break
                     pix = page.get_pixmap(dpi=250)
-                    page_ocr = cls.ocr_image_bytes(pix.tobytes("png"))
-                    if page_ocr:
-                        ocr_parts.append(page_ocr)
+                    page_res = cls.ocr_image_bytes_detailed(
+                        pix.tobytes("png"),
+                        quality_thresholds=quality_thresholds,
+                    )
+                    if page_res.get("oriented_gray") is not None:
+                        oriented_pages[idx] = page_res["oriented_gray"]
+                    if page_res.get("text"):
+                        ocr_parts.append(page_res["text"])
+                    for st in (page_res.get("supplemental_texts") or []):
+                        if st not in supplemental_texts:
+                            supplemental_texts.append(st)
+                    vd = page_res.get("variant_disagreements") or {}
+                    for p in (vd.get("phone") or []):
+                        if p not in variant_disagreements["phone"]:
+                            variant_disagreements["phone"].append(p)
+                    for e in (vd.get("email") or []):
+                        if e not in variant_disagreements["email"]:
+                            variant_disagreements["email"].append(e)
+                    if idx == 0:
+                        ocr_meta = {
+                            "best_variant": page_res.get("best_variant"),
+                            "best_psm": page_res.get("best_psm"),
+                            "best_angle": page_res.get("best_angle"),
+                            "best_score": page_res.get("best_score"),
+                            "quality_metrics": page_res.get("quality_metrics"),
+                            "candidates": page_res.get("candidates") or [],
+                        }
+                    if not page_res.get("is_unreadable"):
+                        any_page_readable = True
+                    elif page_res.get("unreadable_reason"):
+                        page_unreadable_reasons.append(page_res["unreadable_reason"])
                 doc.close()
                 ocr_text = "\n".join(ocr_parts).strip()
                 if ocr_text:
                     used_ocr = True
-                    text = f"{text}\n{ocr_text}".strip() if text.strip() else ocr_text
+                    if has_cid_garbage:
+                        text = ocr_text
+                    else:
+                        text = f"{text}\n{ocr_text}".strip() if text.strip() else ocr_text
             except Exception as exc:
                 logger.warning("PDF OCR fallback failed: %s", exc)
+        if has_cid_garbage and not used_ocr:
+            text = re.sub(r'\(cid:\d+\)', ' ', text)
 
-        return text, False, used_ocr
+        is_unreadable = bool(needs_ocr and not any_page_readable and (page_unreadable_reasons or not text.strip()))
+        unreadable_reason = (page_unreadable_reasons[0] if page_unreadable_reasons else "no_readable_text") if is_unreadable else None
+
+        return {
+            "text": text,
+            "is_password_protected": False,
+            "used_ocr": used_ocr,
+            "ocr_meta": ocr_meta,
+            "variant_disagreements": variant_disagreements,
+            "is_unreadable": is_unreadable,
+            "unreadable_reason": unreadable_reason,
+            "supplemental_texts": supplemental_texts,
+            "oriented_pages": oriented_pages,
+        }
+
+    @classmethod
+    def extract_text_from_pdf(cls, file_bytes: bytes) -> Tuple[str, bool, bool]:
+        """
+        Extract text from PDF bytes using pypdf, PyMuPDF fallback, and OCR for scanned/image PDFs.
+        Returns (text, is_password_protected, used_ocr).
+        """
+        res = cls.extract_text_from_pdf_detailed(file_bytes)
+        return res["text"], res["is_password_protected"], res["used_ocr"]
 
     @classmethod
     def extract_text_from_docx(cls, file_bytes: bytes) -> Tuple[str, bool]:
@@ -1011,7 +1366,8 @@ class ResumeParser:
         'gender', 'nationality', 'marital status', 'religion', 'male', 'female',
         'indian', 'hindi', 'english', 'married', 'unmarried', 'single',
         'team management', 'time management', 'communication skills', 'ms office',
-        'ms excel', 'data entry', 'customer service', 'lobby assistant'
+        'ms excel', 'data entry', 'customer service', 'lobby assistant',
+        'passing year', 'exam passed',
     }
     _ROLE_WORDS = {
         'security', 'guard', 'supervisor', 'operator', 'manager', 'engineer',
@@ -1054,9 +1410,13 @@ class ResumeParser:
     _ADDRESS_WORDS = {
         'vill', 'village', 'p.o', 'po', 'p.s', 'ps', 'dist', 'district',
         'thana', 'tehsil', 'taluka', 'pin', 'pincode', 'mohalla', 'ward', 'gali',
+        'at', 'city',
     }
     _SKIP_WORDS = _ROLE_WORDS | _COMPANY_WORDS | _ADDRESS_WORDS | {
         'name', 'phone', 'mob', 'ph', 'tel', 'mobile', 'email', 'gmail', 'yahoo', 'outlook', 'hotmail',
+        'cid', 'cell', 'passing', 'year', 'exam', 'passed', 'mathematics', 'ualification', 'declartions', 'declarations',
+        'growth', 'enhancing', 'while', 'my', 'with', 'true', 'correct', 'to', 'for', 'the', 'and', 'of', 'in', 'on',
+        'overall', 'apply', 'he', 'if', 'go', 'div', 'division', 'need', 'base', 'development',
         'address', 'male', 'female', 'married', 'unmarried', 'single', 'indian',
         'resume', 'cv', 'objective', 'qualification', 'qualifications', 'experience', 'skills',
         'contact', 'details', 'father', 'mother', 'dob', 'birth', 'nationality',
@@ -1132,6 +1492,9 @@ class ResumeParser:
                 parts = [p.strip().lower().rstrip('.') for p in w.split('-') if p.strip()]
                 if any(p in cls._ADDRESS_WORDS or p in cls._SKIP_HEADERS for p in parts):
                     return False
+        # Reject multi-word candidates where every token is <= 2 chars (e.g. 'he SS', 'if al')
+        if len(words) >= 2 and all(len(w.replace('.', '').replace('-', '').replace("'", '')) <= 2 for w in words):
+            return False
         # Require at least one word with >= 2 alphabetic characters (reject pure initials like "A. B.")
         if not any(len(w.replace('.', '').replace('-', '').replace("'", '')) >= 2 for w in words):
             return False
@@ -1248,10 +1611,14 @@ class ResumeParser:
         if config:
             cfg.update(config)
 
+        relation_label_re = re.compile(
+            r"(?i)\b(?:father|mother|husband|wife|spouse|guardian)(?:'?s)?(?:\s*name)?\b"
+            r"|\b(?:s/o|d/o|w/o|c/o)\b"
+            r"|\b(?:son|daughter|wife)\s+of\b"
+        )
+
         def _clean_segment(seg: str, email_parts: List[str]) -> Tuple[Optional[str], bool]:
-            if re.search(r"(?i)\b(?:father|mother|husband|spouse|guardian)(?:'?s)?\s*name\b", seg):
-                return None, False
-            if re.search(r"(?i)\b(?:s/o|d/o|w/o)\b", seg):
+            if relation_label_re.search(seg):
                 return None, False
 
             cleaned = re.sub(
@@ -1288,6 +1655,9 @@ class ResumeParser:
             while len(words) > 1 and words[0].replace('.', '').lower() in {
                 'contact', 'resume', 'cv', 'profile', 'biodata', 'bio', 'summary', 'header', 'details'
             }:
+                words.pop(0)
+            # Strip leading 2-letter repeated-char OCR artifact (e.g. 'EE AVANISH KUMAR' -> 'AVANISH KUMAR')
+            if len(words) >= 3 and len(words[0]) == 2 and words[0][0].lower() == words[0][1].lower() and words[0].lower() not in cls._NAME_ABBREVIATIONS:
                 words.pop(0)
             if not (1 <= len(words) <= 5):
                 return None, False
@@ -1331,7 +1701,36 @@ class ResumeParser:
             for idx, l in enumerate(lines):
                 collapsed = cls._collapse_letter_spaced_words(l.get("words"), l.get("text", ""))
                 norm_lines.append((idx, l, collapsed))
+
+            # Exclude Father/Mother/Husband/Spouse/Guardian rows even when label & value are in separate columns
+            excluded_line_indices = set()
             for idx, l, collapsed in norm_lines:
+                if relation_label_re.search(collapsed):
+                    excluded_line_indices.add(idx)
+                    l_page = int(l.get("page") or 0)
+                    l_top = float(l.get("top") or 0.0)
+                    l_x = float(l.get("x") or 0.0)
+                    l_h = max(float(l.get("h") or body_h), 1.0)
+                    for o_idx, o, _ in norm_lines:
+                        if o_idx == idx:
+                            continue
+                        if int(o.get("page") or 0) != l_page:
+                            continue
+                        o_top = float(o.get("top") or 0.0)
+                        o_x = float(o.get("x") or 0.0)
+                        o_h = max(float(o.get("h") or body_h), 1.0)
+                        # Same visual row (separate column to the right)
+                        if abs(o_top - l_top) <= 0.65 * max(l_h, o_h) and o_x >= l_x:
+                            excluded_line_indices.add(o_idx)
+                        # Value directly below a standalone label in the same column
+                        elif 0 < (o_top - l_top) <= 1.8 * l_h and abs(o_x - l_x) <= 1.5 * l_h:
+                            stripped_lbl = relation_label_re.sub("", collapsed).strip(" :.-|")
+                            if not stripped_lbl:
+                                excluded_line_indices.add(o_idx)
+
+            for idx, l, collapsed in norm_lines:
+                if idx in excluded_line_indices:
+                    continue
                 entries.append({
                     "raw": collapsed,
                     "h": float(l.get("h") or body_h),
@@ -1342,7 +1741,10 @@ class ResumeParser:
                     "is_ocr": l.get("source") == "ocr",
                     "nearby_contact": False,
                 })
-                for _, n, n_collapsed in norm_lines[idx + 1: idx + 9]:
+                for n_idx, n, n_collapsed in norm_lines[idx + 1: idx + 9]:
+                    if n_idx in excluded_line_indices:
+                        # Never join names across a Father/Mother/Spouse/Guardian row
+                        break
                     if (
                         int(n.get("page") or 0) == int(l.get("page") or 0)
                         and 0 < (float(n.get("top") or 0) - float(l.get("top") or 0)) < cfg["max_stacked_line_gap_ratio"] * max(float(l.get("h") or 1.0), 1.0)
@@ -1361,13 +1763,23 @@ class ResumeParser:
                         })
         else:
             raw_lines = [l.strip() for l in re.split(r'[\r\n]+', text or "") if l.strip()]
+            excluded_raw_indices = {
+                idx for idx, rl in enumerate(raw_lines) if relation_label_re.search(rl)
+            }
             seg_rows: List[Tuple[int, str, bool]] = []
             for idx, rl in enumerate(raw_lines):
+                if idx in excluded_raw_indices:
+                    continue
                 for seg in re.split(r'(?:[\t\|•]+|\s{3,})', rl):
                     s = cls._collapse_letter_spaced_words(None, seg.strip())
                     if s:
                         seg_rows.append((idx, s, False))
-                if idx + 1 < len(raw_lines) and len(rl.split()) <= 3 and len(raw_lines[idx + 1].split()) <= 3:
+                if (
+                    idx + 1 < len(raw_lines)
+                    and (idx + 1) not in excluded_raw_indices
+                    and len(rl.split()) <= 3
+                    and len(raw_lines[idx + 1].split()) <= 3
+                ):
                     s1 = cls._collapse_letter_spaced_words(None, rl)
                     s2 = cls._collapse_letter_spaced_words(None, raw_lines[idx + 1])
                     seg_rows.append((idx, f"{s1} {s2}", True))
@@ -1668,34 +2080,68 @@ class ResumeParser:
         return out
 
     @classmethod
-    def extract_layout_lines_from_image(cls, image_bytes: bytes, page: int = 0) -> List[Dict[str, Any]]:
-        """Extract layout-aware OCR lines (page, x, top, h, conf, text) from image bytes."""
+    def _ocr_tsv_words_oriented(
+        cls,
+        tesseract_bin: str,
+        gray: Image.Image,
+        page: int = 0,
+        psm: str = "3",
+        min_conf: float = 10.0,
+    ) -> List[Dict[str, Any]]:
+        """Run TSV OCR and auto-orient if bounding boxes indicate 90°/270° rotated text."""
+        words = cls._ocr_tsv_words(tesseract_bin, gray, page=page, psm=psm, min_conf=min_conf)
+        long_words = [w for w in words if len(w.get("text", "")) >= 4]
+        if long_words:
+            vertical_cnt = sum(1 for w in long_words if w["h"] > (w["x1"] - w["x0"]) * 1.2)
+            if vertical_cnt > len(long_words) * 0.5:
+                for angle in (90, 270):
+                    rot_words = cls._ocr_tsv_words(
+                        tesseract_bin,
+                        gray.rotate(angle, expand=True),
+                        page=page,
+                        psm=psm,
+                        min_conf=min_conf,
+                    )
+                    rot_long = [w for w in rot_words if len(w.get("text", "")) >= 4]
+                    if rot_long:
+                        rot_vert = sum(1 for w in rot_long if w["h"] > (w["x1"] - w["x0"]) * 1.2)
+                        if rot_vert <= len(rot_long) * 0.3:
+                            return rot_words
+        return words
+
+    @classmethod
+    def extract_layout_lines_from_image(
+        cls,
+        image_bytes: bytes,
+        page: int = 0,
+        oriented_gray: Optional[Image.Image] = None,
+    ) -> List[Dict[str, Any]]:
+        """Extract layout-aware OCR lines (page, x, top, h, conf, text) from image bytes or pre-oriented gray image."""
         tesseract_bin = cls._find_tesseract_bin()
         if not tesseract_bin:
             return []
-        try:
-            with Image.open(io.BytesIO(image_bytes)) as raw_img:
-                img = ImageOps.exif_transpose(raw_img)
-                if img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                w, h = img.size
-                if 0 < w < 1400:
-                    scale = 3 if w < 1050 else 2
-                    new_w = min(3600, w * scale)
-                    new_h = min(3600, int(h * (new_w / w)))
-                    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                gray = ImageOps.autocontrast(cls._deskew_image(img.convert("L")))
-                gray = ImageOps.expand(gray, border=24, fill=255)
-        except Exception as exc:
-            logger.warning("Layout image preprocessing failed: %s", exc)
-            return []
+        gray = oriented_gray
+        if gray is None:
+            try:
+                with Image.open(io.BytesIO(image_bytes)) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img)
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    _, gray = cls._preprocess_gray_for_ocr(img.convert("L"))
+            except Exception as exc:
+                logger.warning("Layout image preprocessing failed: %s", exc)
+                return []
 
-        words = cls._ocr_tsv_words(tesseract_bin, gray, page=page, psm="3", min_conf=10.0)
+        words = cls._ocr_tsv_words_oriented(tesseract_bin, gray, page=page, psm="3", min_conf=10.0)
         return cls._group_words_into_lines(words, source="ocr")
 
     @classmethod
-    def extract_layout_lines_from_pdf(cls, file_bytes: bytes) -> List[Dict[str, Any]]:
-        """Extract layout-aware lines using pdfplumber for digital PDFs, or PyMuPDF+Tesseract TSV for scans."""
+    def extract_layout_lines_from_pdf(
+        cls,
+        file_bytes: bytes,
+        oriented_pages: Optional[Dict[int, Image.Image]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Extract layout-aware lines using pdfplumber for digital PDFs, or pre-oriented OCR pages for scans."""
         if pdfplumber is not None:
             try:
                 words: List[Dict[str, Any]] = []
@@ -1723,19 +2169,25 @@ class ResumeParser:
                 logger.warning("pdfplumber layout extraction failed: %s", exc)
 
         tesseract_bin = cls._find_tesseract_bin()
+        if tesseract_bin and oriented_pages:
+            ocr_words: List[Dict[str, Any]] = []
+            for idx in sorted(oriented_pages):
+                ocr_words.extend(cls._ocr_tsv_words_oriented(tesseract_bin, oriented_pages[idx], page=idx, psm="3", min_conf=10.0))
+            return cls._group_words_into_lines(ocr_words, source="ocr")
+
         if pymupdf is not None and tesseract_bin:
             try:
                 doc = pymupdf.open(stream=file_bytes, filetype="pdf")
                 if doc.needs_pass and not doc.authenticate(""):
                     doc.close()
                     return []
-                ocr_words: List[Dict[str, Any]] = []
+                ocr_words = []
                 for idx, page in enumerate(doc):
                     if idx >= 5:
                         break
                     pix = page.get_pixmap(dpi=250)
                     with Image.open(io.BytesIO(pix.tobytes("png"))) as pil_img:
-                        gray = ImageOps.autocontrast(pil_img.convert("L"))
+                        _, gray = cls._preprocess_gray_for_ocr(pil_img.convert("L"))
                     ocr_words.extend(cls._ocr_tsv_words(tesseract_bin, gray, page=idx, psm="3", min_conf=10.0))
                 doc.close()
                 return cls._group_words_into_lines(ocr_words, source="ocr")
@@ -1744,11 +2196,21 @@ class ResumeParser:
         return []
 
     @classmethod
-    def _build_ocr_page_images(cls, file_bytes: bytes, file_name: str, layout_lines: List[Dict[str, Any]]) -> Dict[int, Image.Image]:
+    def _build_ocr_page_images(
+        cls,
+        file_bytes: bytes,
+        file_name: str,
+        layout_lines: List[Dict[str, Any]],
+        oriented_pages: Optional[Dict[int, Image.Image]] = None,
+    ) -> Dict[int, Image.Image]:
         """Render or load preprocessed grayscale page images matching layout_lines coordinates for OCR verification."""
         if not any(l.get("source") == "ocr" and "@" in l.get("text", "") for l in layout_lines):
             return {}
         pages_needed = {l["page"] for l in layout_lines if l.get("source") == "ocr" and "@" in l.get("text", "")}
+        if oriented_pages:
+            cached = {p: oriented_pages[p] for p in pages_needed if p in oriented_pages}
+            if len(cached) == len(pages_needed):
+                return cached
         out: Dict[int, Image.Image] = {}
         fname_lower = (file_name or "").lower()
         if fname_lower.endswith(SUPPORTED_IMAGE_EXTENSIONS):
@@ -1757,14 +2219,8 @@ class ResumeParser:
                     img = ImageOps.exif_transpose(raw_img)
                     if img.mode not in ("RGB", "L"):
                         img = img.convert("RGB")
-                    w, h = img.size
-                    if 0 < w < 1400:
-                        scale = 3 if w < 1050 else 2
-                        new_w = min(3600, w * scale)
-                        new_h = min(3600, int(h * (new_w / w)))
-                        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                    gray = ImageOps.autocontrast(cls._deskew_image(img.convert("L")))
-                    out[0] = ImageOps.expand(gray, border=24, fill=255)
+                    _, gray = cls._preprocess_gray_for_ocr(img.convert("L"))
+                    out[0] = gray
             except Exception:
                 pass
             return out
@@ -1775,20 +2231,30 @@ class ResumeParser:
                     if 0 <= idx < len(doc) and idx < 5:
                         pix = doc[idx].get_pixmap(dpi=250)
                         with Image.open(io.BytesIO(pix.tobytes("png"))) as pil_img:
-                            out[idx] = ImageOps.autocontrast(pil_img.convert("L"))
+                            _, gray = cls._preprocess_gray_for_ocr(pil_img.convert("L"))
+                            out[idx] = gray
                 doc.close()
             except Exception:
                 pass
         return out
 
     @classmethod
-    def extract_layout_lines(cls, file_bytes: bytes, file_name: str) -> List[Dict[str, Any]]:
+    def extract_layout_lines(
+        cls,
+        file_bytes: bytes,
+        file_name: str,
+        oriented_pages: Optional[Dict[int, Image.Image]] = None,
+    ) -> List[Dict[str, Any]]:
         """Extract layout-aware lines for PDF or image resumes; returns [] for other formats."""
         fname_lower = (file_name or "").lower()
         if fname_lower.endswith(".pdf"):
-            return cls.extract_layout_lines_from_pdf(file_bytes)
+            return cls.extract_layout_lines_from_pdf(file_bytes, oriented_pages=oriented_pages)
         if fname_lower.endswith(SUPPORTED_IMAGE_EXTENSIONS):
-            return cls.extract_layout_lines_from_image(file_bytes, page=0)
+            return cls.extract_layout_lines_from_image(
+                file_bytes,
+                page=0,
+                oriented_gray=(oriented_pages or {}).get(0),
+            )
         return []
 
     @classmethod
@@ -1798,7 +2264,191 @@ class ResumeParser:
         return res["first_name"], res["last_name"]
 
     @classmethod
-    def parse(cls, file_bytes: bytes, file_name: str, fallback_site: Optional[str] = None) -> ParsedResume:
+    def _apply_llm_fallback(
+        cls,
+        file_bytes: bytes,
+        file_name: str,
+        mime_type: str,
+        parsed_obj: ParsedResume,
+    ) -> ParsedResume:
+        """
+        Targeted Gemini fallback ONLY when candidate name is missing/'Candidate' or email is unverified/missing.
+        Never overwrites valid deterministic fields; marks LLM-filled fields for manual review.
+        """
+        import json
+
+        ft = parsed_obj.field_tracking or {}
+        email_ft = ft.get("email") or {}
+        flags = list((parsed_obj.extracted_attributes or {}).get("flags") or [])
+        needs_name = not parsed_obj.first_name or parsed_obj.first_name == "Candidate"
+        email_unverified = (
+            email_ft.get("validation_status") == "unverified"
+            or "unverified_ocr_email" in flags
+            or not parsed_obj.email
+        )
+        if not (needs_name or email_unverified):
+            return parsed_obj
+
+        from app.services.llm_service import LLMService
+
+        if not LLMService.is_configured():
+            return parsed_obj
+
+        prompt = (
+            "Extract resume contact details into strict JSON with keys: "
+            "first_name, last_name, email, phone, location, last_qualification, experience_years.\n"
+            "Rules:\n"
+            "- Only extract values clearly visible in the resume. Return null if blurred, cut off, or uncertain.\n"
+            "- NEVER use Father's, Mother's, Husband's, Spouse's, or Guardian's name as the candidate name.\n"
+            "- Phone should be 10-digit Indian mobile (e.g. +919876543210) if present.\n"
+            "- Return ONLY valid JSON."
+        )
+
+        llm_res = LLMService.extract_json(
+            prompt=prompt,
+            file_bytes=file_bytes,
+            mime_type=mime_type,
+            raw_text=parsed_obj.raw_text,
+        )
+        data = llm_res.data
+        if not isinstance(data, dict):
+            parsed_obj.extracted_attributes["llm_fallback_meta"] = {
+                "provider": llm_res.provider,
+                "model": llm_res.model,
+                "input_tokens": llm_res.input_tokens,
+                "output_tokens": llm_res.output_tokens,
+                "total_tokens": llm_res.total_tokens,
+                "cost_usd": llm_res.cost_usd,
+                "latency_ms": llm_res.latency_ms,
+                "status": llm_res.status,
+                "fields_filled": [],
+            }
+            return parsed_obj
+
+        fields_filled: List[str] = []
+
+        # 1. Name (only when deterministic parser missed it or returned 'Candidate')
+        if needs_name:
+            fn_raw = (data.get("first_name") or "").strip()
+            ln_raw = (data.get("last_name") or "").strip()
+            full_cand = f"{fn_raw} {ln_raw}".strip()
+            if full_cand and not re.search(r"(?i)\b(?:father|mother|husband|wife|spouse|guardian)\b", full_cand):
+                words = full_cand.split()
+                if cls._is_valid_person_name_words(words):
+                    parsed_obj.first_name = words[0]
+                    parsed_obj.last_name = " ".join(words[1:]) if len(words) > 1 else None
+                    full_val = f"{parsed_obj.first_name} {parsed_obj.last_name or ''}".strip()
+                    ft["name"] = {
+                        "extracted_value": full_val,
+                        "normalized_value": full_val,
+                        "status": "extracted",
+                        "source": "llm_fallback",
+                        "extraction_channel": "llm_fallback",
+                        "confidence": "medium",
+                        "confidence_score": 0.7,
+                        "validation_status": "llm_extracted",
+                        "needs_manual_review": True,
+                    }
+                    ft["first_name"] = {**ft["name"], "extracted_value": parsed_obj.first_name, "normalized_value": parsed_obj.first_name}
+                    if parsed_obj.last_name:
+                        ft["last_name"] = {**ft["name"], "extracted_value": parsed_obj.last_name, "normalized_value": parsed_obj.last_name}
+                    fields_filled.append("name")
+                    flags = [f for f in flags if f not in ("name_needs_manual_review", "ambiguous_candidate_name")]
+
+        # 2. Email (only when missing or unverified OCR email)
+        if email_unverified and data.get("email"):
+            valid_email = cls.extract_email(str(data.get("email")).strip())
+            if valid_email:
+                parsed_obj.email = valid_email
+                ft["email"] = {
+                    "extracted_value": str(data.get("email")).strip(),
+                    "normalized_value": valid_email,
+                    "status": "extracted",
+                    "source": "llm_fallback",
+                    "extraction_channel": "llm_fallback",
+                    "confidence": 0.75,
+                    "confidence_level": "medium",
+                    "validation_status": "llm_extracted",
+                    "needs_manual_review": True,
+                }
+                fields_filled.append("email")
+                flags = [f for f in flags if f not in ("email_missing", "unverified_ocr_email", "variant_email_mismatch")]
+
+        # 3. Phone (only when missing/placeholder)
+        if (not parsed_obj.phone or parsed_obj.phone == "+91-0000000000") and data.get("phone"):
+            valid_phone = cls.extract_phone(str(data.get("phone")).strip())
+            if valid_phone:
+                parsed_obj.phone = valid_phone
+                ft["phone"] = {
+                    "extracted_value": str(data.get("phone")).strip(),
+                    "normalized_value": valid_phone,
+                    "status": "extracted",
+                    "source": "llm_fallback",
+                    "extraction_channel": "llm_fallback",
+                    "confidence": 0.75,
+                    "confidence_level": "medium",
+                    "validation_status": "llm_extracted",
+                    "needs_manual_review": True,
+                }
+                fields_filled.append("phone")
+                flags = [f for f in flags if f != "phone_missing"]
+
+        if not parsed_obj.location and data.get("location"):
+            loc = str(data.get("location")).strip()
+            if loc:
+                parsed_obj.location = loc
+                fields_filled.append("location")
+
+        if not parsed_obj.last_qualification and data.get("last_qualification"):
+            qual = str(data.get("last_qualification")).strip()
+            if qual:
+                parsed_obj.last_qualification = qual
+                fields_filled.append("last_qualification")
+
+        parsed_obj.extracted_attributes["llm_fallback_meta"] = {
+            "provider": llm_res.provider,
+            "model": llm_res.model,
+            "input_tokens": llm_res.input_tokens,
+            "output_tokens": llm_res.output_tokens,
+            "total_tokens": llm_res.total_tokens,
+            "cost_usd": llm_res.cost_usd,
+            "latency_ms": llm_res.latency_ms,
+            "status": llm_res.status,
+            "fields_filled": fields_filled,
+        }
+
+        if fields_filled:
+            if "parsed_via_llm_fallback" not in flags:
+                flags.append("parsed_via_llm_fallback")
+            parsed_obj.needs_manual_review = True
+            parsed_obj.field_tracking = ft
+            parsed_obj.extracted_attributes["field_tracking"] = ft
+            parsed_obj.extracted_attributes["flags"] = flags
+            parsed_obj.extracted_attributes["needs_manual_review"] = True
+            if parsed_obj.resume_status == "resume_unreadable" and parsed_obj.first_name and (parsed_obj.phone or parsed_obj.email):
+                parsed_obj.resume_status = "parsed"
+                parsed_obj.unreadable_reason = None
+                parsed_obj.recruiter_message = None
+                parsed_obj.extracted_attributes["resume_status"] = "parsed"
+                parsed_obj.extracted_attributes.pop("unreadable_reason", None)
+                parsed_obj.extracted_attributes.pop("recruiter_message", None)
+                parsed_obj.extracted_attributes["flags"] = [
+                    f for f in flags
+                    if f != "resume_unreadable" and not str(f).startswith("unreadable_reason:")
+                ]
+            parsed_obj.extracted_attributes["structured_profile"] = parsed_obj.to_json_dict()
+
+        return parsed_obj
+
+    @classmethod
+    def parse(
+        cls,
+        file_bytes: bytes,
+        file_name: str,
+        fallback_site: Optional[str] = None,
+        quality_thresholds: Optional[Dict[str, Any]] = None,
+        enable_llm_fallback: bool = False,
+    ) -> ParsedResume:
         """Complete deterministic resume parsing pipeline with field-level confidence, validation & source tracking."""
         is_valid, detected_mime = cls.validate_file_type(file_bytes, file_name)
         if not is_valid:
@@ -1823,22 +2473,41 @@ class ResumeParser:
         is_image_file = fname_lower.endswith(SUPPORTED_IMAGE_EXTENSIONS)
         ocr_meta: Dict[str, Any] = {}
         supplemental_texts: List[str] = []
+        oriented_pages: Dict[int, Image.Image] = {}
+        variant_disagreements: Dict[str, List[str]] = {"phone": [], "email": []}
+        is_unreadable = False
+        unreadable_reason: Optional[str] = None
 
         if fname_lower.endswith(".pdf"):
-            raw_text, is_pw_protected, used_ocr = cls.extract_text_from_pdf(file_bytes)
+            pdf_res = cls.extract_text_from_pdf_detailed(file_bytes, quality_thresholds=quality_thresholds)
+            raw_text = pdf_res["text"]
+            is_pw_protected = pdf_res["is_password_protected"]
+            used_ocr = pdf_res["used_ocr"]
+            ocr_meta = pdf_res.get("ocr_meta") or {}
+            supplemental_texts = pdf_res.get("supplemental_texts") or []
+            oriented_pages = pdf_res.get("oriented_pages") or {}
+            variant_disagreements = pdf_res.get("variant_disagreements") or {"phone": [], "email": []}
+            is_unreadable = bool(pdf_res.get("is_unreadable"))
+            unreadable_reason = pdf_res.get("unreadable_reason")
             base_source = "ocr" if (used_ocr and len(raw_text.strip()) > 0) else "pdf_text"
         elif fname_lower.endswith((".docx", ".doc")):
             raw_text, used_ocr = cls.extract_text_from_docx(file_bytes)
             base_source = "docx_text"
         elif is_image_file:
-            ocr_res = cls.ocr_image_bytes_detailed(file_bytes)
+            ocr_res = cls.ocr_image_bytes_detailed(file_bytes, quality_thresholds=quality_thresholds)
             raw_text = ocr_res["text"]
             supplemental_texts = ocr_res.get("supplemental_texts") or []
+            if ocr_res.get("oriented_gray") is not None:
+                oriented_pages[0] = ocr_res["oriented_gray"]
+            variant_disagreements = ocr_res.get("variant_disagreements") or {"phone": [], "email": []}
+            is_unreadable = bool(ocr_res.get("is_unreadable"))
+            unreadable_reason = ocr_res.get("unreadable_reason")
             ocr_meta = {
                 "best_variant": ocr_res.get("best_variant"),
                 "best_psm": ocr_res.get("best_psm"),
                 "best_angle": ocr_res.get("best_angle"),
                 "best_score": ocr_res.get("best_score"),
+                "quality_metrics": ocr_res.get("quality_metrics"),
                 "candidates": ocr_res.get("candidates") or [],
             }
             used_ocr = True
@@ -1862,12 +2531,12 @@ class ResumeParser:
                 },
             )
 
-        layout_lines = cls.extract_layout_lines(file_bytes, file_name)
+        layout_lines = cls.extract_layout_lines(file_bytes, file_name, oriented_pages=oriented_pages)
 
         is_scanned = len(raw_text.strip()) < 30
 
         # Extract emails using layout-aware lines + enlarged-crop OCR verification
-        ocr_page_images = cls._build_ocr_page_images(file_bytes, file_name, layout_lines)
+        ocr_page_images = cls._build_ocr_page_images(file_bytes, file_name, layout_lines, oriented_pages=oriented_pages)
         email_details = cls.extract_emails_detailed(
             raw_text,
             lines=layout_lines,
@@ -1914,7 +2583,14 @@ class ResumeParser:
         skills = cls.extract_skills(raw_text)
         experience_years = cls.extract_experience(raw_text)
 
+        phone_variant_mismatch = len(variant_disagreements.get("phone") or []) > 1
+        email_variant_mismatch = len(variant_disagreements.get("email") or []) > 1
+
         flags: List[str] = []
+        if is_unreadable:
+            flags.append("resume_unreadable")
+            if unreadable_reason:
+                flags.append(f"unreadable_reason:{unreadable_reason}")
         if is_scanned:
             flags.append("scanned_resume_needs_ocr")
         elif used_ocr:
@@ -1929,10 +2605,14 @@ class ResumeParser:
             flags.append("phone_missing")
         elif phone_ocr_corrected:
             flags.append("unverified_ocr_phone")
+        if phone_variant_mismatch:
+            flags.append("variant_phone_mismatch")
         if email is None:
             flags.append("email_missing")
         elif email_unverified:
             flags.append("unverified_ocr_email")
+        if email_variant_mismatch:
+            flags.append("variant_email_mismatch")
 
         name_src = name_info["source"]
         name_conf_score = float(name_info.get("confidence_score", 0.0))
@@ -2012,8 +2692,10 @@ class ResumeParser:
                 "confidence": phone_conf,
                 "confidence_level": _conf_level(phone_conf),
                 "validation_status": primary_phone_detail["validation_status"] if primary_phone_detail else "missing",
-                "needs_manual_review": (primary_phone_detail is None) or phone_ocr_corrected,
+                "needs_manual_review": (primary_phone_detail is None) or phone_ocr_corrected or phone_variant_mismatch,
                 "ocr_corrected": phone_ocr_corrected,
+                "variant_disagreement": phone_variant_mismatch,
+                "variant_values": variant_disagreements.get("phone") or [],
             },
             "email": {
                 "extracted_value": primary_email_detail["raw_value"] if primary_email_detail else None,
@@ -2024,9 +2706,11 @@ class ResumeParser:
                 "confidence": email_conf,
                 "confidence_level": _conf_level(email_conf),
                 "validation_status": primary_email_detail["validation_status"] if primary_email_detail else "missing",
-                "needs_manual_review": (primary_email_detail is None) or email_unverified,
+                "needs_manual_review": (primary_email_detail is None) or email_unverified or email_variant_mismatch,
                 "ocr_second_read": primary_email_detail.get("ocr_second_read") if primary_email_detail else None,
                 "ocr_second_read_agreed": primary_email_detail.get("ocr_second_read_agreed") if primary_email_detail else None,
+                "variant_disagreement": email_variant_mismatch,
+                "variant_values": variant_disagreements.get("email") or [],
             },
             "dob": {
                 "extracted_value": dob,
@@ -2087,7 +2771,7 @@ class ResumeParser:
 
         # Conservative overall confidence: one strong field must not hide missing/unverified critical fields
         overall_score = round((name_conf_score + phone_conf + email_conf) / 3.0, 2)
-        if is_scanned or name_info["needs_manual_review"] or (phone is None and email is None) or phone_ocr_corrected:
+        if is_unreadable or is_scanned or name_info["needs_manual_review"] or (phone is None and email is None) or phone_ocr_corrected or phone_variant_mismatch or email_variant_mismatch:
             overall_conf = "low"
         elif email_unverified:
             overall_conf = "low" if (primary_email_detail and primary_email_detail.get("ocr_second_read_agreed") is False) else "medium"
@@ -2097,11 +2781,17 @@ class ResumeParser:
             overall_conf = "medium"
 
         overall_manual_review = bool(
-            name_info["needs_manual_review"]
+            is_unreadable
+            or name_info["needs_manual_review"]
             or (phone is None and email is None)
             or phone_ocr_corrected
             or email_unverified
+            or phone_variant_mismatch
+            or email_variant_mismatch
         )
+
+        resume_status = "resume_unreadable" if is_unreadable else "parsed"
+        recruiter_message = "Please upload a clearer resume" if is_unreadable else None
 
         parsed_obj = ParsedResume(
             first_name=name_info["first_name"],
@@ -2117,6 +2807,9 @@ class ResumeParser:
             raw_text=raw_text,
             field_tracking=field_tracking,
             needs_manual_review=overall_manual_review,
+            resume_status=resume_status,
+            unreadable_reason=unreadable_reason,
+            recruiter_message=recruiter_message,
             confidence=overall_conf,
             confidence_score=overall_score,
             extracted_attributes={
@@ -2132,6 +2825,10 @@ class ResumeParser:
                 "detected_location": location,
                 "field_tracking": field_tracking,
                 "needs_manual_review": overall_manual_review,
+                "resume_status": resume_status,
+                "unreadable_reason": unreadable_reason,
+                "recruiter_message": recruiter_message,
+                "variant_disagreements": variant_disagreements if (phone_variant_mismatch or email_variant_mismatch) else {},
                 "confidence": overall_conf,
                 "confidence_score": overall_score,
                 "flags": flags,
@@ -2146,4 +2843,11 @@ class ResumeParser:
             },
         )
         parsed_obj.extracted_attributes["structured_profile"] = parsed_obj.to_json_dict()
+        if enable_llm_fallback:
+            parsed_obj = cls._apply_llm_fallback(
+                file_bytes=file_bytes,
+                file_name=file_name,
+                mime_type=detected_mime,
+                parsed_obj=parsed_obj,
+            )
         return parsed_obj

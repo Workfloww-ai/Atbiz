@@ -70,6 +70,17 @@ class Settings:
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
+    # Model-Agnostic LLM Configuration (supports: gemini, openai, anthropic, openai_compatible)
+    LLM_PROVIDER = os.getenv("LLM_PROVIDER", "").strip().lower()
+    LLM_MODEL = os.getenv("LLM_MODEL", "").strip()
+    LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
+    LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").strip()
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+    ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    LLM_INPUT_COST_PER_1M = os.getenv("LLM_INPUT_COST_PER_1M", "").strip()
+    LLM_OUTPUT_COST_PER_1M = os.getenv("LLM_OUTPUT_COST_PER_1M", "").strip()
+    RESUME_LLM_FALLBACK_ENABLED = os.getenv("RESUME_LLM_FALLBACK_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+
     # Devosoft Attendance Integration (global credentials across tenants, backend-only)
     DEVOSOFT_API_BASE_URL = os.getenv("DEVOSOFT_API_BASE_URL", "").strip()
     DEVOSOFT_API_KEY = os.getenv("DEVOSOFT_API_KEY", "").strip()
@@ -78,5 +89,30 @@ class Settings:
     DEVOSOFT_WEBHOOK_SECRET = os.getenv("DEVOSOFT_WEBHOOK_SECRET", "").strip()
     DEVOSOFT_POLL_ENABLED = os.getenv("DEVOSOFT_POLL_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
     DEVOSOFT_POLL_INTERVAL_MINUTES = int(os.getenv("DEVOSOFT_POLL_INTERVAL_MINUTES", "15"))
+
+    # Configurable Resume Image/OCR Quality Thresholds
+    RESUME_MIN_IMAGE_WIDTH = int(os.getenv("RESUME_MIN_IMAGE_WIDTH", "250"))
+    RESUME_MIN_IMAGE_HEIGHT = int(os.getenv("RESUME_MIN_IMAGE_HEIGHT", "250"))
+    RESUME_MIN_IMAGE_PIXELS = int(os.getenv("RESUME_MIN_IMAGE_PIXELS", "80000"))
+    RESUME_MIN_MEAN_BRIGHTNESS = float(os.getenv("RESUME_MIN_MEAN_BRIGHTNESS", "45.0"))
+    RESUME_MIN_P95_BRIGHTNESS = float(os.getenv("RESUME_MIN_P95_BRIGHTNESS", "90.0"))
+    RESUME_MIN_BLUR_LAPLACIAN_VAR = float(os.getenv("RESUME_MIN_BLUR_LAPLACIAN_VAR", "35.0"))
+    RESUME_MAX_EDGE_CUT_RATIO = float(os.getenv("RESUME_MAX_EDGE_CUT_RATIO", "0.28"))
+    RESUME_MIN_READABLE_ALPHA_WORDS = int(os.getenv("RESUME_MIN_READABLE_ALPHA_WORDS", "8"))
+    RESUME_MIN_READABLE_ALNUM_RATIO = float(os.getenv("RESUME_MIN_READABLE_ALNUM_RATIO", "0.50"))
+
+    @classmethod
+    def get_resume_quality_thresholds(cls) -> dict:
+        return {
+            "min_image_width": cls.RESUME_MIN_IMAGE_WIDTH,
+            "min_image_height": cls.RESUME_MIN_IMAGE_HEIGHT,
+            "min_image_pixels": cls.RESUME_MIN_IMAGE_PIXELS,
+            "min_mean_brightness": cls.RESUME_MIN_MEAN_BRIGHTNESS,
+            "min_p95_brightness": cls.RESUME_MIN_P95_BRIGHTNESS,
+            "min_blur_laplacian_var": cls.RESUME_MIN_BLUR_LAPLACIAN_VAR,
+            "max_edge_cut_ratio": cls.RESUME_MAX_EDGE_CUT_RATIO,
+            "min_readable_alpha_words": cls.RESUME_MIN_READABLE_ALPHA_WORDS,
+            "min_readable_alnum_ratio": cls.RESUME_MIN_READABLE_ALNUM_RATIO,
+        }
 
 settings = Settings()

@@ -711,6 +711,9 @@ def list_candidates(
             c["app_status"] = app["status"] if app else "active"
             c["last_status_change"] = latest_history_by_app.get(app["id"]) if app else None
             c["flags"] = attrs.get("flags", [])
+            c["resume_status"] = attrs.get("resume_status") or ("resume_unreadable" if "resume_unreadable" in c["flags"] else "parsed")
+            c["unreadable_reason"] = attrs.get("unreadable_reason")
+            c["recruiter_message"] = attrs.get("recruiter_message") or ("Please upload a clearer resume" if c["resume_status"] == "resume_unreadable" else None)
             c["is_renamed"] = bool(attrs.get("is_renamed", False))
             c["notes"] = attrs.get("notes", [])
             c["comments_count"] = len(c["notes"])

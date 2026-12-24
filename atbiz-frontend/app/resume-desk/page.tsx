@@ -111,6 +111,9 @@ interface Candidate {
   display_status?: string;
   last_status_change?: StatusHistoryEntry | null;
   flags?: string[];
+  resume_status?: string;
+  unreadable_reason?: string | null;
+  recruiter_message?: string | null;
   is_renamed?: boolean;
   notes?: CandidateNote[];
   comments_count?: number;
@@ -2630,6 +2633,18 @@ export default function ResumeDeskDashboard() {
                                         <span>Duplicate</span>
                                       </span>
                                     )}
+
+                                    {(c.resume_status === "resume_unreadable" ||
+                                      attrs.resume_status === "resume_unreadable" ||
+                                      (c.flags || []).includes("resume_unreadable")) && (
+                                      <span
+                                        title={`Please upload a clearer resume (${c.unreadable_reason || attrs.unreadable_reason || "unreadable"})`}
+                                        className="px-1.5 py-0.2 text-[10px] font-semibold bg-rose-50 text-rose-800 border border-rose-300 rounded flex items-center gap-1 shadow-2xs"
+                                      >
+                                        <AlertCircle className="w-2.5 h-2.5 text-rose-600" />
+                                        <span>Please upload a clearer resume</span>
+                                      </span>
+                                    )}
                                   </div>
 
                                   {displayPath && (
@@ -3072,6 +3087,30 @@ export default function ResumeDeskDashboard() {
                   </span>
                 </div>
               </div>
+
+              {/* Unreadable Resume Alert Card */}
+              {(activeCandidate.resume_status === "resume_unreadable" ||
+                activeCandidate.extracted_attributes?.resume_status === "resume_unreadable" ||
+                (activeCandidate.flags || []).includes("resume_unreadable")) && (
+                <div className="p-3 bg-rose-50 border border-rose-300 rounded">
+                  <div className="flex items-center gap-1.5 text-rose-900 font-semibold text-xs mb-1">
+                    <AlertCircle className="w-4 h-4 text-rose-600" />
+                    <span>
+                      {activeCandidate.recruiter_message ||
+                        activeCandidate.extracted_attributes?.recruiter_message ||
+                        "Please upload a clearer resume"}
+                    </span>
+                  </div>
+                  {(activeCandidate.unreadable_reason || activeCandidate.extracted_attributes?.unreadable_reason) && (
+                    <p className="text-[11px] text-rose-700">
+                      Reason:{" "}
+                      <code className="bg-rose-100 px-1 py-0.5 rounded">
+                        {activeCandidate.unreadable_reason || activeCandidate.extracted_attributes?.unreadable_reason}
+                      </code>
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Flags Alert Card */}
               {activeCandidate.extracted_attributes?.is_renamed && (
