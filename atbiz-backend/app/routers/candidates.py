@@ -1149,7 +1149,7 @@ def update_candidate_details(
     supabase = get_supabase()
 
     existing_res = supabase.table("candidates")\
-        .select("id, first_name, last_name, phone, email, dob, location, last_qualification, experience_years")\
+        .select("id, first_name, last_name, phone, email, dob, location, last_qualification, experience_years, extracted_attributes")\
         .eq("tenant_id", t_id)\
         .eq("id", candidate_id)\
         .execute()
@@ -1224,8 +1224,50 @@ def update_candidate_details(
         updates["experience_years"] = payload.experience_years
 
     if not updates:
-        return {"status": "success", "candidate": existing_res.data[0]}
+        return {"status": "success", "candidate": existing_res.data[0], "duplicate_email_candidates": []}
 
+    duplicate_email_candidates: List[Dict[str, Any]] = []
+    existing_attrs = dict((existing_res.data[0].get("extracted_attributes") or {}))
+    confirmed_fields = set(existing_attrs.get("recruiter_confirmed_fields") or [])
+
+    for field_name in ("first_name", "last_name", "phone", "email"):
+        if field_name in updates and updates[field_name]:
+            confirmed_fields.add(field_name)
+
+    if "email" in updates and updates["email"]:
+        confirmed_email = updates["email"]
+        # Check for duplicates on the confirmed email without auto-merging
+        dup_res = supabase.table("candidates")\
+            .select("id, first_name, last_name, phone, email")\
+            .eq("tenant_id", t_id)\
+            .ilike("email", confirmed_email)\
+            .neq("id", candidate_id)\
+            .execute()
+        for row in (dup_res.data or []):
+            if (row.get("email") or "").strip().lower() == confirmed_email:
+                duplicate_email_candidates.append({
+                    "id": row["id"],
+                    "name": f"{row.get('first_name') or ''} {row.get('last_name') or ''}".strip(),
+                    "email": row.get("email"),
+                    "phone": row.get("phone"),
+                })
+
+        ft = dict(existing_attrs.get("field_tracking") or {})
+        email_ft = dict(ft.get("email") or {})
+        email_ft.update({
+            "normalized_value": confirmed_email,
+            "status": "extracted",
+            "validation_status": "valid",
+            "needs_manual_review": False,
+            "confirmed_by_recruiter": True,
+        })
+        ft["email"] = email_ft
+        existing_attrs["field_tracking"] = ft
+        flags = [f for f in (existing_attrs.get("flags") or []) if f not in ("unverified_ocr_email", "email_missing")]
+        existing_attrs["flags"] = flags
+
+    existing_attrs["recruiter_confirmed_fields"] = sorted(confirmed_fields)
+    updates["extracted_attributes"] = existing_attrs
     updates["updated_at"] = datetime.now(timezone.utc).isoformat()
     upd_res = supabase.table("candidates")\
         .update(updates)\
@@ -1234,7 +1276,11 @@ def update_candidate_details(
         .execute()
 
     updated_row = (upd_res.data or [None])[0] or {**existing_res.data[0], **updates}
-    return {"status": "success", "candidate": updated_row}
+    return {
+        "status": "success",
+        "candidate": updated_row,
+        "duplicate_email_candidates": duplicate_email_candidates,
+    }
 
 
 @router.get("/{candidate_id}/resume")

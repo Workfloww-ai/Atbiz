@@ -41,11 +41,12 @@ class IngestionService:
         email: Optional[str],
         name_is_low_confidence: bool = False,
         phone_is_unverified: bool = False,
+        email_is_unverified: bool = False,
     ) -> Dict[str, Any]:
         """
         Check candidate duplicacy using (name, mobile, email) combination:
         - Mobile match: +4 (skipped if phone_is_unverified)
-        - Email match: +4
+        - Email match: +4 (skipped if email_is_unverified)
         - Exact full name match: +2
         - Exact full name fallback (+2) when both mobile and email are missing
           (skipped if name_is_low_confidence).
@@ -55,7 +56,7 @@ class IngestionService:
         has_real_name = bool(norm_name and norm_name != "candidate" and len(norm_name) >= 3)
 
         digits_10 = None if phone_is_unverified else self._normalize_phone_last10(phone)
-        email_norm = self._normalize_email(email)
+        email_norm = None if email_is_unverified else self._normalize_email(email)
 
         select_cols = (
             "id, first_name, last_name, phone, email, location, last_qualification, "
@@ -570,12 +571,14 @@ class IngestionService:
                 cand_attrs["unresolved_folder_path"] = file_data["folder_path"]
 
             phone_ft_rpc = (parsed.field_tracking or {}).get("phone") or {}
+            email_ft_rpc = (parsed.field_tracking or {}).get("email") or {}
             phone_unverified_rpc = bool(phone_ft_rpc.get("ocr_corrected")) or phone_ft_rpc.get("validation_status") == "unverified"
+            email_unverified_rpc = email_ft_rpc.get("validation_status") == "unverified"
 
             candidate_payload = {
                 "first_name": parsed.first_name,
                 "last_name": parsed.last_name,
-                "email": parsed.email,
+                "email": None if email_unverified_rpc else parsed.email,
                 "phone": None if phone_unverified_rpc else parsed.phone,
                 "dob": parsed.dob if (parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob)) else None,
                 "location": parsed.location,
@@ -811,8 +814,10 @@ class IngestionService:
         # CHECK 3: Candidate Identity Match (Name + Mobile + Email combination)
         # -------------------------------------------------------------
         phone_ft = (parsed.field_tracking or {}).get("phone") or {}
+        email_ft = (parsed.field_tracking or {}).get("email") or {}
         name_ft = (parsed.field_tracking or {}).get("name") or {}
         phone_is_unverified = bool(phone_ft.get("ocr_corrected")) or phone_ft.get("validation_status") == "unverified"
+        email_is_unverified = email_ft.get("validation_status") == "unverified"
         name_is_low_confidence = (
             bool(name_ft.get("needs_manual_review"))
             or name_ft.get("source") == "filename_fallback"
@@ -826,6 +831,7 @@ class IngestionService:
             email=parsed.email,
             name_is_low_confidence=name_is_low_confidence,
             phone_is_unverified=phone_is_unverified,
+            email_is_unverified=email_is_unverified,
         )
         existing = match_detail["candidate"]
         match_reason = match_detail["match_reason"]
@@ -856,10 +862,10 @@ class IngestionService:
 
             existing_email_norm = self._normalize_email(existing.get("email"))
             parsed_email_norm = self._normalize_email(parsed.email)
-            if not existing_email_norm and parsed_email_norm:
+            if not existing_email_norm and parsed_email_norm and not email_is_unverified:
                 patch_fields["email"] = parsed.email.strip()
                 fields_backfilled.append("email")
-            elif parsed_email_norm and existing_email_norm and parsed_email_norm != existing_email_norm:
+            elif parsed_email_norm and existing_email_norm and parsed_email_norm != existing_email_norm and not email_is_unverified:
                 fields_changed["email"] = {"existing": existing.get("email"), "uploaded": parsed.email.strip()}
 
             if (not existing.get("first_name") or existing.get("first_name") == "Candidate") and parsed.first_name and parsed.first_name != "Candidate" and not name_is_low_confidence:

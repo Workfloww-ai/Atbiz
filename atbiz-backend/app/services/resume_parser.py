@@ -1,8 +1,10 @@
 import re
 import io
 import os
+import difflib
 import logging
 import shutil
+import statistics
 import subprocess
 import zipfile
 from typing import Optional, Dict, Any, Tuple, List
@@ -19,6 +21,11 @@ try:
     import pymupdf  # PyMuPDF (fitz)
 except ImportError:
     pymupdf = None
+
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
 
 SUPPORTED_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif")
 SUPPORTED_RESUME_EXTENSIONS = (".pdf", ".docx", ".doc") + SUPPORTED_IMAGE_EXTENSIONS
@@ -77,6 +84,7 @@ class ParsedResume(BaseModel):
                 "skills": self.skills,
                 "experience_years": self.experience_years,
             },
+            "parser_version": self.extracted_attributes.get("parser_version", ResumeParser.PARSER_VERSION),
             "field_tracking": self.field_tracking,
             "needs_manual_review": self.needs_manual_review,
             "confidence": self.confidence,
@@ -85,6 +93,28 @@ class ParsedResume(BaseModel):
         }
 
 class ResumeParser:
+    PARSER_VERSION = "2.0.0"
+
+    # Provisional scoring thresholds for layout-aware name extraction.
+    # Tune on a broader labelled dataset before locking.
+    NAME_SCORING_CONFIG: Dict[str, float] = {
+        "explicit_label_bonus": 10.0,        # provisional
+        "large_font_ratio": 1.25,            # provisional
+        "large_font_bonus": 6.0,             # provisional
+        "top_page_bonus": 3.0,               # provisional
+        "email_token_bonus": 5.0,            # provisional
+        "signature_bonus": 4.0,              # provisional
+        "stacked_bonus": 1.0,                # provisional
+        "repeated_occurrence_bonus": 3.0,    # provisional
+        "nearby_contact_bonus": 3.0,         # provisional
+        "filename_fallback_bonus": 2.0,      # provisional
+        "min_winning_score": 8.0,            # provisional
+        "min_margin": 3.0,                   # provisional
+        "max_stacked_line_gap_ratio": 2.0,   # provisional
+        "max_stacked_x_diff_ratio": 1.2,     # provisional
+        "max_stacked_h_diff_ratio": 0.25,    # provisional
+        "require_supporting_evidence": True, # provisional: require label, email match, signature, or repeat
+    }
     @staticmethod
     def validate_file_type(file_bytes: bytes, file_name: str) -> Tuple[bool, str]:
         """
@@ -611,49 +641,197 @@ class ResumeParser:
         phones = cls.extract_phones(text)
         return phones[0] if phones else None
 
+    _EMAIL_FULL_RE = re.compile(r'^[a-z0-9_.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,10}$')
+    _EMAIL_SEARCH_RE = re.compile(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+')
+
     @staticmethod
-    def extract_emails_detailed(text: str) -> List[Dict[str, Any]]:
-        """
-        Extract valid email addresses with raw and normalized values, handling
-        spaces around @/dots and OCR line-breaks around @ without merging unrelated text.
-        """
-        if not text:
-            return []
-        # Normalize spaces and single line-break around @ (e.g. "john @ gmail.com" or "john@\ngmail.com")
+    def _normalize_email_text(text: str) -> str:
         normalized_text = re.sub(
             r'([a-zA-Z0-9_.+-])[ \t]*(?:\r?\n[ \t]*)?@[ \t]*(?:\r?\n[ \t]*)?([a-zA-Z0-9-]+)',
             r'\1@\2',
-            text,
+            text or "",
         )
-        # Normalize spaces around dots inside domain/local parts (e.g. "gmail . com")
         normalized_text = re.sub(
             r'([a-zA-Z0-9])[ \t]*\.[ \t]*([a-zA-Z0-9])',
             r'\1.\2',
             normalized_text,
         )
-        pattern = r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+'
+        return normalized_text
+
+    @classmethod
+    def _clean_and_validate_email(cls, raw_val: str) -> Optional[str]:
+        email = (raw_val or "").strip().lower()
+        email = re.sub(r'^[_\-+.:]+|[_\-+.:]+$', '', email)
+        email = re.sub(r'^(?:e-?mail|emailid|mail|id|gmail)[_\-+.:]+', '', email)
+        if '@' not in email:
+            return None
+        if not cls._EMAIL_FULL_RE.fullmatch(email):
+            return None
+        return email
+
+    @classmethod
+    def _verify_ocr_email_crop(
+        cls,
+        page_img: Optional[Image.Image],
+        words: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Run a second Tesseract read on an enlarged, sharpened crop around email words."""
+        if page_img is None or not words:
+            return None
+        tesseract_bin = cls._find_tesseract_bin()
+        if not tesseract_bin:
+            return None
+        try:
+            min_x0 = min(w["x0"] for w in words)
+            min_top = min(w["top"] for w in words)
+            max_x1 = max(w["x1"] for w in words)
+            max_bot = max(w["top"] + w["h"] for w in words)
+            med_h = statistics.median(w["h"] for w in words)
+            pad = max(12, int(0.6 * med_h))
+            pw, ph = page_img.size
+            box = (
+                max(0, int(min_x0) - pad),
+                max(0, int(min_top) - pad),
+                min(pw, int(max_x1) + pad),
+                min(ph, int(max_bot) + pad),
+            )
+            if box[2] <= box[0] or box[3] <= box[1]:
+                return None
+            crop = page_img.crop(box)
+            cw, ch = crop.size
+            crop = crop.resize((min(3200, cw * 3), min(1200, ch * 3)), Image.Resampling.LANCZOS)
+            crop = ImageOps.autocontrast(crop).filter(
+                ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3)
+            )
+            for psm in ("7", "6"):
+                txt = cls._run_tesseract_pil(tesseract_bin, crop, psm=psm, timeout=10)
+                if not txt:
+                    continue
+                norm_txt = cls._normalize_email_text(txt)
+                for m in cls._EMAIL_SEARCH_RE.finditer(norm_txt):
+                    cleaned = cls._clean_and_validate_email(m.group(0))
+                    if cleaned:
+                        return cleaned
+        except Exception as exc:
+            logger.warning("Enlarged email crop verification failed: %s", exc)
+        return None
+
+    @classmethod
+    def extract_emails_detailed(
+        cls,
+        text: str,
+        lines: Optional[List[Dict[str, Any]]] = None,
+        page_images: Optional[Dict[int, Image.Image]] = None,
+        is_ocr: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """
+        Extract valid email addresses with raw and normalized values, handling
+        spaces around @/dots, wrapped emails in the same column, and OCR verification.
+        """
         results: List[Dict[str, Any]] = []
         seen: set = set()
-        domain_re = re.compile(r'^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,10}$')
 
-        for match in re.finditer(pattern, normalized_text):
-            raw_val = match.group(0)
-            email = raw_val.lower()
-            email = re.sub(r'^[_\-+.:]+|[_\-+.:]+$', '', email)
-            email = re.sub(r'^(?:e-?mail|emailid|mail|id|gmail)[_\-+.:]+', '', email)
-            if '@' not in email:
-                continue
-            local, domain = email.split('@', 1)
-            if not local or not domain_re.match(domain):
-                continue
-            if email not in seen:
-                seen.add(email)
+        def _add_email(
+            raw_val: str,
+            email: str,
+            from_ocr: bool,
+            crop_words: Optional[List[Dict[str, Any]]] = None,
+            page_idx: Optional[int] = None,
+        ) -> None:
+            if email in seen:
+                return
+            seen.add(email)
+            if from_ocr:
+                second_read = None
+                agreed: Optional[bool] = None
+                if page_images and page_idx is not None and crop_words:
+                    second_read = cls._verify_ocr_email_crop(page_images.get(page_idx), crop_words)
+                    if second_read is not None:
+                        agreed = (second_read == email)
+                conf = 0.70 if agreed is True else (0.45 if agreed is False else 0.65)
+                results.append({
+                    "raw_value": raw_val,
+                    "normalized_value": email,
+                    "confidence": conf,
+                    "validation_status": "unverified",
+                    "needs_manual_review": True,
+                    "ocr_second_read": second_read,
+                    "ocr_second_read_agreed": agreed,
+                })
+            else:
                 results.append({
                     "raw_value": raw_val,
                     "normalized_value": email,
                     "confidence": 0.95,
                     "validation_status": "valid",
+                    "needs_manual_review": False,
+                    "ocr_second_read": None,
+                    "ocr_second_read_agreed": None,
                 })
+
+        if lines:
+            for l in lines:
+                line_is_ocr = is_ocr or (l.get("source") == "ocr")
+                norm_line = cls._normalize_email_text(l.get("text", ""))
+                if "@" not in norm_line:
+                    continue
+
+                found_on_line = False
+                for match in cls._EMAIL_SEARCH_RE.finditer(norm_line):
+                    cleaned = cls._clean_and_validate_email(match.group(0))
+                    if cleaned:
+                        found_on_line = True
+                        email_words = [
+                            w for w in (l.get("words") or [])
+                            if "@" in w.get("text", "") or "." in w.get("text", "") or cleaned.split("@")[0][:4] in w.get("text", "").lower()
+                        ] or (l.get("words") or [])
+                        _add_email(
+                            match.group(0),
+                            cleaned,
+                            from_ocr=line_is_ocr,
+                            crop_words=email_words,
+                            page_idx=l.get("page"),
+                        )
+
+                # Only join wrapped email if the line above does NOT already contain a complete email
+                if not found_on_line:
+                    tokens = norm_line.split()
+                    if not tokens:
+                        continue
+                    tail = tokens[-1]
+                    tail = re.sub(r'^(?:e-?mail|emailid|mail|id|gmail)[_\-+.:]+', '', tail, flags=re.IGNORECASE)
+                    if "@" not in tail:
+                        continue
+                    below = [
+                        n for n in lines
+                        if n.get("page") == l.get("page")
+                        and 0 < (n.get("top", 0) - l.get("top", 0)) < 2.5 * max(l.get("h", 1), 1)
+                        and n.get("x", 0) >= l.get("x", 0) - max(l.get("h", 1), 1)
+                    ]
+                    below.sort(key=lambda n: (n.get("top", 0), n.get("x", 0)))
+                    if below:
+                        next_line = below[0]
+                        next_tokens = cls._normalize_email_text(next_line.get("text", "")).split()
+                        if next_tokens:
+                            candidate = cls._clean_and_validate_email(tail + next_tokens[0])
+                            if candidate:
+                                crop_words = (l.get("words") or []) + (next_line.get("words") or [])[:1]
+                                _add_email(
+                                    f"{tail}\n{next_tokens[0]}",
+                                    candidate,
+                                    from_ocr=line_is_ocr,
+                                    crop_words=crop_words,
+                                    page_idx=l.get("page"),
+                                )
+
+        if text:
+            normalized_text = cls._normalize_email_text(text)
+            for match in cls._EMAIL_SEARCH_RE.finditer(normalized_text):
+                raw_val = match.group(0)
+                cleaned = cls._clean_and_validate_email(raw_val)
+                if cleaned:
+                    _add_email(raw_val, cleaned, from_ocr=is_ocr)
+
         return results
 
     @classmethod
@@ -870,8 +1048,15 @@ class ResumeParser:
         'b.c.a', 'm.c.a', 'b.b.a', 'm.b.a', 'b.a', 'm.a', 'ph.d', 'i.t.i',
         'b.ed', 'm.ed', 'll.b', 'll.m', 'ca', 'cs', 'cma',
     }
-    _SKIP_WORDS = _ROLE_WORDS | _COMPANY_WORDS | {
-        'phone', 'mobile', 'email', 'gmail', 'yahoo', 'outlook', 'hotmail',
+    _NAME_ABBREVIATIONS = {
+        'kr', 'md', 'mohd', 'sk', 'jr', 'sr', 'dr', 'mr', 'mrs', 'ms', 'st', 'pt', 'ch', 'sh', 'prof',
+    }
+    _ADDRESS_WORDS = {
+        'vill', 'village', 'p.o', 'po', 'p.s', 'ps', 'dist', 'district',
+        'thana', 'tehsil', 'taluka', 'pin', 'pincode', 'mohalla', 'ward', 'gali',
+    }
+    _SKIP_WORDS = _ROLE_WORDS | _COMPANY_WORDS | _ADDRESS_WORDS | {
+        'name', 'phone', 'mob', 'ph', 'tel', 'mobile', 'email', 'gmail', 'yahoo', 'outlook', 'hotmail',
         'address', 'male', 'female', 'married', 'unmarried', 'single', 'indian',
         'resume', 'cv', 'objective', 'qualification', 'qualifications', 'experience', 'skills',
         'contact', 'details', 'father', 'mother', 'dob', 'birth', 'nationality',
@@ -919,6 +1104,10 @@ class ResumeParser:
             w_clean = w.lower().strip()
             if w_clean in cls._DEGREE_DOT_ACRONYMS:
                 return False
+            # Reject sentence-ending periods on regular words (e.g. "faults.", "file.") while allowing
+            # 1-letter initials ("A.") and standard name abbreviations ("Kr.", "Md.", "Mohd.")
+            if len(w) > 2 and w.endswith('.') and w.rstrip('.').lower() not in cls._NAME_ABBREVIATIONS:
+                return False
             alpha_only = w.replace('.', '').replace('-', '').replace("'", '')
             if not alpha_only or not alpha_only.isalpha():
                 return False
@@ -931,9 +1120,18 @@ class ResumeParser:
         joined_lower = " ".join(w.replace('.', '').lower() for w in words)
         if joined_lower in cls._SKIP_HEADERS:
             return False
+        joined_compact = "".join(w.replace('.', '').lower() for w in words)
+        if joined_compact in {d.replace('.', '') for d in cls._DEGREE_DOT_ACRONYMS}:
+            return False
         w_lowers = [w.replace('.', '').lower() for w in words]
         if any(wl in cls._SKIP_HEADERS or wl in cls._SKIP_WORDS for wl in w_lowers):
             return False
+        # Reject hyphenated address tokens like "Vill-Goli" or "P.O-Senha" without rejecting real hyphenated names
+        for w in words:
+            if '-' in w:
+                parts = [p.strip().lower().rstrip('.') for p in w.split('-') if p.strip()]
+                if any(p in cls._ADDRESS_WORDS or p in cls._SKIP_HEADERS for p in parts):
+                    return False
         # Require at least one word with >= 2 alphabetic characters (reject pure initials like "A. B.")
         if not any(len(w.replace('.', '').replace('-', '').replace("'", '')) >= 2 for w in words):
             return False
@@ -964,49 +1162,138 @@ class ResumeParser:
             return " ".join(words)
         return None
 
+    @staticmethod
+    def _collapse_letter_spaced_words(words: Optional[List[Dict[str, Any]]], fallback_text: str) -> str:
+        """
+        Collapse letter-spaced names (e.g. 'G A U R A V  M I S H R A') using word gaps
+        when coordinates are available, without swallowing emails on the same line.
+        """
+        if words:
+            non_email = [w for w in words if "@" not in (w.get("text") or "")]
+            if not non_email:
+                return ""
+            out_tokens: List[str] = []
+            i = 0
+            n = len(non_email)
+            while i < n:
+                w = non_email[i]
+                t = (w.get("text") or "").strip()
+                if len(t) == 1 and t.isalpha():
+                    j = i + 1
+                    while j < n:
+                        tj = (non_email[j].get("text") or "").strip()
+                        if len(tj) == 1 and tj.isalpha():
+                            j += 1
+                        else:
+                            break
+                    run_len = j - i
+                    if run_len >= 3:
+                        run = non_email[i:j]
+                        gaps = [
+                            max(0.0, run[k + 1]["x0"] - run[k]["x1"])
+                            for k in range(run_len - 1)
+                        ]
+                        pos_gaps = [g for g in gaps if g > 0.5]
+                        min_gap = min(pos_gaps) if pos_gaps else 0.0
+                        cur_word = [run[0]["text"].strip()]
+                        for k, gap in enumerate(gaps):
+                            h_ref = max(run[k].get("h", 10.0), run[k + 1].get("h", 10.0), 1.0)
+                            is_word_break = (gap > 0.45 * h_ref) or (min_gap > 0 and gap > 1.8 * min_gap and gap > 0.25 * h_ref)
+                            if is_word_break:
+                                out_tokens.append("".join(cur_word))
+                                cur_word = [run[k + 1]["text"].strip()]
+                            else:
+                                cur_word.append(run[k + 1]["text"].strip())
+                        out_tokens.append("".join(cur_word))
+                        i = j
+                        continue
+                out_tokens.append(t)
+                i += 1
+            return " ".join(out_tokens)
+        # Plain-text fallback: collapse single-space letter runs while preserving double spaces
+        return re.sub(r'\b(?:[A-Za-z] ){2,}[A-Za-z]\b', lambda m: m.group(0).replace(" ", ""), fallback_text or "")
+
+    @staticmethod
+    def _repair_ocr_name_tokens(text: str, email_local_parts: List[str]) -> Tuple[str, bool]:
+        """Repair OCR confusable brackets (e.g. )AYANT -> JAYANT) only when email local part closely matches."""
+        if not text or not email_local_parts:
+            return text, False
+        repaired_any = False
+        out: List[str] = []
+        for tok in text.split():
+            if re.search(r'[A-Za-z][\])}|]|^[\])}|][A-Za-z]', tok):
+                stem = re.sub(r'[^a-z]', '', tok.lower())
+                near = difflib.get_close_matches(stem, email_local_parts, n=1, cutoff=0.75)
+                if near:
+                    tok = near[0].upper() if tok.isupper() else near[0].title()
+                    repaired_any = True
+            out.append(tok)
+        return " ".join(out), repaired_any
+
     @classmethod
-    def extract_candidate_name(cls, text: str, file_name: str) -> Dict[str, Any]:
+    def extract_candidate_name(
+        cls,
+        text: str,
+        file_name: str,
+        lines: Optional[List[Dict[str, Any]]] = None,
+        email: Optional[str] = None,
+        config: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
         """
-        Deterministic, positional & contextual candidate name extractor:
-        1. Explicit 'Name: ...' labels across the document (high confidence)
-        2. Context-scored header/contact-adjacent lines across top 60 lines (supports 2-column & tables)
-        3. Ambiguity check: flags manual review if top candidates tie/near-tie
-        4. Cleaned filename fallback (marked low confidence + needs_manual_review)
-        5. None + manual review flag
+        Unified, layout-aware candidate name extractor.
+        Scores all candidates together (explicit label, font size, position, email match,
+        signature/declaration, repeated occurrence, filename) and abstains when uncertain.
         """
-        def _clean_segment(seg: str) -> Optional[str]:
+        cfg = dict(cls.NAME_SCORING_CONFIG)
+        if config:
+            cfg.update(config)
+
+        def _clean_segment(seg: str, email_parts: List[str]) -> Tuple[Optional[str], bool]:
+            if re.search(r"(?i)\b(?:father|mother|husband|spouse|guardian)(?:'?s)?\s*name\b", seg):
+                return None, False
+            if re.search(r"(?i)\b(?:s/o|d/o|w/o)\b", seg):
+                return None, False
+
             cleaned = re.sub(
-                r'^(?:Name|Full\s*Name|Candidate\s*Name|Applicant\s*Name)[\s:\-]+',
-                '', seg, flags=re.IGNORECASE
+                r'(?i)^.*?\b(?:candidate\s*|full\s*|applicant\s*)?name\s*[:\-]\s*',
+                '', seg
             ).strip()
+            cleaned = re.split(
+                r'(?i)\s+(?:address|email|mobile|mob|phone|ph|tel|contact|discipline|location|dob)\b|[:|]',
+                cleaned
+            )[0].strip()
+            cleaned = re.sub(r'^[^a-zA-Z0-9\])}|]+|[^a-zA-Z0-9.]+$', '', cleaned)
+            cleaned, ocr_repaired = cls._repair_ocr_name_tokens(cleaned, email_parts)
             cleaned = re.sub(r'^[^a-zA-Z0-9]+|[^a-zA-Z0-9.]+$', '', cleaned)
+
             clean_lower = cleaned.lower()
             if not clean_lower or clean_lower in cls._SKIP_HEADERS:
-                return None
+                return None, False
             if any(clean_lower.startswith(h) for h in (
                 'resume', 'curriculum', 'career objective', 'objective',
                 'technical skills', 'academic qualification', 'educational qualification',
                 'personal detail', 'personal info', 'contact detail', 'work experience',
-                'father', 'date of birth', 'address', 'gmail', 'email', 'mob', 'contact no',
+                'father', 'mother', 'date of birth', 'address', 'gmail', 'email', 'mob', 'contact no',
                 'key skills', 'core competencies', 'professional summary', 'declaration'
             )):
-                return None
+                return None, False
+
             cleaned = re.sub(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', '', cleaned)
             cleaned = re.sub(r'(?:(?:\+?91|0)[\s\-]?)?[6-9]\d{9}', '', cleaned)
             cleaned = re.sub(r'https?://\S+', '', cleaned).strip()
-            # Separate glued initial+surname like "A.Kumar" -> "A. Kumar" if not a degree acronym
             if cleaned.lower() not in cls._DEGREE_DOT_ACRONYMS:
                 cleaned = re.sub(r'\b([A-Za-z])\.([A-Za-z]{2,})', r'\1. \2', cleaned)
+
             words = cleaned.split()
-            # Strip leading sidebar/template label words (e.g. "CONTACT SURAJ KUMAR JHA" from 2-column OCR)
             while len(words) > 1 and words[0].replace('.', '').lower() in {
                 'contact', 'resume', 'cv', 'profile', 'biodata', 'bio', 'summary', 'header', 'details'
             }:
                 words.pop(0)
             if not (1 <= len(words) <= 5):
-                return None
+                return None, False
             if not all(w.replace('.', '').replace('-', '').replace("'", '').isalpha() for w in words):
-                return None
+                return None, False
+
             stripped_role = False
             while len(words) > 1 and words[-1].replace('.', '').lower() in cls._ROLE_WORDS:
                 words.pop()
@@ -1018,8 +1305,8 @@ class ResumeParser:
                         words[-1] = words[-1][:len(words[-1]) - len(suffix)]
                         break
             if not cls._is_valid_person_name_words(words):
-                return None
-            return " ".join(words)
+                return None, False
+            return " ".join(words), ocr_repaired
 
         def _format_parts(name_str: str) -> Tuple[str, Optional[str]]:
             parts = name_str.split()
@@ -1027,107 +1314,187 @@ class ResumeParser:
             last_n = " ".join(p.capitalize() if p.islower() else p for p in parts[1:]) if len(parts) > 1 else None
             return first_n, last_n
 
-        raw_lines = [l.strip() for l in re.split(r'[\r\n]+', text or "") if l.strip()]
+        first_email = email or cls.extract_email(text or "")
         email_local = ""
-        first_email = cls.extract_email(text or "")
+        email_local_parts: List[str] = []
         if first_email and "@" in first_email:
-            email_local = re.sub(r'[^a-z]', '', first_email.split("@")[0].lower())
+            local_raw = first_email.split("@")[0].lower()
+            email_local = re.sub(r'[^a-z]', '', local_raw)
+            email_local_parts = re.findall(r'[a-z]{3,}', local_raw)
 
-        # Pass 1: Explicit "Name: ..." labels across the resume
-        for raw_line in raw_lines[:80]:
-            segments = [s.strip() for s in re.split(r'(?:[\t\|•]+|\s{3,})', raw_line) if s.strip()]
-            for seg in segments:
-                if re.match(r'^(?:Name|Full\s*Name|Candidate\s*Name|Applicant\s*Name)[\s:\-]+', seg, flags=re.IGNORECASE):
-                    cand = _clean_segment(seg)
-                    if cand:
-                        fn, ln = _format_parts(cand)
-                        return {
-                            "first_name": fn,
-                            "last_name": ln,
-                            "source": "resume_text",
-                            "status": "extracted",
-                            "confidence": "high",
-                            "confidence_score": 0.95,
-                            "needs_manual_review": False,
-                            "alternative_names": [],
-                        }
-
-        # Pass 2: Contextual & positional scoring across top 60 lines (supports 2-column & sidebars)
-        scored_candidates: Dict[str, int] = {}
-        for idx, raw_line in enumerate(raw_lines[:60]):
-            segments = [s.strip() for s in re.split(r'(?:[\t\|•]+|\s{3,})', raw_line) if s.strip()]
-            for seg in segments:
-                cand = _clean_segment(seg)
-                if not cand:
-                    continue
-                words = cand.split()
-                score = 0
-                if idx <= 2:
-                    score += 8
-                elif idx <= 8:
-                    score += 5
-                elif idx <= 20:
-                    score += 2
-                else:
-                    score += 1
-                if 2 <= len(words) <= 3:
-                    score += 4
-                if all(w.isupper() or w.istitle() for w in words):
-                    score += 2
+        # Build candidate entries: (raw_text, h, body_h, page, top, stacked, is_ocr, nearby_contact, is_explicit)
+        entries: List[Dict[str, Any]] = []
+        if lines:
+            heights = [float(l.get("h") or 10.0) for l in lines if (l.get("h") or 0) > 0]
+            body_h = statistics.median(heights) if heights else 12.0
+            norm_lines = []
+            for idx, l in enumerate(lines):
+                collapsed = cls._collapse_letter_spaced_words(l.get("words"), l.get("text", ""))
+                norm_lines.append((idx, l, collapsed))
+            for idx, l, collapsed in norm_lines:
+                entries.append({
+                    "raw": collapsed,
+                    "h": float(l.get("h") or body_h),
+                    "body_h": body_h,
+                    "page": int(l.get("page") or 0),
+                    "top": float(l.get("top") or 0.0),
+                    "stacked": False,
+                    "is_ocr": l.get("source") == "ocr",
+                    "nearby_contact": False,
+                })
+                for _, n, n_collapsed in norm_lines[idx + 1: idx + 9]:
+                    if (
+                        int(n.get("page") or 0) == int(l.get("page") or 0)
+                        and 0 < (float(n.get("top") or 0) - float(l.get("top") or 0)) < cfg["max_stacked_line_gap_ratio"] * max(float(l.get("h") or 1.0), 1.0)
+                        and abs(float(n.get("x") or 0) - float(l.get("x") or 0)) < cfg["max_stacked_x_diff_ratio"] * max(float(l.get("h") or 1.0), 1.0)
+                        and abs(float(n.get("h") or 0) - float(l.get("h") or 0)) < cfg["max_stacked_h_diff_ratio"] * max(float(l.get("h") or 1.0), float(n.get("h") or 1.0), 1.0)
+                    ):
+                        entries.append({
+                            "raw": f"{collapsed} {n_collapsed}".strip(),
+                            "h": float(l.get("h") or body_h),
+                            "body_h": body_h,
+                            "page": int(l.get("page") or 0),
+                            "top": float(l.get("top") or 0.0),
+                            "stacked": True,
+                            "is_ocr": l.get("source") == "ocr" or n.get("source") == "ocr",
+                            "nearby_contact": False,
+                        })
+        else:
+            raw_lines = [l.strip() for l in re.split(r'[\r\n]+', text or "") if l.strip()]
+            seg_rows: List[Tuple[int, str, bool]] = []
+            for idx, rl in enumerate(raw_lines):
+                for seg in re.split(r'(?:[\t\|•]+|\s{3,})', rl):
+                    s = cls._collapse_letter_spaced_words(None, seg.strip())
+                    if s:
+                        seg_rows.append((idx, s, False))
+                if idx + 1 < len(raw_lines) and len(rl.split()) <= 3 and len(raw_lines[idx + 1].split()) <= 3:
+                    s1 = cls._collapse_letter_spaced_words(None, rl)
+                    s2 = cls._collapse_letter_spaced_words(None, raw_lines[idx + 1])
+                    seg_rows.append((idx, f"{s1} {s2}", True))
+            for idx, s, is_stacked in seg_rows:
                 nearby_start = max(0, idx - 3)
                 nearby_text = "\n".join(raw_lines[nearby_start: idx + 4])
-                if cls.extract_phone(nearby_text) or cls.extract_email(nearby_text):
-                    score += 6
-                if email_local and any(len(w.replace('.', '')) >= 3 and w.replace('.', '').lower() in email_local for w in words):
-                    score += 7
-                norm_key = cand.lower()
-                if score > scored_candidates.get(norm_key, -1):
-                    scored_candidates[norm_key] = score
-                    # Store display casing
-                    scored_candidates[f"__disp__{norm_key}"] = cand  # type: ignore[assignment]
+                has_contact = bool(cls.extract_phone(nearby_text) or cls.extract_email(nearby_text))
+                entries.append({
+                    "raw": s,
+                    "h": 12.0,
+                    "body_h": 12.0,
+                    "page": 0,
+                    "top": float(idx * 15),
+                    "stacked": is_stacked,
+                    "is_ocr": False,
+                    "nearby_contact": has_contact,
+                })
+
+        scores: Dict[str, float] = {}
+        display_map: Dict[str, str] = {}
+        seen_count: Dict[str, int] = {}
+        repaired_map: Dict[str, bool] = {}
+        ocr_map: Dict[str, bool] = {}
+        explicit_map: Dict[str, bool] = {}
+        evidence_map: Dict[str, bool] = {}
+
+        for ent in entries:
+            raw = ent["raw"]
+            cand, was_repaired = _clean_segment(raw, email_local_parts)
+            if not cand:
+                continue
+            key = cand.lower()
+            seen_count[key] = seen_count.get(key, 0) + 1
+
+            s = 0.0
+            is_explicit = bool(
+                re.search(r'(?i)\b(?:candidate\s*|full\s*|applicant\s*)?name\s*[:\-]', raw)
+                and not re.search(r'(?i)\b(?:father|mother|husband|spouse|guardian)\b', raw)
+            )
+            email_hits = 0
+            if email_local:
+                toks = [t.replace('.', '') for t in key.split() if len(t.replace('.', '')) >= 3]
+                email_hits = sum(1 for t in toks if t in email_local)
+            is_sig = raw.strip().startswith("(")
+            if is_explicit:
+                s += cfg["explicit_label_bonus"]
+            if ent["h"] > cfg["large_font_ratio"] * ent["body_h"]:
+                s += cfg["large_font_bonus"]
+            if ent["page"] == 0 and ent["top"] < 15.0 * ent["body_h"]:
+                s += cfg["top_page_bonus"]
+            if email_hits:
+                s += cfg["email_token_bonus"] * email_hits
+            if is_sig:
+                s += cfg["signature_bonus"]
+            if ent["stacked"]:
+                s += cfg["stacked_bonus"]
+            if ent["nearby_contact"]:
+                s += cfg["nearby_contact_bonus"]
+            if len(cand.split()) >= 2:
+                s += 2.0
+
+            if is_explicit or email_hits > 0 or is_sig:
+                evidence_map[key] = True
+
+            if s > scores.get(key, -1.0):
+                scores[key] = s
+                display_map[key] = cand
+                repaired_map[key] = was_repaired
+                ocr_map[key] = ent["is_ocr"]
+                explicit_map[key] = is_explicit
+
+        # Prune partial-name subsets when the full name scores at least as high
+        for k in list(scores):
+            k_words = set(k.split())
+            if any(
+                k != o and k_words < set(o.split()) and scores[o] >= scores[k]
+                for o in scores
+            ):
+                del scores[k]
+
+        # Add repeated-occurrence bonus (also counts as supporting evidence)
+        for k in list(scores):
+            if seen_count.get(k, 0) > 1:
+                scores[k] += cfg["repeated_occurrence_bonus"]
+                evidence_map[k] = True
+
+        # Include filename fallback in the unified candidate pool with low weight
+        fn_cand = cls.extract_name_from_filename(file_name)
+        fn_key = fn_cand.lower() if fn_cand else None
+        if fn_key and fn_key not in scores:
+            scores[fn_key] = cfg["filename_fallback_bonus"]
+            display_map[fn_key] = fn_cand  # type: ignore[assignment]
+            repaired_map[fn_key] = False
+            ocr_map[fn_key] = False
+            explicit_map[fn_key] = False
 
         ranked = sorted(
-            ((k, v) for k, v in scored_candidates.items() if not k.startswith("__disp__")),
-            key=lambda x: x[1],
+            ((score, k) for k, score in scores.items()),
+            key=lambda item: item[0],
             reverse=True,
         )
+        top_3 = [
+            {"name": display_map[k], "score": round(sc, 2)}
+            for sc, k in ranked[:3]
+        ]
 
-        if ranked:
-            best_key, best_score = ranked[0]
-            best_cand = str(scored_candidates[f"__disp__{best_key}"])
-            second_score = ranked[1][1] if len(ranked) > 1 else -999
-            is_ambiguous = len(ranked) > 1 and (best_score - second_score) <= 1 and best_score < 14
-            alt_names = [str(scored_candidates[f"__disp__{k}"]) for k, _ in ranked[1:3]]
-
-            if is_ambiguous:
-                return {
-                    "first_name": None,
-                    "last_name": None,
-                    "source": "resume_text",
-                    "status": "manual_review",
-                    "confidence": "low",
-                    "confidence_score": 0.45,
-                    "needs_manual_review": True,
-                    "alternative_names": [best_cand] + alt_names,
-                }
-
-            fn, ln = _format_parts(best_cand)
-            conf_score = min(0.95, round(0.55 + (best_score / 30.0), 2))
+        if not ranked:
             return {
-                "first_name": fn,
-                "last_name": ln,
-                "source": "resume_text",
-                "status": "extracted",
-                "confidence": "high" if best_score >= 8 else "medium",
-                "confidence_score": conf_score,
-                "needs_manual_review": False,
-                "alternative_names": alt_names,
+                "first_name": None,
+                "last_name": None,
+                "source": "none",
+                "status": "manual_review",
+                "confidence": "low",
+                "confidence_score": 0.0,
+                "needs_manual_review": True,
+                "alternative_names": [],
+                "top_candidates": [],
+                "ocr_repaired": False,
             }
 
-        # Pass 3: Filename fallback (never trusted automatically; flagged for review)
-        fn_cand = cls.extract_name_from_filename(file_name)
-        if fn_cand:
-            fn, ln = _format_parts(fn_cand)
+        best_score, best_key = ranked[0]
+        second_score = ranked[1][0] if len(ranked) > 1 else 0.0
+        margin = best_score - second_score if len(ranked) > 1 else best_score
+        alt_names = [display_map[k] for _, k in ranked[1:3]]
+
+        if best_key == fn_key and best_score <= cfg["filename_fallback_bonus"]:
+            fn, ln = _format_parts(display_map[best_key])
             return {
                 "first_name": fn,
                 "last_name": ln,
@@ -1136,20 +1503,293 @@ class ResumeParser:
                 "confidence": "low",
                 "confidence_score": 0.35,
                 "needs_manual_review": True,
-                "alternative_names": [],
+                "alternative_names": alt_names,
+                "top_candidates": top_3,
+                "ocr_repaired": False,
             }
 
-        # Pass 4: Manual review required (no invented name)
+        has_evidence = evidence_map.get(best_key, False)
+        if (
+            best_score < cfg["min_winning_score"]
+            or (len(ranked) > 1 and margin < cfg["min_margin"])
+            or (cfg.get("require_supporting_evidence", True) and not has_evidence)
+        ):
+            return {
+                "first_name": None,
+                "last_name": None,
+                "source": "resume_text",
+                "status": "manual_review",
+                "confidence": "low",
+                "confidence_score": 0.40,
+                "needs_manual_review": True,
+                "alternative_names": [display_map[best_key]] + alt_names,
+                "top_candidates": top_3,
+                "ocr_repaired": False,
+            }
+
+        best_cand = display_map[best_key]
+        fn, ln = _format_parts(best_cand)
+        is_ocr_name = ocr_map.get(best_key, False)
+        was_repaired = repaired_map.get(best_key, False)
+        is_all_lowercase = len(best_cand.split()) >= 2 and all(w.islower() for w in best_cand.split())
+        is_narrow = margin < 5.0 or best_score < 12.0
+
+        if was_repaired or is_all_lowercase or (is_ocr_name and is_narrow):
+            conf_label = "low"
+        elif is_ocr_name or is_narrow:
+            conf_label = "medium"
+        else:
+            conf_label = "high"
+
+        conf_score = min(0.95, round(0.50 + (best_score / 32.0), 2))
+        if conf_label == "medium":
+            conf_score = min(conf_score, 0.78)
+        elif conf_label == "low":
+            conf_score = min(conf_score, 0.55)
+
         return {
-            "first_name": None,
-            "last_name": None,
-            "source": "none",
-            "status": "manual_review",
-            "confidence": "low",
-            "confidence_score": 0.0,
-            "needs_manual_review": True,
-            "alternative_names": [],
+            "first_name": fn,
+            "last_name": ln,
+            "source": "resume_text",
+            "status": "extracted",
+            "confidence": conf_label,
+            "confidence_score": conf_score,
+            "needs_manual_review": bool(was_repaired or is_all_lowercase),
+            "alternative_names": alt_names,
+            "top_candidates": top_3,
+            "ocr_repaired": was_repaired,
         }
+
+    @classmethod
+    def _ocr_tsv_words(
+        cls,
+        tesseract_bin: str,
+        pil_img: Image.Image,
+        page: int = 0,
+        psm: str = "3",
+        min_conf: float = 10.0,
+        timeout: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Run Tesseract TSV OCR and return word bounding boxes with confidence."""
+        try:
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            proc = subprocess.run(
+                [tesseract_bin, "stdin", "stdout", "--psm", psm, "-l", "eng", "tsv"],
+                input=buf.getvalue(),
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+            tsv_text = (proc.stdout or b"").decode("utf-8", errors="ignore")
+        except Exception as exc:
+            logger.warning("Tesseract TSV OCR failed (psm=%s): %s", psm, exc)
+            return []
+
+        words: List[Dict[str, Any]] = []
+        lines = tsv_text.splitlines()
+        for row in lines[1:]:
+            cols = row.split("\t")
+            if len(cols) < 12:
+                continue
+            text = cols[11].strip()
+            if not text:
+                continue
+            try:
+                conf = float(cols[10])
+                left = float(cols[6])
+                top = float(cols[7])
+                width = float(cols[8])
+                height = float(cols[9])
+            except ValueError:
+                continue
+            if conf <= min_conf or height <= 0:
+                continue
+            words.append({
+                "page": page,
+                "x0": left,
+                "x1": left + width,
+                "top": top,
+                "h": height,
+                "text": text,
+                "conf": conf,
+            })
+        return words
+
+    @staticmethod
+    def _group_words_into_lines(
+        words: List[Dict[str, Any]],
+        source: str = "layout",
+    ) -> List[Dict[str, Any]]:
+        """Group positioned words into rows and split at column gaps."""
+        if not words:
+            return []
+        rows: List[List[Dict[str, Any]]] = []
+        for w in sorted(words, key=lambda item: (item["page"], item["top"], item["x0"])):
+            r = rows[-1] if rows else None
+            if (
+                r
+                and r[0]["page"] == w["page"]
+                and abs(r[0]["top"] - w["top"]) < 0.5 * max(w["h"], r[0]["h"])
+            ):
+                r.append(w)
+            else:
+                rows.append([w])
+
+        segments: List[List[Dict[str, Any]]] = []
+        for r in rows:
+            r.sort(key=lambda item: item["x0"])
+            seg = [r[0]]
+            for w in r[1:]:
+                first_tok = seg[0]["text"].lower().rstrip(":")
+                is_short_label = first_tok in ("name", "email") and len(seg) < 3
+                gap = w["x0"] - seg[-1]["x1"]
+                if gap > 1.5 * max(w["h"], seg[-1]["h"]) and not is_short_label:
+                    segments.append(seg)
+                    seg = [w]
+                else:
+                    seg.append(w)
+            segments.append(seg)
+
+        out: List[Dict[str, Any]] = []
+        for seg in segments:
+            confs = [w["conf"] for w in seg if w.get("conf") is not None]
+            out.append({
+                "page": seg[0]["page"],
+                "x": seg[0]["x0"],
+                "x1": seg[-1]["x1"],
+                "top": min(w["top"] for w in seg),
+                "h": statistics.median(w["h"] for w in seg),
+                "text": " ".join(w["text"] for w in seg),
+                "conf": statistics.median(confs) if confs else None,
+                "source": source,
+                "words": seg,
+            })
+        return out
+
+    @classmethod
+    def extract_layout_lines_from_image(cls, image_bytes: bytes, page: int = 0) -> List[Dict[str, Any]]:
+        """Extract layout-aware OCR lines (page, x, top, h, conf, text) from image bytes."""
+        tesseract_bin = cls._find_tesseract_bin()
+        if not tesseract_bin:
+            return []
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as raw_img:
+                img = ImageOps.exif_transpose(raw_img)
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                w, h = img.size
+                if 0 < w < 1400:
+                    scale = 3 if w < 1050 else 2
+                    new_w = min(3600, w * scale)
+                    new_h = min(3600, int(h * (new_w / w)))
+                    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                gray = ImageOps.autocontrast(cls._deskew_image(img.convert("L")))
+                gray = ImageOps.expand(gray, border=24, fill=255)
+        except Exception as exc:
+            logger.warning("Layout image preprocessing failed: %s", exc)
+            return []
+
+        words = cls._ocr_tsv_words(tesseract_bin, gray, page=page, psm="3", min_conf=10.0)
+        return cls._group_words_into_lines(words, source="ocr")
+
+    @classmethod
+    def extract_layout_lines_from_pdf(cls, file_bytes: bytes) -> List[Dict[str, Any]]:
+        """Extract layout-aware lines using pdfplumber for digital PDFs, or PyMuPDF+Tesseract TSV for scans."""
+        if pdfplumber is not None:
+            try:
+                words: List[Dict[str, Any]] = []
+                with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+                    for page_idx, page in enumerate(pdf.pages):
+                        for w in page.extract_words(extra_attrs=["size"]) or []:
+                            txt = (w.get("text") or "").strip()
+                            if not txt:
+                                continue
+                            h = float(w.get("bottom", 0) - w.get("top", 0))
+                            if h <= 0:
+                                h = float(w.get("size") or 10.0)
+                            words.append({
+                                "page": page_idx,
+                                "x0": float(w["x0"]),
+                                "x1": float(w["x1"]),
+                                "top": float(w["top"]),
+                                "h": h,
+                                "text": txt,
+                                "conf": 100.0,
+                            })
+                if len(words) > 30 or (words and any("@" in w["text"] for w in words)):
+                    return cls._group_words_into_lines(words, source="pdfplumber")
+            except Exception as exc:
+                logger.warning("pdfplumber layout extraction failed: %s", exc)
+
+        tesseract_bin = cls._find_tesseract_bin()
+        if pymupdf is not None and tesseract_bin:
+            try:
+                doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+                if doc.needs_pass and not doc.authenticate(""):
+                    doc.close()
+                    return []
+                ocr_words: List[Dict[str, Any]] = []
+                for idx, page in enumerate(doc):
+                    if idx >= 5:
+                        break
+                    pix = page.get_pixmap(dpi=250)
+                    with Image.open(io.BytesIO(pix.tobytes("png"))) as pil_img:
+                        gray = ImageOps.autocontrast(pil_img.convert("L"))
+                    ocr_words.extend(cls._ocr_tsv_words(tesseract_bin, gray, page=idx, psm="3", min_conf=10.0))
+                doc.close()
+                return cls._group_words_into_lines(ocr_words, source="ocr")
+            except Exception as exc:
+                logger.warning("PDF OCR layout extraction failed: %s", exc)
+        return []
+
+    @classmethod
+    def _build_ocr_page_images(cls, file_bytes: bytes, file_name: str, layout_lines: List[Dict[str, Any]]) -> Dict[int, Image.Image]:
+        """Render or load preprocessed grayscale page images matching layout_lines coordinates for OCR verification."""
+        if not any(l.get("source") == "ocr" and "@" in l.get("text", "") for l in layout_lines):
+            return {}
+        pages_needed = {l["page"] for l in layout_lines if l.get("source") == "ocr" and "@" in l.get("text", "")}
+        out: Dict[int, Image.Image] = {}
+        fname_lower = (file_name or "").lower()
+        if fname_lower.endswith(SUPPORTED_IMAGE_EXTENSIONS):
+            try:
+                with Image.open(io.BytesIO(file_bytes)) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img)
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    w, h = img.size
+                    if 0 < w < 1400:
+                        scale = 3 if w < 1050 else 2
+                        new_w = min(3600, w * scale)
+                        new_h = min(3600, int(h * (new_w / w)))
+                        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                    gray = ImageOps.autocontrast(cls._deskew_image(img.convert("L")))
+                    out[0] = ImageOps.expand(gray, border=24, fill=255)
+            except Exception:
+                pass
+            return out
+        if fname_lower.endswith(".pdf") and pymupdf is not None:
+            try:
+                doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+                for idx in sorted(pages_needed):
+                    if 0 <= idx < len(doc) and idx < 5:
+                        pix = doc[idx].get_pixmap(dpi=250)
+                        with Image.open(io.BytesIO(pix.tobytes("png"))) as pil_img:
+                            out[idx] = ImageOps.autocontrast(pil_img.convert("L"))
+                doc.close()
+            except Exception:
+                pass
+        return out
+
+    @classmethod
+    def extract_layout_lines(cls, file_bytes: bytes, file_name: str) -> List[Dict[str, Any]]:
+        """Extract layout-aware lines for PDF or image resumes; returns [] for other formats."""
+        fname_lower = (file_name or "").lower()
+        if fname_lower.endswith(".pdf"):
+            return cls.extract_layout_lines_from_pdf(file_bytes)
+        if fname_lower.endswith(SUPPORTED_IMAGE_EXTENSIONS):
+            return cls.extract_layout_lines_from_image(file_bytes, page=0)
+        return []
 
     @classmethod
     def extract_name(cls, text: str, file_name: str) -> Tuple[Optional[str], Optional[str]]:
@@ -1222,8 +1862,33 @@ class ResumeParser:
                 },
             )
 
+        layout_lines = cls.extract_layout_lines(file_bytes, file_name)
+
         is_scanned = len(raw_text.strip()) < 30
-        name_info = cls.extract_candidate_name(raw_text, file_name)
+
+        # Extract emails using layout-aware lines + enlarged-crop OCR verification
+        ocr_page_images = cls._build_ocr_page_images(file_bytes, file_name, layout_lines)
+        email_details = cls.extract_emails_detailed(
+            raw_text,
+            lines=layout_lines,
+            page_images=ocr_page_images,
+            is_ocr=bool(used_ocr or is_image_file),
+        )
+        email_source = base_source if email_details else "none"
+        if not email_details and supplemental_texts:
+            for s_txt in supplemental_texts:
+                s_emails = cls.extract_emails_detailed(s_txt, is_ocr=True)
+                if s_emails:
+                    email_details = s_emails
+                    email_source = "ocr_alternative"
+                    break
+
+        all_emails = [e["normalized_value"] for e in email_details]
+        primary_email_detail = email_details[0] if email_details else None
+        email = primary_email_detail["normalized_value"] if primary_email_detail else None
+        email_unverified = bool(primary_email_detail and primary_email_detail.get("validation_status") == "unverified")
+
+        name_info = cls.extract_candidate_name(raw_text, file_name, lines=layout_lines, email=email)
 
         # Extract phones from primary text, then check supplemental OCR candidates if missing
         phone_details = cls.extract_phones_detailed(raw_text)
@@ -1240,21 +1905,6 @@ class ResumeParser:
         primary_phone_detail = phone_details[0] if phone_details else None
         phone = primary_phone_detail["normalized_value"] if primary_phone_detail else None
         phone_ocr_corrected = bool(primary_phone_detail and primary_phone_detail.get("ocr_corrected"))
-
-        # Extract emails from primary text, then check supplemental OCR candidates if missing
-        email_details = cls.extract_emails_detailed(raw_text)
-        email_source = base_source if email_details else "none"
-        if not email_details and supplemental_texts:
-            for s_txt in supplemental_texts:
-                s_emails = cls.extract_emails_detailed(s_txt)
-                if s_emails:
-                    email_details = s_emails
-                    email_source = "ocr_alternative"
-                    break
-
-        all_emails = [e["normalized_value"] for e in email_details]
-        primary_email_detail = email_details[0] if email_details else None
-        email = primary_email_detail["normalized_value"] if primary_email_detail else None
 
         dob = cls.extract_dob(raw_text)
         loc_info = cls.extract_location_detailed(raw_text, fallback_site)
@@ -1281,6 +1931,8 @@ class ResumeParser:
             flags.append("unverified_ocr_phone")
         if email is None:
             flags.append("email_missing")
+        elif email_unverified:
+            flags.append("unverified_ocr_email")
 
         name_src = name_info["source"]
         name_conf_score = float(name_info.get("confidence_score", 0.0))
@@ -1372,7 +2024,9 @@ class ResumeParser:
                 "confidence": email_conf,
                 "confidence_level": _conf_level(email_conf),
                 "validation_status": primary_email_detail["validation_status"] if primary_email_detail else "missing",
-                "needs_manual_review": primary_email_detail is None,
+                "needs_manual_review": (primary_email_detail is None) or email_unverified,
+                "ocr_second_read": primary_email_detail.get("ocr_second_read") if primary_email_detail else None,
+                "ocr_second_read_agreed": primary_email_detail.get("ocr_second_read_agreed") if primary_email_detail else None,
             },
             "dob": {
                 "extracted_value": dob,
@@ -1431,10 +2085,12 @@ class ResumeParser:
             },
         }
 
-        # Conservative overall confidence: one strong field must not hide missing critical fields
+        # Conservative overall confidence: one strong field must not hide missing/unverified critical fields
         overall_score = round((name_conf_score + phone_conf + email_conf) / 3.0, 2)
         if is_scanned or name_info["needs_manual_review"] or (phone is None and email is None) or phone_ocr_corrected:
             overall_conf = "low"
+        elif email_unverified:
+            overall_conf = "low" if (primary_email_detail and primary_email_detail.get("ocr_second_read_agreed") is False) else "medium"
         elif phone is not None and email is not None and name_info["status"] == "extracted":
             overall_conf = "high"
         else:
@@ -1444,6 +2100,7 @@ class ResumeParser:
             name_info["needs_manual_review"]
             or (phone is None and email is None)
             or phone_ocr_corrected
+            or email_unverified
         )
 
         parsed_obj = ParsedResume(
@@ -1483,6 +2140,9 @@ class ResumeParser:
                 "used_ocr": used_ocr,
                 "ocr_engine": "tesseract" if used_ocr else None,
                 "ocr_meta": ocr_meta if ocr_meta else None,
+                "layout_lines_count": len(layout_lines),
+                "parser_version": cls.PARSER_VERSION,
+                "top_name_candidates": name_info.get("top_candidates", []),
             },
         )
         parsed_obj.extracted_attributes["structured_profile"] = parsed_obj.to_json_dict()
