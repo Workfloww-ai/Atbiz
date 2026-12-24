@@ -41,11 +41,12 @@ class IngestionService:
         email: Optional[str],
         name_is_low_confidence: bool = False,
         phone_is_unverified: bool = False,
+        email_is_unverified: bool = False,
     ) -> Dict[str, Any]:
         """
         Check candidate duplicacy using (name, mobile, email) combination:
         - Mobile match: +4 (skipped if phone_is_unverified)
-        - Email match: +4
+        - Email match: +4 (skipped if email_is_unverified)
         - Exact full name match: +2
         - Exact full name fallback (+2) when both mobile and email are missing
           (skipped if name_is_low_confidence).
@@ -55,7 +56,7 @@ class IngestionService:
         has_real_name = bool(norm_name and norm_name != "candidate" and len(norm_name) >= 3)
 
         digits_10 = None if phone_is_unverified else self._normalize_phone_last10(phone)
-        email_norm = self._normalize_email(email)
+        email_norm = None if email_is_unverified else self._normalize_email(email)
 
         select_cols = (
             "id, first_name, last_name, phone, email, location, last_qualification, "
@@ -309,6 +310,162 @@ class IngestionService:
 
         return client_id, site_id
 
+    def _reprocess_existing_candidate(
+        self,
+        existing: Dict[str, Any],
+        parsed: ParsedResume,
+        file_data: Dict[str, Any],
+        file_hash: str,
+    ) -> Dict[str, Any]:
+        """
+        Re-process a candidate with a newly uploaded (e.g. clearer) resume without
+        creating a duplicate record or overwriting recruiter-confirmed fields.
+        """
+        from datetime import datetime, timezone
+
+        candidate_id = existing["id"]
+        existing_attrs = dict(existing.get("extracted_attributes") or {})
+        confirmed_fields = set(existing_attrs.get("recruiter_confirmed_fields") or [])
+        existing_ft = dict(existing_attrs.get("field_tracking") or {})
+
+        phone_ft = (parsed.field_tracking or {}).get("phone") or {}
+        email_ft = (parsed.field_tracking or {}).get("email") or {}
+        name_ft = (parsed.field_tracking or {}).get("name") or {}
+        phone_is_unverified = bool(phone_ft.get("ocr_corrected")) or phone_ft.get("validation_status") == "unverified"
+        email_is_unverified = email_ft.get("validation_status") == "unverified"
+        name_is_low_confidence = (
+            bool(name_ft.get("needs_manual_review"))
+            or name_ft.get("source") == "filename_fallback"
+            or name_ft.get("confidence") == "low"
+        )
+
+        patch_fields: Dict[str, Any] = {}
+        fields_updated: List[str] = []
+
+        if "first_name" not in confirmed_fields and parsed.first_name and parsed.first_name != "Candidate":
+            if (existing.get("first_name") in (None, "", "Candidate") or not name_is_low_confidence):
+                patch_fields["first_name"] = parsed.first_name
+                fields_updated.append("first_name")
+        if "last_name" not in confirmed_fields and parsed.last_name:
+            if (not (existing.get("last_name") or "").strip() or not name_is_low_confidence):
+                patch_fields["last_name"] = parsed.last_name
+                fields_updated.append("last_name")
+        if "phone" not in confirmed_fields and parsed.phone and parsed.phone != "+91-0000000000" and not phone_is_unverified:
+            patch_fields["phone"] = parsed.phone
+            fields_updated.append("phone")
+        if "email" not in confirmed_fields and parsed.email and not email_is_unverified:
+            patch_fields["email"] = parsed.email.strip()
+            fields_updated.append("email")
+        if "location" not in confirmed_fields and parsed.location:
+            patch_fields["location"] = parsed.location
+            fields_updated.append("location")
+        if "last_qualification" not in confirmed_fields and parsed.last_qualification:
+            patch_fields["last_qualification"] = parsed.last_qualification
+            fields_updated.append("last_qualification")
+        if "experience_years" not in confirmed_fields and parsed.experience_years is not None:
+            patch_fields["experience_years"] = parsed.experience_years
+            fields_updated.append("experience_years")
+        if "dob" not in confirmed_fields and parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob):
+            patch_fields["dob"] = parsed.dob
+            fields_updated.append("dob")
+
+        if parsed.raw_text:
+            patch_fields["raw_resume_text"] = parsed.raw_text[:5000]
+
+        new_attrs = dict(parsed.extracted_attributes or {})
+        new_ft = dict(new_attrs.get("field_tracking") or {})
+        for cf in confirmed_fields:
+            if cf in existing_ft:
+                new_ft[cf] = existing_ft[cf]
+            elif cf in new_ft:
+                new_ft[cf]["confirmed_by_recruiter"] = True
+                new_ft[cf]["needs_manual_review"] = False
+
+        merged_attrs = dict(existing_attrs)
+        merged_attrs.update(new_attrs)
+        merged_attrs["field_tracking"] = new_ft
+        merged_attrs["recruiter_confirmed_fields"] = sorted(confirmed_fields)
+        merged_attrs["file_hash"] = file_hash
+        merged_attrs["reprocessed_at"] = datetime.now(timezone.utc).isoformat()
+
+        if parsed.resume_status == "parsed":
+            merged_attrs["resume_status"] = "parsed"
+            merged_attrs.pop("unreadable_reason", None)
+            merged_attrs.pop("recruiter_message", None)
+            merged_attrs["flags"] = [
+                f for f in (merged_attrs.get("flags") or [])
+                if f not in ("resume_unreadable", "scanned_resume_needs_ocr") and not str(f).startswith("unreadable_reason:")
+            ]
+        else:
+            merged_attrs["resume_status"] = parsed.resume_status
+            merged_attrs["unreadable_reason"] = parsed.unreadable_reason
+            merged_attrs["recruiter_message"] = parsed.recruiter_message
+
+        patch_fields["extracted_attributes"] = merged_attrs
+        patch_fields["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+        self.supabase.table("candidates").update(patch_fields).eq("id", candidate_id).execute()
+        self._record_llm_usage_if_used(parsed, candidate_id=candidate_id, file_name=file_data.get("file_name"))
+
+        try:
+            self.supabase.table("candidate_files").upsert({
+                "tenant_id": self.tenant_id,
+                "candidate_id": candidate_id,
+                "drive_file_id": file_data.get("file_id") or existing.get("drive_file_id"),
+                "file_hash": file_hash,
+                "file_name": file_data.get("file_name") or "",
+                "folder_path": file_data.get("folder_path") or existing.get("drive_folder_path") or "",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }, on_conflict="tenant_id, drive_file_id").execute()
+        except Exception:
+            pass
+
+        return {
+            "status": "reprocessed",
+            "flag": "reprocessed_clearer_copy" if parsed.resume_status == "parsed" else "resume_unreadable",
+            "candidate_id": candidate_id,
+            "fields_updated": fields_updated,
+            "preserved_confirmed_fields": sorted(confirmed_fields),
+            "resume_status": merged_attrs.get("resume_status"),
+            "unreadable_reason": merged_attrs.get("unreadable_reason"),
+            "recruiter_message": merged_attrs.get("recruiter_message"),
+            "message": "Re-processed resume without creating a duplicate or overwriting recruiter-confirmed fields.",
+        }
+
+    @staticmethod
+    def _llm_fallback_enabled() -> bool:
+        try:
+            from app.config import settings
+            from app.services.llm_service import LLMService
+            return bool(
+                getattr(settings, "RESUME_LLM_FALLBACK_ENABLED", False)
+                and LLMService.is_configured()
+            )
+        except Exception:
+            return False
+
+    def _record_llm_usage_if_used(
+        self,
+        parsed: ParsedResume,
+        candidate_id: Optional[str] = None,
+        file_name: Optional[str] = None,
+    ) -> None:
+        llm_meta = (parsed.extracted_attributes or {}).get("llm_fallback_meta")
+        if not llm_meta:
+            return
+        try:
+            from app.services.llm_service import LLMService
+            LLMService.record_usage(
+                supabase=self.supabase,
+                tenant_id=self.tenant_id,
+                llm_meta=llm_meta,
+                candidate_id=candidate_id,
+                file_name=file_name,
+                operation="resume_fallback",
+            )
+        except Exception:
+            pass
+
     def ingest_single_file(self, file_data: Dict[str, Any]) -> Dict[str, Any]:
         """Process and save one resume using atomic RPC or safe fallback with rename tracking."""
         import hashlib
@@ -330,6 +487,31 @@ class IngestionService:
             client_name=file_data["client_name"],
             site_name=file_data["site_name"]
         )
+
+        # -------------------------------------------------------------
+        # STEP 0: Explicit candidate re-upload (e.g. clearer copy for unreadable resume)
+        # -------------------------------------------------------------
+        target_candidate_id = file_data.get("candidate_id")
+        if target_candidate_id:
+            cand_res = self.supabase.table("candidates")\
+                .select("id, first_name, last_name, email, phone, dob, location, last_qualification, experience_years, drive_file_id, drive_folder_path, raw_resume_text, extracted_attributes")\
+                .eq("tenant_id", self.tenant_id)\
+                .eq("id", target_candidate_id)\
+                .limit(1)\
+                .execute()
+            if cand_res.data:
+                parsed_re = ResumeParser.parse(
+                    file_bytes=file_bytes,
+                    file_name=file_data["file_name"],
+                    fallback_site=file_data["site_name"],
+                    enable_llm_fallback=self._llm_fallback_enabled(),
+                )
+                return self._reprocess_existing_candidate(
+                    existing=cand_res.data[0],
+                    parsed=parsed_re,
+                    file_data=file_data,
+                    file_hash=file_hash,
+                )
 
         # -------------------------------------------------------------
         # STEP 1: Fast Check for Known Drive File (Rename / Move detection)
@@ -493,13 +675,36 @@ class IngestionService:
                     "candidate_id": candidate_id
                 }
 
-            # If folder path is identical and file hash is identical, skip immediately
-            # UNLESS the existing candidate still has a missing/placeholder phone (+91-0000000000).
+            # If folder path is identical and file hash is different (e.g. clearer copy uploaded),
+            # re-process in place without creating a duplicate or overwriting recruiter-confirmed fields.
             existing_hash = (
                 existing_cf.get("file_hash")
                 if existing_cf
                 else (existing_cand.get("extracted_attributes") or {}).get("file_hash")
             )
+            if existing_hash and existing_hash != file_hash:
+                cand_full_res = self.supabase.table("candidates")\
+                    .select("id, first_name, last_name, email, phone, dob, location, last_qualification, experience_years, drive_file_id, drive_folder_path, raw_resume_text, extracted_attributes")\
+                    .eq("tenant_id", self.tenant_id)\
+                    .eq("id", candidate_id)\
+                    .limit(1)\
+                    .execute()
+                if cand_full_res.data:
+                    parsed_re = ResumeParser.parse(
+                        file_bytes=file_bytes,
+                        file_name=file_data["file_name"],
+                        fallback_site=file_data["site_name"],
+                        enable_llm_fallback=self._llm_fallback_enabled(),
+                    )
+                    return self._reprocess_existing_candidate(
+                        existing=cand_full_res.data[0],
+                        parsed=parsed_re,
+                        file_data=file_data,
+                        file_hash=file_hash,
+                    )
+
+            # If folder path is identical and file hash is identical, skip immediately
+            # UNLESS the existing candidate still has a missing/placeholder phone (+91-0000000000).
             needs_reparse = False
             if not existing_hash or existing_hash == file_hash:
                 try:
@@ -527,7 +732,8 @@ class IngestionService:
                 parsed_re = ResumeParser.parse(
                     file_bytes=file_bytes,
                     file_name=file_data["file_name"],
-                    fallback_site=file_data["site_name"]
+                    fallback_site=file_data["site_name"],
+                    enable_llm_fallback=self._llm_fallback_enabled(),
                 )
                 re_updates: Dict[str, Any] = {}
                 if parsed_re.phone and parsed_re.phone != "+91-0000000000":
@@ -557,7 +763,8 @@ class IngestionService:
         parsed = ResumeParser.parse(
             file_bytes=file_bytes,
             file_name=file_data["file_name"],
-            fallback_site=file_data["site_name"]
+            fallback_site=file_data["site_name"],
+            enable_llm_fallback=self._llm_fallback_enabled(),
         )
 
         # Try atomic Postgres RPC first (Migration 05)
@@ -570,12 +777,14 @@ class IngestionService:
                 cand_attrs["unresolved_folder_path"] = file_data["folder_path"]
 
             phone_ft_rpc = (parsed.field_tracking or {}).get("phone") or {}
+            email_ft_rpc = (parsed.field_tracking or {}).get("email") or {}
             phone_unverified_rpc = bool(phone_ft_rpc.get("ocr_corrected")) or phone_ft_rpc.get("validation_status") == "unverified"
+            email_unverified_rpc = email_ft_rpc.get("validation_status") == "unverified"
 
             candidate_payload = {
                 "first_name": parsed.first_name,
                 "last_name": parsed.last_name,
-                "email": parsed.email,
+                "email": None if email_unverified_rpc else parsed.email,
                 "phone": None if phone_unverified_rpc else parsed.phone,
                 "dob": parsed.dob if (parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob)) else None,
                 "location": parsed.location,
@@ -618,6 +827,12 @@ class IngestionService:
             }).execute()
 
             data = rpc_res.data or {}
+            if data.get("candidate_id"):
+                self._record_llm_usage_if_used(
+                    parsed,
+                    candidate_id=data.get("candidate_id"),
+                    file_name=file_data.get("file_name"),
+                )
             if data.get("file_already_known") and not data.get("application_created"):
                 return {
                     "status": "skipped",
@@ -804,15 +1019,18 @@ class IngestionService:
         parsed = ResumeParser.parse(
             file_bytes=file_bytes,
             file_name=file_data["file_name"],
-            fallback_site=file_data["site_name"]
+            fallback_site=file_data["site_name"],
+            enable_llm_fallback=self._llm_fallback_enabled(),
         )
 
         # -------------------------------------------------------------
         # CHECK 3: Candidate Identity Match (Name + Mobile + Email combination)
         # -------------------------------------------------------------
         phone_ft = (parsed.field_tracking or {}).get("phone") or {}
+        email_ft = (parsed.field_tracking or {}).get("email") or {}
         name_ft = (parsed.field_tracking or {}).get("name") or {}
         phone_is_unverified = bool(phone_ft.get("ocr_corrected")) or phone_ft.get("validation_status") == "unverified"
+        email_is_unverified = email_ft.get("validation_status") == "unverified"
         name_is_low_confidence = (
             bool(name_ft.get("needs_manual_review"))
             or name_ft.get("source") == "filename_fallback"
@@ -826,11 +1044,21 @@ class IngestionService:
             email=parsed.email,
             name_is_low_confidence=name_is_low_confidence,
             phone_is_unverified=phone_is_unverified,
+            email_is_unverified=email_is_unverified,
         )
         existing = match_detail["candidate"]
         match_reason = match_detail["match_reason"]
         if existing:
-            attrs = existing.get("extracted_attributes") or {}
+            attrs = dict(existing.get("extracted_attributes") or {})
+            confirmed_fields = set(attrs.get("recruiter_confirmed_fields") or [])
+            if attrs.get("resume_status") == "resume_unreadable" and parsed.resume_status == "parsed":
+                return self._reprocess_existing_candidate(
+                    existing=existing,
+                    parsed=parsed,
+                    file_data=file_data,
+                    file_hash=file_hash,
+                )
+
             flags = list(set(attrs.get("flags", []) + ["duplicate_resume_uploaded", "already_present"]))
             attrs["flags"] = flags
             dup_files = attrs.get("duplicate_files") or []
@@ -839,7 +1067,7 @@ class IngestionService:
                 dup_files.append(curr_path)
             attrs["duplicate_files"] = dup_files
 
-            # Backfill missing fields on existing candidate without overwriting valid existing info
+            # Backfill missing fields on existing candidate without overwriting valid/confirmed existing info
             # and without using low-confidence / unverified OCR values.
             patch_fields: Dict[str, Any] = {}
             fields_backfilled: List[str] = []
@@ -848,7 +1076,7 @@ class IngestionService:
             existing_phone = (existing.get("phone") or "").strip()
             existing_phone_10 = self._normalize_phone_last10(existing_phone)
             parsed_phone_10 = self._normalize_phone_last10(parsed.phone)
-            if (not existing_phone or existing_phone == "+91-0000000000") and parsed_phone_10 and not phone_is_unverified:
+            if "phone" not in confirmed_fields and (not existing_phone or existing_phone == "+91-0000000000") and parsed_phone_10 and not phone_is_unverified:
                 patch_fields["phone"] = parsed.phone
                 fields_backfilled.append("phone")
             elif parsed_phone_10 and existing_phone_10 and parsed_phone_10 != existing_phone_10 and not phone_is_unverified:
@@ -856,28 +1084,28 @@ class IngestionService:
 
             existing_email_norm = self._normalize_email(existing.get("email"))
             parsed_email_norm = self._normalize_email(parsed.email)
-            if not existing_email_norm and parsed_email_norm:
+            if "email" not in confirmed_fields and not existing_email_norm and parsed_email_norm and not email_is_unverified:
                 patch_fields["email"] = parsed.email.strip()
                 fields_backfilled.append("email")
-            elif parsed_email_norm and existing_email_norm and parsed_email_norm != existing_email_norm:
+            elif parsed_email_norm and existing_email_norm and parsed_email_norm != existing_email_norm and not email_is_unverified:
                 fields_changed["email"] = {"existing": existing.get("email"), "uploaded": parsed.email.strip()}
 
-            if (not existing.get("first_name") or existing.get("first_name") == "Candidate") and parsed.first_name and parsed.first_name != "Candidate" and not name_is_low_confidence:
+            if "first_name" not in confirmed_fields and (not existing.get("first_name") or existing.get("first_name") == "Candidate") and parsed.first_name and parsed.first_name != "Candidate" and not name_is_low_confidence:
                 patch_fields["first_name"] = parsed.first_name
                 fields_backfilled.append("first_name")
-            if not (existing.get("last_name") or "").strip() and parsed.last_name and not name_is_low_confidence:
+            if "last_name" not in confirmed_fields and not (existing.get("last_name") or "").strip() and parsed.last_name and not name_is_low_confidence:
                 patch_fields["last_name"] = parsed.last_name
                 fields_backfilled.append("last_name")
-            if not (existing.get("location") or "").strip() and parsed.location:
+            if "location" not in confirmed_fields and not (existing.get("location") or "").strip() and parsed.location:
                 patch_fields["location"] = parsed.location
                 fields_backfilled.append("location")
-            if not (existing.get("last_qualification") or "").strip() and parsed.last_qualification:
+            if "last_qualification" not in confirmed_fields and not (existing.get("last_qualification") or "").strip() and parsed.last_qualification:
                 patch_fields["last_qualification"] = parsed.last_qualification
                 fields_backfilled.append("last_qualification")
-            if existing.get("experience_years") is None and parsed.experience_years is not None:
+            if "experience_years" not in confirmed_fields and existing.get("experience_years") is None and parsed.experience_years is not None:
                 patch_fields["experience_years"] = parsed.experience_years
                 fields_backfilled.append("experience_years")
-            if not existing.get("dob") and parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob):
+            if "dob" not in confirmed_fields and not existing.get("dob") and parsed.dob and re.match(r'^\d{4}-\d{2}-\d{2}$', parsed.dob):
                 patch_fields["dob"] = parsed.dob
                 fields_backfilled.append("dob")
             if not (existing.get("raw_resume_text") or "").strip() and parsed.raw_text:
@@ -983,6 +1211,7 @@ class IngestionService:
             raise RuntimeError("Failed to insert candidate record")
 
         candidate_id = cand_res.data[0]["id"]
+        self._record_llm_usage_if_used(parsed, candidate_id=candidate_id, file_name=file_data.get("file_name"))
 
         # Insert Application
         application_id = None

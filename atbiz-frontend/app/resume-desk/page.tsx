@@ -111,6 +111,9 @@ interface Candidate {
   display_status?: string;
   last_status_change?: StatusHistoryEntry | null;
   flags?: string[];
+  resume_status?: string;
+  unreadable_reason?: string | null;
+  recruiter_message?: string | null;
   is_renamed?: boolean;
   notes?: CandidateNote[];
   comments_count?: number;
@@ -772,14 +775,24 @@ export default function ResumeDeskDashboard() {
     };
   }, [activeCandidate?.id, session?.access_token]);
 
+  const getUnverifiedOcrEmail = (c?: Candidate | null): string | null => {
+    if (!c || c.email) return null;
+    const emailFt = c.extracted_attributes?.field_tracking?.email;
+    if (emailFt?.validation_status === "unverified" && emailFt?.normalized_value) {
+      return String(emailFt.normalized_value);
+    }
+    return null;
+  };
+
   // 3. Update Status Handler
   const openEditModal = (candidate: Candidate) => {
+    const unverifiedEmail = getUnverifiedOcrEmail(candidate);
     setEditingCandidate(candidate);
     setEditForm({
       first_name: candidate.first_name || "",
       last_name: candidate.last_name || "",
       phone: candidate.phone === "+91-0000000000" ? "" : (candidate.phone || ""),
-      email: candidate.email || "",
+      email: candidate.email || unverifiedEmail || "",
       location: candidate.location || "",
       dob: candidate.dob || "",
       last_qualification: candidate.last_qualification || "",
@@ -789,6 +802,48 @@ export default function ResumeDeskDashboard() {
           : "",
     });
     setEditError(null);
+  };
+
+  const handleConfirmUnverifiedEmail = async (candidate: Candidate, emailToConfirm: string) => {
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (session?.access_token) {
+        headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      if (isDeveloper && profile?.tenant_id) {
+        headers["X-Tenant-Id"] = profile.tenant_id;
+      }
+      const tenantQuery =
+        isDeveloper && profile?.tenant_id ? `?tenant_id=${encodeURIComponent(profile.tenant_id)}` : "";
+      const res = await fetch(`${API_BASE}/api/candidates/${candidate.id}${tenantQuery}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ email: emailToConfirm.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.detail || "Failed to confirm email");
+      }
+      const updated = data?.candidate || {};
+      const patchLocal = (c: Candidate): Candidate =>
+        c.id === candidate.id
+          ? {
+              ...c,
+              email: updated.email ?? emailToConfirm.trim(),
+              extracted_attributes: updated.extracted_attributes ?? c.extracted_attributes,
+            }
+          : c;
+      setCandidates((prev) => prev.map(patchLocal));
+      setActiveCandidate((prev) => (prev ? patchLocal(prev) : null));
+      const dups = data?.duplicate_email_candidates || [];
+      if (dups.length > 0) {
+        alert(
+          `Email saved, but ${dups.length} existing candidate(s) already have ${emailToConfirm} (${dups.map((d: any) => d.name || d.id).join(", ")}). Not merged automatically.`
+        );
+      }
+    } catch (err: any) {
+      alert(err?.message || "Failed to confirm email");
+    }
   };
 
   const handleSaveCandidateEdit = async (e: React.FormEvent) => {
@@ -842,6 +897,7 @@ export default function ResumeDeskDashboard() {
               last_name: updated.last_name ?? (payload.last_name || undefined),
               phone: updated.phone ?? (payload.phone || "+91-0000000000"),
               email: updated.email ?? (payload.email || undefined),
+              extracted_attributes: updated.extracted_attributes ?? c.extracted_attributes,
               location: updated.location ?? (payload.location || undefined),
               dob: updated.dob ?? (payload.dob || undefined),
               last_qualification: updated.last_qualification ?? (payload.last_qualification || undefined),
@@ -852,6 +908,12 @@ export default function ResumeDeskDashboard() {
       setCandidates((prev) => prev.map(patchLocal));
       setActiveCandidate((prev) => (prev ? patchLocal(prev) : null));
       setEditingCandidate(null);
+      const dups = data?.duplicate_email_candidates || [];
+      if (dups.length > 0) {
+        alert(
+          `Saved, but ${dups.length} existing candidate(s) already use this email (${dups.map((d: any) => d.name || d.id).join(", ")}). Not merged automatically.`
+        );
+      }
     } catch (err: any) {
       setEditError(err?.message || "Failed to update candidate");
     } finally {
@@ -1956,10 +2018,15 @@ export default function ResumeDeskDashboard() {
                                         <span>{c.phone}</span>
                                       </div>
                                     )}
-                                    {c.email && (
+                                    {(c.email || getUnverifiedOcrEmail(c)) && (
                                       <div className="flex items-center gap-1.5 truncate">
-                                        <Mail className="w-3 h-3 text-slate-400" />
-                                        <span className="truncate">{c.email}</span>
+                                        <Mail className="w-3 h-3 text-slate-400 shrink-0" />
+                                        <span className="truncate">{c.email || getUnverifiedOcrEmail(c)}</span>
+                                        {!c.email && getUnverifiedOcrEmail(c) && (
+                                          <span className="shrink-0 px-1 py-0.5 text-[9px] font-medium bg-amber-100 text-amber-800 rounded">
+                                            Unverified (OCR)
+                                          </span>
+                                        )}
                                       </div>
                                     )}
                                     {((c.experience_years !== null && c.experience_years !== undefined) || c.last_qualification) && (
@@ -2566,6 +2633,18 @@ export default function ResumeDeskDashboard() {
                                         <span>Duplicate</span>
                                       </span>
                                     )}
+
+                                    {(c.resume_status === "resume_unreadable" ||
+                                      attrs.resume_status === "resume_unreadable" ||
+                                      (c.flags || []).includes("resume_unreadable")) && (
+                                      <span
+                                        title={`Please upload a clearer resume (${c.unreadable_reason || attrs.unreadable_reason || "unreadable"})`}
+                                        className="px-1.5 py-0.2 text-[10px] font-semibold bg-rose-50 text-rose-800 border border-rose-300 rounded flex items-center gap-1 shadow-2xs"
+                                      >
+                                        <AlertCircle className="w-2.5 h-2.5 text-rose-600" />
+                                        <span>Please upload a clearer resume</span>
+                                      </span>
+                                    )}
                                   </div>
 
                                   {displayPath && (
@@ -2617,7 +2696,18 @@ export default function ResumeDeskDashboard() {
 
                               {/* Email */}
                               <td className="py-2 px-3 text-slate-600 truncate overflow-hidden">
-                                {c.email || "—"}
+                                {c.email ? (
+                                  c.email
+                                ) : getUnverifiedOcrEmail(c) ? (
+                                  <span className="inline-flex items-center gap-1 truncate">
+                                    <span className="truncate">{getUnverifiedOcrEmail(c)}</span>
+                                    <span className="shrink-0 px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 rounded">
+                                      Unverified (OCR)
+                                    </span>
+                                  </span>
+                                ) : (
+                                  "—"
+                                )}
                               </td>
 
                               {/* Status Dropdown with Dot (Interactive) */}
@@ -2951,9 +3041,38 @@ export default function ResumeDeskDashboard() {
                 </div>
                 <div className="p-3 bg-white border border-slate-200 rounded">
                   <span className="text-slate-400 block text-[11px] mb-0.5">Email</span>
-                  <span className="font-medium text-slate-800 text-xs truncate block">
-                    {activeCandidate.email || "Not Provided"}
-                  </span>
+                  {activeCandidate.email ? (
+                    <span className="font-medium text-slate-800 text-xs truncate block">
+                      {activeCandidate.email}
+                    </span>
+                  ) : getUnverifiedOcrEmail(activeCandidate) ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-medium text-slate-800 text-xs truncate">
+                          {getUnverifiedOcrEmail(activeCandidate)}
+                        </span>
+                        <span className="px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 rounded">
+                          Unverified (OCR)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleConfirmUnverifiedEmail(
+                            activeCandidate,
+                            getUnverifiedOcrEmail(activeCandidate) || ""
+                          )
+                        }
+                        className="text-[11px] font-medium text-blue-600 hover:underline"
+                      >
+                        Confirm & save email
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="font-medium text-slate-800 text-xs truncate block">
+                      Not Provided
+                    </span>
+                  )}
                 </div>
                 <div className="p-3 bg-white border border-slate-200 rounded">
                   <span className="text-slate-400 block text-[11px] mb-0.5">Location</span>
@@ -2968,6 +3087,30 @@ export default function ResumeDeskDashboard() {
                   </span>
                 </div>
               </div>
+
+              {/* Unreadable Resume Alert Card */}
+              {(activeCandidate.resume_status === "resume_unreadable" ||
+                activeCandidate.extracted_attributes?.resume_status === "resume_unreadable" ||
+                (activeCandidate.flags || []).includes("resume_unreadable")) && (
+                <div className="p-3 bg-rose-50 border border-rose-300 rounded">
+                  <div className="flex items-center gap-1.5 text-rose-900 font-semibold text-xs mb-1">
+                    <AlertCircle className="w-4 h-4 text-rose-600" />
+                    <span>
+                      {activeCandidate.recruiter_message ||
+                        activeCandidate.extracted_attributes?.recruiter_message ||
+                        "Please upload a clearer resume"}
+                    </span>
+                  </div>
+                  {(activeCandidate.unreadable_reason || activeCandidate.extracted_attributes?.unreadable_reason) && (
+                    <p className="text-[11px] text-rose-700">
+                      Reason:{" "}
+                      <code className="bg-rose-100 px-1 py-0.5 rounded">
+                        {activeCandidate.unreadable_reason || activeCandidate.extracted_attributes?.unreadable_reason}
+                      </code>
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Flags Alert Card */}
               {activeCandidate.extracted_attributes?.is_renamed && (

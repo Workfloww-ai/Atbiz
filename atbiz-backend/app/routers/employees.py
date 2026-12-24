@@ -1,7 +1,7 @@
 import csv
 import io
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -24,6 +24,15 @@ class EmployeeUpdateRequest(BaseModel):
     designation: Optional[str] = Field(default=None, max_length=150)
     site_address: Optional[str] = Field(default=None, max_length=500)
     client_employee_code: Optional[str] = Field(default=None, max_length=64)
+    tenant_id: Optional[str] = None
+
+
+class EmployeeTransferRequest(BaseModel):
+    attendance_site_id: str
+    effective_date: Optional[str] = None
+    floor_id: Optional[str] = None
+    position_id: Optional[str] = None
+    reason: Optional[str] = Field(default=None, max_length=500)
     tenant_id: Optional[str] = None
 
 
@@ -279,6 +288,7 @@ def list_employees_headcount(
                 "date_of_joining": e.get("date_of_joining"),
                 "exit_date": e.get("exit_date"),
                 "exit_reason": e.get("exit_reason"),
+                "exit_recorded_at": e.get("exit_recorded_at"),
                 "status": e.get("status") or "active",
                 "client_id": c_id,
                 "client_name": clients_map.get(c_id, "Unassigned") if c_id else "Unassigned",
@@ -462,6 +472,24 @@ def update_employee(
                     supabase.table("employee_assignments").update(
                         {"end_date": exit_date_str, "status": "completed"}
                     ).eq("id", active_assign["id"]).execute()
+        elif target_status == "active":
+            # If reactivating an exited employee who has no active assignment, restore their latest completed assignment.
+            assign_res = (
+                supabase.table("employee_assignments")
+                .select("id, status, end_date")
+                .eq("tenant_id", t_id)
+                .eq("employee_id", employee_id)
+                .order("created_at", desc=True)
+                .execute()
+            )
+            assign_rows = assign_res.data or []
+            has_active = any(a.get("status") == "active" for a in assign_rows)
+            if not has_active and assign_rows:
+                latest_assign = assign_rows[0]
+                if latest_assign.get("status") == "completed":
+                    supabase.table("employee_assignments").update(
+                        {"end_date": None, "status": "active"}
+                    ).eq("id", latest_assign["id"]).execute()
 
     if (
         req.designation is not None
@@ -900,4 +928,285 @@ def rollback_employee_provisioning(
         "onboarding_case_id": onboarding_case_id,
         "reverted_case_status": "verified" if onboarding_case_id else None,
         "reverted_application_stage": "onboarding" if app_id else None,
+    }
+
+
+def _enrich_assignment_history(supabase, t_id: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not rows:
+        return []
+    client_ids = list({r["client_id"] for r in rows if r.get("client_id")})
+    site_ids = list({r["site_id"] for r in rows if r.get("site_id")})
+    att_site_ids = list({r["attendance_site_id"] for r in rows if r.get("attendance_site_id")})
+
+    clients_map: Dict[str, str] = {}
+    if client_ids:
+        cl_res = supabase.table("clients").select("id, name").in_("id", client_ids).execute()
+        clients_map = {r["id"]: r["name"] for r in (cl_res.data or [])}
+
+    sites_map: Dict[str, str] = {}
+    if site_ids:
+        st_res = supabase.table("client_sites").select("id, site_name, state").in_("id", site_ids).execute()
+        sites_map = {
+            r["id"]: (r.get("site_name") or r.get("state") or "")
+            for r in (st_res.data or [])
+        }
+
+    att_sites_map: Dict[str, Dict[str, Any]] = {}
+    if att_site_ids:
+        as_res = (
+            supabase.table("attendance_sites")
+            .select("id, name, code, address")
+            .eq("tenant_id", t_id)
+            .in_("id", att_site_ids)
+            .execute()
+        )
+        att_sites_map = {r["id"]: r for r in (as_res.data or [])}
+
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        as_info = att_sites_map.get(r.get("attendance_site_id") or "") or {}
+        out.append({
+            "id": r["id"],
+            "employee_id": r["employee_id"],
+            "client_id": r.get("client_id"),
+            "client_name": clients_map.get(r.get("client_id") or "", ""),
+            "site_id": r.get("site_id"),
+            "site_name": sites_map.get(r.get("site_id") or "", ""),
+            "attendance_site_id": r.get("attendance_site_id"),
+            "attendance_site_name": as_info.get("name") or sites_map.get(r.get("site_id") or "", ""),
+            "site_address": r.get("address_snapshot") or as_info.get("address"),
+            "designation": r.get("designation"),
+            "start_date": r.get("start_date"),
+            "end_date": r.get("end_date"),
+            "status": r.get("status"),
+            "transfer_reason": r.get("transfer_reason"),
+            "transferred_at": r.get("transferred_at"),
+            "created_at": r.get("created_at"),
+        })
+    return out
+
+
+@router.get("/{employee_id}/transfers")
+def list_employee_transfers(
+    employee_id: str,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Return full assignment & transfer history for an employee without losing past sites."""
+    _require_employees_access(user)
+    t_id = _resolve_tenant_id(user, tenant_id)
+    supabase = get_supabase()
+
+    emp_res = (
+        supabase.table("employees")
+        .select("id")
+        .eq("tenant_id", t_id)
+        .eq("id", employee_id)
+        .limit(1)
+        .execute()
+    )
+    if not emp_res.data:
+        raise HTTPException(status_code=404, detail="Employee not found.")
+
+    assign_res = (
+        supabase.table("employee_assignments")
+        .select("*")
+        .eq("tenant_id", t_id)
+        .eq("employee_id", employee_id)
+        .order("start_date", desc=True)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return {"transfers": _enrich_assignment_history(supabase, t_id, assign_res.data or [])}
+
+
+@router.post("/{employee_id}/transfer")
+def transfer_employee_site(
+    employee_id: str,
+    req: EmployeeTransferRequest,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """
+    Non-destructively transfer an employee to a new site:
+    1. Closes the current active assignment as status='transferred' with end_date.
+    2. Creates a new active assignment at the target site starting on effective_date.
+    Historical attendance, monthly grid, and MIS records at the previous site remain untouched.
+    """
+    _require_employees_manage(user)
+    t_id = _resolve_tenant_id(user, req.tenant_id or tenant_id)
+    supabase = get_supabase()
+
+    emp_res = (
+        supabase.table("employees")
+        .select("id, status, employee_code, first_name, last_name")
+        .eq("tenant_id", t_id)
+        .eq("id", employee_id)
+        .limit(1)
+        .execute()
+    )
+    if not emp_res.data:
+        raise HTTPException(status_code=404, detail="Employee not found.")
+    emp_row = emp_res.data[0]
+    if (emp_row.get("status") or "").lower() != "active":
+        raise HTTPException(status_code=400, detail="Only active employees can be transferred.")
+
+    target_as_id = (req.attendance_site_id or "").strip()
+    if not target_as_id:
+        raise HTTPException(status_code=400, detail="attendance_site_id is required.")
+
+    as_res = (
+        supabase.table("attendance_sites")
+        .select("id, client_id, state_site_id, name, address, status")
+        .eq("tenant_id", t_id)
+        .eq("id", target_as_id)
+        .limit(1)
+        .execute()
+    )
+    if not as_res.data:
+        raise HTTPException(status_code=404, detail="Target site not found.")
+    target_site = as_res.data[0]
+    target_client_id = target_site.get("client_id")
+    target_state_site_id = target_site.get("state_site_id")
+    if not target_client_id or not target_state_site_id:
+        raise HTTPException(status_code=400, detail="Target site is missing client or state mapping.")
+
+    if req.effective_date:
+        try:
+            eff_date = date.fromisoformat(req.effective_date.strip()[:10])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid effective_date format. Expected YYYY-MM-DD.")
+    else:
+        eff_date = date.today()
+    eff_date_str = eff_date.isoformat()
+
+    active_res = (
+        supabase.table("employee_assignments")
+        .select("*")
+        .eq("tenant_id", t_id)
+        .eq("employee_id", employee_id)
+        .eq("status", "active")
+        .order("created_at", desc=True)
+        .execute()
+    )
+    active_assignments = active_res.data or []
+    prev_assign = active_assignments[0] if active_assignments else None
+    if not prev_assign:
+        last_res = (
+            supabase.table("employee_assignments")
+            .select("*")
+            .eq("tenant_id", t_id)
+            .eq("employee_id", employee_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        prev_assign = (last_res.data or [None])[0]
+
+    if prev_assign:
+        same_site = prev_assign.get("attendance_site_id") == target_as_id
+        same_floor = (prev_assign.get("floor_id") or None) == (req.floor_id or None)
+        if same_site and same_floor:
+            raise HTTPException(status_code=400, detail="Employee is already assigned to this site.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    reason = (req.reason or "").strip() or None
+
+    # 1. Close all currently active assignments non-destructively
+    for old_a in active_assignments:
+        old_start_raw = old_a.get("start_date")
+        end_dt = eff_date - timedelta(days=1)
+        if old_start_raw:
+            try:
+                old_start = date.fromisoformat(str(old_start_raw)[:10])
+                if end_dt < old_start:
+                    end_dt = old_start
+            except ValueError:
+                pass
+        close_payload: Dict[str, Any] = {
+            "status": "transferred",
+            "end_date": end_dt.isoformat(),
+            "transferred_at": now_iso,
+            "transferred_by": user.id,
+            "transfer_reason": reason,
+        }
+        try:
+            supabase.table("employee_assignments").update(close_payload).eq("id", old_a["id"]).execute()
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "pgrst204" in err_l or "column" in err_l:
+                supabase.table("employee_assignments").update({
+                    "status": "transferred",
+                    "end_date": end_dt.isoformat(),
+                }).eq("id", old_a["id"]).execute()
+            else:
+                raise
+
+    # 2. Insert new active assignment at the target site
+    new_payload: Dict[str, Any] = {
+        "tenant_id": t_id,
+        "employee_id": employee_id,
+        "client_id": target_client_id,
+        "site_id": target_state_site_id,
+        "attendance_site_id": target_as_id,
+        "designation": (prev_assign.get("designation") if prev_assign else None) or "Staff",
+        "start_date": eff_date_str,
+        "end_date": None,
+        "shift_timing": prev_assign.get("shift_timing") if prev_assign else None,
+        "floor_id": req.floor_id or None,
+        "position_id": req.position_id or (prev_assign.get("position_id") if prev_assign else None),
+        "address_snapshot": target_site.get("address") or None,
+        "status": "active",
+        "previous_assignment_id": prev_assign["id"] if prev_assign else None,
+        "transfer_reason": reason,
+        "transferred_at": now_iso,
+        "transferred_by": user.id,
+    }
+
+    ins_payload = {k: v for k, v in new_payload.items() if v is not None or k == "end_date"}
+    ins_res = None
+    for _ in range(6):
+        try:
+            ins_res = supabase.table("employee_assignments").insert(ins_payload).execute()
+            break
+        except Exception as exc:
+            err_str = str(exc)
+            m = re.search(r"Could not find the '([^']+)' column", err_str)
+            if m and m.group(1) in ins_payload:
+                ins_payload.pop(m.group(1), None)
+                continue
+            if "pgrst204" in err_str.lower():
+                ins_payload = {
+                    k: v for k, v in ins_payload.items()
+                    if k in ("tenant_id", "employee_id", "client_id", "site_id", "attendance_site_id", "designation", "start_date", "end_date", "shift_timing", "status")
+                }
+                continue
+            raise
+    if ins_res is None:
+        ins_res = supabase.table("employee_assignments").insert({
+            "tenant_id": t_id,
+            "employee_id": employee_id,
+            "client_id": target_client_id,
+            "site_id": target_state_site_id,
+            "designation": (prev_assign.get("designation") if prev_assign else None) or "Staff",
+            "start_date": eff_date_str,
+            "end_date": None,
+            "status": "active",
+        }).execute()
+
+    hist_res = (
+        supabase.table("employee_assignments")
+        .select("*")
+        .eq("tenant_id", t_id)
+        .eq("employee_id", employee_id)
+        .order("start_date", desc=True)
+        .order("created_at", desc=True)
+        .execute()
+    )
+
+    return {
+        "status": "success",
+        "employee_id": employee_id,
+        "new_assignment": (ins_res.data or [None])[0],
+        "transfers": _enrich_assignment_history(supabase, t_id, hist_res.data or []),
     }

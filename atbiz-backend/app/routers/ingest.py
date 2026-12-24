@@ -284,6 +284,7 @@ async def upload_single_resume(
     client_name: str = Form(...),
     site_name: str = Form(...),
     role_name: str = Form(...),
+    candidate_id: Optional[str] = Form(None),
     tenant_id: Optional[str] = None,
     user: AuthUser = Depends(require_admin),
 ):
@@ -302,7 +303,8 @@ async def upload_single_resume(
         "role_name": role_name,
         "folder_path": f"/{client_name}/{site_name}/{role_name}/{file.filename}",
         "file_bytes": content,
-        "web_link": None
+        "web_link": None,
+        "candidate_id": candidate_id,
     }
     
     try:
@@ -418,6 +420,43 @@ def list_duplicate_audit_events(
         }
     except Exception as e:
         return {"events": [], "total": 0, "error": str(e)}
+
+
+@router.get("/llm-usage")
+def get_tenant_llm_usage(
+    limit: int = 50,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(require_admin),
+):
+    """Return per-tenant LLM usage logs and total estimated cost in USD."""
+    t_id = resolve_tenant_id(user, tenant_id)
+    sb = get_supabase()
+    try:
+        res = sb.table("llm_usage_logs")\
+            .select("id, candidate_id, operation, provider, model, input_tokens, output_tokens, total_tokens, cost_usd, file_name, fields_filled, latency_ms, status, created_at")\
+            .eq("tenant_id", t_id)\
+            .order("created_at", desc=True)\
+            .limit(max(1, min(limit, 500)))\
+            .execute()
+        rows = res.data or []
+        total_cost_usd = round(sum(float(r.get("cost_usd") or 0.0) for r in rows), 8)
+        total_tokens = sum(int(r.get("total_tokens") or 0) for r in rows)
+        return {
+            "tenant_id": t_id,
+            "total_calls": len(rows),
+            "total_tokens": total_tokens,
+            "total_cost_usd": total_cost_usd,
+            "logs": rows,
+        }
+    except Exception as e:
+        return {
+            "tenant_id": t_id,
+            "total_calls": 0,
+            "total_tokens": 0,
+            "total_cost_usd": 0.0,
+            "logs": [],
+            "error": str(e),
+        }
 
 
 

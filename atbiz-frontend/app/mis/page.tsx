@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import { getPageCache, setPageCache } from "@/src/lib/pageCache";
 import AppHeader from "@/src/components/AppHeader";
 import AppFooter from "@/src/components/AppFooter";
 import {
@@ -203,46 +204,67 @@ export default function MisPage() {
     return h;
   }, [session?.access_token]);
 
-  const fetchMis = useCallback(async () => {
+  const fetchMis = useCallback(async (forceRefresh = false) => {
     if (!session?.access_token || !hasAccess || !month) return;
-    setLoading(true);
+    const params = new URLSearchParams();
+    if (month) params.set("month", month);
+    if (clientFilter) params.set("client_id", clientFilter);
+    if (siteFilter) params.set("site_id", siteFilter);
+    if (profile?.tenant_id) params.set("tenant_id", profile.tenant_id);
+
+    const gapParams = new URLSearchParams();
+    if (clientFilter) gapParams.set("client_id", clientFilter);
+    if (siteFilter) gapParams.set("state_site_id", siteFilter);
+    if (attendanceSiteFilter) gapParams.set("attendance_site_id", attendanceSiteFilter);
+    if (positionFilter) gapParams.set("position_name", positionFilter);
+
+    const cacheKey = `mis:${user?.id || "anon"}:${params.toString()}:${gapParams.toString()}`;
+    const cached = !forceRefresh
+      ? getPageCache<{ report: MisMonthlyResponse; gapReport: HeadcountGapResponse | null }>(cacheKey)
+      : null;
+
+    if (cached) {
+      setReport(cached.data.report);
+      if (cached.data.gapReport) setGapReport(cached.data.gapReport);
+      setLoading(false);
+      if (cached.isFresh) return;
+    } else {
+      setLoading(true);
+    }
+
     setError(null);
     try {
-      const params = new URLSearchParams();
-      if (month) params.set("month", month);
-      if (clientFilter) params.set("client_id", clientFilter);
-      if (siteFilter) params.set("site_id", siteFilter);
-      if (profile?.tenant_id) params.set("tenant_id", profile.tenant_id);
-
       const res = await fetch(`/api/mis/monthly?${params.toString()}`, {
         headers: authHeaders(),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setError(data?.detail || `Failed to load MIS report (HTTP ${res.status}).`);
+        if (!cached) {
+          setError(data?.detail || `Failed to load MIS report (HTTP ${res.status}).`);
+        }
         return;
       }
       setReport(data);
 
-      const gapParams = new URLSearchParams();
-      if (clientFilter) gapParams.set("client_id", clientFilter);
-      if (siteFilter) gapParams.set("state_site_id", siteFilter);
-      if (attendanceSiteFilter) gapParams.set("attendance_site_id", attendanceSiteFilter);
-      if (positionFilter) gapParams.set("position_name", positionFilter);
+      let nextGap: HeadcountGapResponse | null = cached?.data.gapReport ?? null;
       const gapRes = await fetch(`/api/mis/headcount-gap?${gapParams.toString()}`, {
         headers: authHeaders(),
       });
       if (gapRes.ok) {
         const gapData = await gapRes.json().catch(() => null);
-        if (gapData) setGapReport(gapData);
+        if (gapData) {
+          nextGap = gapData;
+          setGapReport(gapData);
+        }
       }
+      setPageCache(cacheKey, { report: data, gapReport: nextGap });
     } catch (e) {
       console.error("Failed to fetch MIS report:", e);
-      setError("Network error while loading MIS report.");
+      if (!cached) setError("Network error while loading MIS report.");
     } finally {
       setLoading(false);
     }
-  }, [session?.access_token, hasAccess, month, clientFilter, siteFilter, attendanceSiteFilter, positionFilter, profile?.tenant_id, authHeaders]);
+  }, [session?.access_token, user?.id, hasAccess, month, clientFilter, siteFilter, attendanceSiteFilter, positionFilter, profile?.tenant_id, authHeaders]);
 
   useEffect(() => {
     if (user && session?.access_token && hasAccess) {
@@ -449,7 +471,7 @@ export default function MisPage() {
             <div className="relative group">
               <button
                 type="button"
-                onClick={fetchMis}
+                onClick={() => fetchMis(true)}
                 disabled={loading}
                 aria-label="Refresh MIS report"
                 title="Refresh MIS report"

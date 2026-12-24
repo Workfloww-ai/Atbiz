@@ -1,8 +1,10 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import { invalidatePageCache } from "@/src/lib/pageCache";
 import AppHeader from "@/src/components/AppHeader";
 import AppFooter from "@/src/components/AppFooter";
 import {
@@ -21,6 +23,9 @@ import {
   X,
   RotateCcw,
   CheckCircle2,
+  ArrowRightLeft,
+  UserMinus,
+  ArrowRight,
 } from "lucide-react";
 
 interface EmployeeItem {
@@ -42,6 +47,7 @@ interface EmployeeItem {
   client_id?: string | null;
   client_name: string;
   site_id?: string | null;
+  attendance_site_id?: string | null;
   site_name: string;
   site_address: string;
   designation: string;
@@ -55,6 +61,7 @@ interface SiteHeadcountItem {
   client_id?: string | null;
   client_name: string;
   site_id?: string | null;
+  attendance_site_id?: string | null;
   site_name: string;
   site_address: string;
   active_count: number;
@@ -134,10 +141,33 @@ export default function EmployeesHeadcountPage() {
 
   // Exit tracking modal for terminated / resigned
   const [exitModalTarget, setExitModalTarget] = useState<EmployeeItem | null>(null);
-  const [exitModalStatus, setExitModalStatus] = useState<"terminated" | "resigned">("resigned");
+  const [exitModalStatus, setExitModalStatus] = useState<
+    "active" | "suspended" | "terminated" | "resigned"
+  >("resigned");
   const [exitDateInput, setExitDateInput] = useState("");
   const [exitReasonInput, setExitReasonInput] = useState("");
   const [exitModalError, setExitModalError] = useState<string | null>(null);
+
+  // Non-destructive site transfer modal & history
+  const [transferTarget, setTransferTarget] = useState<EmployeeItem | null>(null);
+  const [transferSites, setTransferSites] = useState<Array<{ id: string; client_id: string; name: string; client_name?: string; address?: string }>>([]);
+  const [transferSiteId, setTransferSiteId] = useState("");
+  const [transferDate, setTransferDate] = useState("");
+  const [transferReason, setTransferReason] = useState("");
+  const [transferLoading, setTransferLoading] = useState(false);
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [transferHistory, setTransferHistory] = useState<Array<{
+    id: string;
+    attendance_site_id?: string | null;
+    client_name?: string;
+    site_name?: string;
+    attendance_site_name?: string;
+    start_date?: string | null;
+    end_date?: string | null;
+    status?: string | null;
+    transfer_reason?: string | null;
+  }>>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
 
   const hasAccess = isAdmin || canAccessModule("employees");
   const canManage = isAdmin || hasPermission("employees:manage") || canAccessModule("employees");
@@ -214,6 +244,12 @@ export default function EmployeesHeadcountPage() {
     return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
   }, [employees]);
 
+  const exitedCount = useMemo(
+    () =>
+      employees.filter((e) => e.status === "terminated" || e.status === "resigned").length,
+    [employees]
+  );
+
   const filteredEmployees = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     let monthStart = "";
@@ -229,16 +265,14 @@ export default function EmployeesHeadcountPage() {
       }
     }
     return employees.filter((e) => {
+      // Exited employees (resigned / terminated) are managed on the /exits page
+      if (e.status === "terminated" || e.status === "resigned") return false;
       if (clientFilter && e.client_id !== clientFilter) return false;
       if (siteFilter && e.site_id !== siteFilter) return false;
       if (statusFilter !== "all" && e.status !== statusFilter) return false;
       if (monthFilter && monthStart && monthEnd) {
-        if (statusFilter === "terminated" || statusFilter === "resigned") {
-          if (!(e.exit_date || "").startsWith(monthFilter)) return false;
-        } else {
-          if (e.date_of_joining && e.date_of_joining > monthEnd) return false;
-          if (e.exit_date && e.exit_date < monthStart) return false;
-        }
+        if (e.date_of_joining && e.date_of_joining > monthEnd) return false;
+        if (e.exit_date && e.exit_date < monthStart) return false;
       }
       if (q) {
         const hay = `${e.employee_code} ${e.client_employee_code || ""} ${e.full_name} ${e.email} ${e.phone} ${e.designation} ${e.client_name} ${e.site_name} ${e.site_address}`.toLowerCase();
@@ -279,6 +313,14 @@ export default function EmployeesHeadcountPage() {
         return false;
       }
       await fetchEmployees(false);
+      invalidatePageCache("exits_list");
+      if (nextStatus === "terminated" || nextStatus === "resigned") {
+        const targetEmp = employees.find((e) => e.id === employeeId);
+        const empLabel = targetEmp ? `${targetEmp.full_name} (${targetEmp.employee_code})` : "Employee";
+        setBannerSuccess(
+          `${empLabel} marked as ${nextStatus} (Last Working Day: ${exitDate || "today"}) and moved to Exits without data loss.`
+        );
+      }
       return true;
     } catch (e) {
       console.error("Failed to update employee status:", e);
@@ -291,13 +333,20 @@ export default function EmployeesHeadcountPage() {
     }
   };
 
+  const openExitModal = (
+    emp: EmployeeItem,
+    defaultStatus: "active" | "suspended" | "resigned" | "terminated" = "resigned"
+  ) => {
+    setExitModalTarget(emp);
+    setExitModalStatus(defaultStatus);
+    setExitDateInput(emp.exit_date || new Date().toISOString().slice(0, 10));
+    setExitReasonInput(emp.exit_reason || "");
+    setExitModalError(null);
+  };
+
   const handleStatusChange = async (emp: EmployeeItem, nextStatus: string) => {
     if (nextStatus === "terminated" || nextStatus === "resigned") {
-      setExitModalTarget(emp);
-      setExitModalStatus(nextStatus);
-      setExitDateInput(emp.exit_date || new Date().toISOString().slice(0, 10));
-      setExitReasonInput(emp.exit_reason || "");
-      setExitModalError(null);
+      openExitModal(emp, nextStatus);
       return;
     }
     await applyStatusUpdate(emp.id, nextStatus);
@@ -448,6 +497,76 @@ export default function EmployeesHeadcountPage() {
 
   if (!user) return null;
 
+  const openTransferModal = async (emp: EmployeeItem) => {
+    setTransferTarget(emp);
+    setTransferSiteId("");
+    setTransferDate(new Date().toISOString().slice(0, 10));
+    setTransferReason("");
+    setTransferError(null);
+    setTransferHistory([]);
+    setLoadingHistory(true);
+    try {
+      const requests: Promise<Response>[] = [
+        fetch(`/api/employees/${emp.id}/transfers`, { headers: authHeaders() }),
+      ];
+      if (transferSites.length === 0) {
+        requests.push(fetch("/api/sites", { headers: authHeaders() }));
+      }
+      const [histRes, sitesRes] = await Promise.all(requests);
+      if (histRes && histRes.ok) {
+        const hData = await histRes.json();
+        setTransferHistory(hData.transfers || []);
+      }
+      if (sitesRes && sitesRes.ok) {
+        const sData = await sitesRes.json();
+        const list = (sData.sites || []).map((as: { id: string; client_id: string; name: string; client_name?: string; address?: string }) => ({
+          ...as,
+          client_name: as.client_name || "",
+        }));
+        setTransferSites(list);
+      }
+    } catch {
+      // ignore initial history load error
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const handleConfirmTransfer = async () => {
+    if (!transferTarget || !transferSiteId) return;
+    setTransferLoading(true);
+    setTransferError(null);
+    try {
+      const res = await fetch(`/api/employees/${transferTarget.id}/transfer`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(),
+        },
+        body: JSON.stringify({
+          attendance_site_id: transferSiteId,
+          effective_date: transferDate || undefined,
+          reason: transferReason.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setTransferError(data?.detail || `Transfer failed (HTTP ${res.status}).`);
+        return;
+      }
+      invalidatePageCache("attendance:");
+      invalidatePageCache("mis:");
+      setBannerSuccess(`Transferred ${transferTarget.full_name} to new site without losing past records.`);
+      setTransferTarget(null);
+      await fetchEmployees(false);
+    } catch (e) {
+      console.error("Transfer failed:", e);
+      setTransferError("Failed to transfer employee.");
+    } finally {
+      setTransferLoading(false);
+    }
+  };
+
   if (!hasAccess) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -463,8 +582,9 @@ export default function EmployeesHeadcountPage() {
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">
-                Record Employee Exit ({exitModalStatus})
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <UserMinus className="w-4 h-4 text-rose-600" />
+                Record Employee Exit
               </h3>
               <button
                 type="button"
@@ -476,36 +596,80 @@ export default function EmployeesHeadcountPage() {
             </div>
             <div className="p-5 space-y-3 text-xs text-slate-600">
               <p>
-                Recording <span className="font-semibold text-slate-900">{exitModalStatus}</span>{" "}
-                for <span className="font-semibold text-slate-900">{exitModalTarget.full_name}</span> (
+                Moving <span className="font-semibold text-slate-900">{exitModalTarget.full_name}</span> (
                 <span className="font-mono font-semibold text-slate-900">
                   {exitModalTarget.employee_code}
                 </span>
-                ). This will close their active client assignment for monthly MIS reporting.
+                ) to the <span className="font-semibold text-slate-900">Exits</span> page. All attendance,
+                salary, site history, documents, and profile records are{" "}
+                <span className="font-semibold text-slate-900">preserved intact</span>.
               </p>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Last Working Day / Exit Date
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1.5">
+                  Status <span className="text-rose-500">*</span>
                 </label>
-                <input
-                  type="date"
-                  value={exitDateInput}
-                  onChange={(e) => setExitDateInput(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
-                />
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { value: "active", label: "Active" },
+                      { value: "suspended", label: "Suspended" },
+                      { value: "resigned", label: "Resigned" },
+                      { value: "terminated", label: "Terminated" },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = exitModalStatus === opt.value;
+                    const selectedStyle =
+                      opt.value === "terminated"
+                        ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                        : opt.value === "suspended"
+                        ? "bg-amber-600 text-white border-amber-600 shadow-xs"
+                        : opt.value === "active"
+                        ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                        : "bg-slate-900 text-white border-slate-900 shadow-xs";
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setExitModalStatus(opt.value)}
+                        className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                          selected
+                            ? selectedStyle
+                            : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Exit Reason (optional)
-                </label>
-                <input
-                  type="text"
-                  value={exitReasonInput}
-                  onChange={(e) => setExitReasonInput(e.target.value)}
-                  placeholder="e.g. Better opportunity, absconding, client ramp-down"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
-                />
-              </div>
+              {(exitModalStatus === "resigned" || exitModalStatus === "terminated") && (
+                <>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Last Working Day <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="date"
+                      value={exitDateInput}
+                      onChange={(e) => setExitDateInput(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Exit Reason (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={exitReasonInput}
+                      onChange={(e) => setExitReasonInput(e.target.value)}
+                      placeholder="e.g. Better opportunity, absconding, client ramp-down"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    />
+                  </div>
+                </>
+              )}
               {exitModalError && (
                 <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">
                   <AlertCircle className="w-4 h-4 shrink-0" />
@@ -533,10 +697,158 @@ export default function EmployeesHeadcountPage() {
                   );
                   if (ok) setExitModalTarget(null);
                 }}
-                disabled={updatingId === exitModalTarget.id || !exitDateInput}
+                disabled={
+                  updatingId === exitModalTarget.id ||
+                  ((exitModalStatus === "resigned" || exitModalStatus === "terminated") &&
+                    !exitDateInput)
+                }
                 className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
-                {updatingId === exitModalTarget.id ? "Saving..." : "Save Exit"}
+                {updatingId === exitModalTarget.id
+                  ? "Saving..."
+                  : exitModalStatus === "resigned" || exitModalStatus === "terminated"
+                  ? "Save Exit"
+                  : "Update Status"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Site Transfer Modal */}
+      {transferTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-lg w-full max-h-[90vh] flex flex-col">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
+                  Transfer Employee Site
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {transferTarget.full_name} ({transferTarget.employee_code}) — Current:{" "}
+                  <span className="font-medium text-slate-700">
+                    {transferTarget.client_name || "—"} / {transferTarget.site_name || "—"}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTransferTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 overflow-y-auto">
+              <div className="p-2.5 bg-indigo-50 border border-indigo-100 rounded-lg text-[11px] text-indigo-800">
+                Past attendance, monthly grid, salary, and MIS records at the previous site will be preserved.
+              </div>
+              {transferError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700">
+                  {transferError}
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  New Site <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  value={transferSiteId}
+                  onChange={(e) => setTransferSiteId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs text-slate-900 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                >
+                  <option value="">Select destination site...</option>
+                  {transferSites
+                    .filter((s) => {
+                      const activeAsId =
+                        transferTarget.attendance_site_id ||
+                        transferHistory.find((h) => h.status === "active")?.attendance_site_id ||
+                        null;
+                      return !activeAsId || s.id !== activeAsId;
+                    })
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.client_name ? `${s.client_name} — ` : ""}{s.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Effective Date
+                </label>
+                <input
+                  type="date"
+                  value={transferDate}
+                  onChange={(e) => setTransferDate(e.target.value)}
+                  className="w-full px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Reason / Remarks (optional)
+                </label>
+                <input
+                  type="text"
+                  value={transferReason}
+                  onChange={(e) => setTransferReason(e.target.value)}
+                  placeholder="e.g. Client requirement at Noida site"
+                  className="w-full px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100">
+                <div className="text-[11px] font-semibold text-slate-700 mb-1.5">
+                  Site Transfer History
+                </div>
+                {loadingHistory ? (
+                  <p className="text-[11px] text-slate-400">Loading history...</p>
+                ) : transferHistory.length === 0 ? (
+                  <p className="text-[11px] text-slate-400">No previous assignments found.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {transferHistory.map((h) => (
+                      <div
+                        key={h.id}
+                        className="px-2.5 py-1.5 rounded border border-slate-200 bg-slate-50 text-[11px] flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-medium text-slate-800">
+                            {h.client_name ? `${h.client_name} / ` : ""}{h.attendance_site_name || h.site_name || "Site"}
+                          </span>
+                          {h.transfer_reason && (
+                            <span className="text-slate-500 ml-1.5">— {h.transfer_reason}</span>
+                          )}
+                        </div>
+                        <div className="shrink-0 text-[10px] text-slate-500">
+                          {h.start_date || "?"} → {h.end_date || "Present"}{" "}
+                          <span className={`ml-1 px-1 py-0.2 rounded font-medium ${h.status === "active" ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-700"}`}>
+                            {h.status}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50 rounded-b-xl">
+              <button
+                type="button"
+                onClick={() => setTransferTarget(null)}
+                disabled={transferLoading}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmTransfer}
+                disabled={transferLoading || !transferSiteId}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+              >
+                {transferLoading ? "Transferring..." : "Confirm Transfer"}
               </button>
             </div>
           </div>
@@ -564,6 +876,14 @@ export default function EmployeesHeadcountPage() {
             </p>
           </div>
           <div className="flex items-center gap-2 flex-nowrap self-start sm:self-auto shrink-0">
+            <Link
+              href="/exits"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg hover:bg-rose-100 transition"
+            >
+              <UserMinus className="w-3.5 h-3.5" />
+              <span>Exits ({exitedCount})</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
             {canManage && (
               <>
                 <div className="relative group">
@@ -634,6 +954,14 @@ export default function EmployeesHeadcountPage() {
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{bannerSuccess}</span>
+              {bannerSuccess.includes("moved to Exits") && (
+                <Link
+                  href="/exits"
+                  className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 hover:text-emerald-950"
+                >
+                  View Exits <ArrowRight className="w-3 h-3" />
+                </Link>
+              )}
             </div>
             <button
               type="button"
@@ -771,11 +1099,9 @@ export default function EmployeesHeadcountPage() {
                 onChange={(e) => setStatusFilter(e.target.value)}
                 className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-700"
               >
-                <option value="all">All Statuses</option>
+                <option value="all">All Active &amp; Suspended</option>
                 <option value="active">Active</option>
                 <option value="suspended">Suspended</option>
-                <option value="terminated">Terminated</option>
-                <option value="resigned">Resigned</option>
               </select>
 
               <div className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-slate-200 rounded-lg bg-white text-slate-700">
@@ -821,7 +1147,6 @@ export default function EmployeesHeadcountPage() {
                     <th className="py-2.5 px-4">Client &amp; Site</th>
                     <th className="py-2.5 px-4">Assigned Site Address</th>
                     <th className="py-2.5 px-4">Joining Date</th>
-                    <th className="py-2.5 px-4">Status</th>
                     {canManage && <th className="py-2.5 px-4 text-right">Actions</th>}
                   </tr>
                 </thead>
@@ -935,55 +1260,42 @@ export default function EmployeesHeadcountPage() {
                       <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
                         {emp.date_of_joining || "—"}
                       </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="flex flex-col gap-1 items-start">
-                          {canManage ? (
-                            <select
-                              value={emp.status}
-                              disabled={updatingId === emp.id}
-                              onChange={(e) => handleStatusChange(emp, e.target.value)}
-                              className={`px-2 py-0.5 text-[11px] font-medium rounded-full border cursor-pointer ${
-                                STATUS_STYLES[emp.status] || STATUS_STYLES.active
-                              }`}
-                            >
-                              <option value="active">active</option>
-                              <option value="suspended">suspended</option>
-                              <option value="terminated">terminated</option>
-                              <option value="resigned">resigned</option>
-                            </select>
-                          ) : (
-                            <span
-                              className={`inline-flex px-2 py-0.5 text-[11px] font-medium rounded-full border ${
-                                STATUS_STYLES[emp.status] || STATUS_STYLES.active
-                              }`}
-                            >
-                              {emp.status}
-                            </span>
-                          )}
-                          {(emp.status === "terminated" || emp.status === "resigned") && emp.exit_date && (
-                            <span
-                              className="text-[10px] text-slate-500"
-                              title={emp.exit_reason || undefined}
-                            >
-                              Left: {emp.exit_date}
-                            </span>
-                          )}
-                        </div>
-                      </td>
                       {canManage && (
                         <td className="py-3 px-4 whitespace-nowrap text-right">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRollbackError(null);
-                              setRollbackTarget(emp);
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md transition cursor-pointer"
-                            title="Rollback accidental employee provisioning"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            Rollback
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openExitModal(emp, "resigned")}
+                              className="inline-flex items-center justify-center p-1.5 text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md transition cursor-pointer"
+                              title="Record last working day and move employee to Exits (preserves all data)"
+                              aria-label="Record employee exit"
+                            >
+                              <UserMinus className="w-3.5 h-3.5" />
+                            </button>
+                            {emp.status === "active" && (
+                              <button
+                                type="button"
+                                onClick={() => openTransferModal(emp)}
+                                className="inline-flex items-center justify-center p-1.5 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md transition cursor-pointer"
+                                title="Transfer employee to another site (preserves all past attendance & records)"
+                                aria-label="Transfer employee"
+                              >
+                                <ArrowRightLeft className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRollbackError(null);
+                                setRollbackTarget(emp);
+                              }}
+                              className="inline-flex items-center justify-center p-1.5 text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md transition cursor-pointer"
+                              title="Rollback accidental employee provisioning"
+                              aria-label="Rollback employee"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -1225,8 +1537,9 @@ export default function EmployeesHeadcountPage() {
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">
-                Record Employee Exit ({exitModalStatus})
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <UserMinus className="w-4 h-4 text-rose-600" />
+                Record Employee Exit
               </h3>
               <button
                 type="button"
@@ -1238,36 +1551,80 @@ export default function EmployeesHeadcountPage() {
             </div>
             <div className="p-5 space-y-3 text-xs text-slate-600">
               <p>
-                Recording <span className="font-semibold text-slate-900">{exitModalStatus}</span>{" "}
-                for <span className="font-semibold text-slate-900">{exitModalTarget.full_name}</span> (
+                Moving <span className="font-semibold text-slate-900">{exitModalTarget.full_name}</span> (
                 <span className="font-mono font-semibold text-slate-900">
                   {exitModalTarget.employee_code}
                 </span>
-                ). This will close their active client assignment for monthly MIS reporting.
+                ) to the <span className="font-semibold text-slate-900">Exits</span> page. All attendance,
+                salary, site history, documents, and profile records are{" "}
+                <span className="font-semibold text-slate-900">preserved intact</span>.
               </p>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Last Working Day / Exit Date
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1.5">
+                  Status <span className="text-rose-500">*</span>
                 </label>
-                <input
-                  type="date"
-                  value={exitDateInput}
-                  onChange={(e) => setExitDateInput(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
-                />
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { value: "active", label: "Active" },
+                      { value: "suspended", label: "Suspended" },
+                      { value: "resigned", label: "Resigned" },
+                      { value: "terminated", label: "Terminated" },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = exitModalStatus === opt.value;
+                    const selectedStyle =
+                      opt.value === "terminated"
+                        ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                        : opt.value === "suspended"
+                        ? "bg-amber-600 text-white border-amber-600 shadow-xs"
+                        : opt.value === "active"
+                        ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                        : "bg-slate-900 text-white border-slate-900 shadow-xs";
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setExitModalStatus(opt.value)}
+                        className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                          selected
+                            ? selectedStyle
+                            : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Exit Reason (optional)
-                </label>
-                <input
-                  type="text"
-                  value={exitReasonInput}
-                  onChange={(e) => setExitReasonInput(e.target.value)}
-                  placeholder="e.g. Better opportunity, absconding, client ramp-down"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
-                />
-              </div>
+              {(exitModalStatus === "resigned" || exitModalStatus === "terminated") && (
+                <>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Last Working Day <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="date"
+                      value={exitDateInput}
+                      onChange={(e) => setExitDateInput(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Exit Reason (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={exitReasonInput}
+                      onChange={(e) => setExitReasonInput(e.target.value)}
+                      placeholder="e.g. Better opportunity, absconding, client ramp-down"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    />
+                  </div>
+                </>
+              )}
               {exitModalError && (
                 <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">
                   <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1295,10 +1652,158 @@ export default function EmployeesHeadcountPage() {
                   );
                   if (ok) setExitModalTarget(null);
                 }}
-                disabled={updatingId === exitModalTarget.id || !exitDateInput}
+                disabled={
+                  updatingId === exitModalTarget.id ||
+                  ((exitModalStatus === "resigned" || exitModalStatus === "terminated") &&
+                    !exitDateInput)
+                }
                 className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
-                {updatingId === exitModalTarget.id ? "Saving..." : "Save Exit"}
+                {updatingId === exitModalTarget.id
+                  ? "Saving..."
+                  : exitModalStatus === "resigned" || exitModalStatus === "terminated"
+                  ? "Save Exit"
+                  : "Update Status"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Site Transfer Modal */}
+      {transferTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-lg w-full max-h-[90vh] flex flex-col">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
+                  Transfer Employee Site
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {transferTarget.full_name} ({transferTarget.employee_code}) — Current:{" "}
+                  <span className="font-medium text-slate-700">
+                    {transferTarget.client_name || "—"} / {transferTarget.site_name || "—"}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTransferTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 overflow-y-auto">
+              <div className="p-2.5 bg-indigo-50 border border-indigo-100 rounded-lg text-[11px] text-indigo-800">
+                Past attendance, monthly grid, salary, and MIS records at the previous site will be preserved.
+              </div>
+              {transferError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700">
+                  {transferError}
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  New Site <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  value={transferSiteId}
+                  onChange={(e) => setTransferSiteId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs text-slate-900 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                >
+                  <option value="">Select destination site...</option>
+                  {transferSites
+                    .filter((s) => {
+                      const activeAsId =
+                        transferTarget.attendance_site_id ||
+                        transferHistory.find((h) => h.status === "active")?.attendance_site_id ||
+                        null;
+                      return !activeAsId || s.id !== activeAsId;
+                    })
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.client_name ? `${s.client_name} — ` : ""}{s.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Effective Date
+                </label>
+                <input
+                  type="date"
+                  value={transferDate}
+                  onChange={(e) => setTransferDate(e.target.value)}
+                  className="w-full px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Reason / Remarks (optional)
+                </label>
+                <input
+                  type="text"
+                  value={transferReason}
+                  onChange={(e) => setTransferReason(e.target.value)}
+                  placeholder="e.g. Client requirement at Noida site"
+                  className="w-full px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100">
+                <div className="text-[11px] font-semibold text-slate-700 mb-1.5">
+                  Site Transfer History
+                </div>
+                {loadingHistory ? (
+                  <p className="text-[11px] text-slate-400">Loading history...</p>
+                ) : transferHistory.length === 0 ? (
+                  <p className="text-[11px] text-slate-400">No previous assignments found.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {transferHistory.map((h) => (
+                      <div
+                        key={h.id}
+                        className="px-2.5 py-1.5 rounded border border-slate-200 bg-slate-50 text-[11px] flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-medium text-slate-800">
+                            {h.client_name ? `${h.client_name} / ` : ""}{h.attendance_site_name || h.site_name || "Site"}
+                          </span>
+                          {h.transfer_reason && (
+                            <span className="text-slate-500 ml-1.5">— {h.transfer_reason}</span>
+                          )}
+                        </div>
+                        <div className="shrink-0 text-[10px] text-slate-500">
+                          {h.start_date || "?"} → {h.end_date || "Present"}{" "}
+                          <span className={`ml-1 px-1 py-0.2 rounded font-medium ${h.status === "active" ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-700"}`}>
+                            {h.status}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50 rounded-b-xl">
+              <button
+                type="button"
+                onClick={() => setTransferTarget(null)}
+                disabled={transferLoading}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmTransfer}
+                disabled={transferLoading || !transferSiteId}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+              >
+                {transferLoading ? "Transferring..." : "Confirm Transfer"}
               </button>
             </div>
           </div>

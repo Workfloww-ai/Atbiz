@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
+import { getPageCache, setPageCache, invalidatePageCache } from "@/src/lib/pageCache";
 import AppHeader from "@/src/components/AppHeader";
 import AppFooter from "@/src/components/AppFooter";
 import {
@@ -431,60 +432,89 @@ export default function AttendancePage() {
     }
   }, [authLoading, user, isAdmin, canAccessModule, router]);
 
-  const fetchSites = useCallback(async () => {
+  const fetchSites = useCallback(async (forceRefresh = false) => {
     if (!session?.access_token) return;
-    setLoadingSites(true);
+    const cacheKey = `attendance:sites:${user?.id || "anon"}`;
+    const cached = !forceRefresh
+      ? getPageCache<{ clients: ClientOption[]; sites: SiteItem[]; attendanceSites: AttendanceSiteItem[] }>(cacheKey)
+      : null;
+    if (cached) {
+      setClients(cached.data.clients);
+      setSites(cached.data.sites);
+      setAttendanceSites(cached.data.attendanceSites);
+      setLoadingSites(false);
+      if (cached.isFresh) return;
+    } else {
+      setLoadingSites(true);
+    }
     try {
       const res = await fetch("/api/attendance/sites", { headers: authHeaders() });
       if (!res.ok) throw new Error("Failed to load sites");
       const data = await res.json();
-      setClients(data.clients || []);
-      setSites(data.states || data.sites || []);
-      setAttendanceSites(data.attendance_sites || []);
+      const nextClients = data.clients || [];
+      const nextSites = data.states || data.sites || [];
+      const nextAttendanceSites = data.attendance_sites || [];
+      setClients(nextClients);
+      setSites(nextSites);
+      setAttendanceSites(nextAttendanceSites);
+      setPageCache(cacheKey, { clients: nextClients, sites: nextSites, attendanceSites: nextAttendanceSites });
     } catch (e: unknown) {
-      setBannerError(e instanceof Error ? e.message : "Failed to load sites");
+      if (!cached) setBannerError(e instanceof Error ? e.message : "Failed to load sites");
     } finally {
       setLoadingSites(false);
     }
-  }, [session?.access_token, authHeaders]);
+  }, [session?.access_token, user?.id, authHeaders]);
 
-  const fetchRecords = useCallback(async () => {
+  const fetchRecords = useCallback(async (forceRefresh = false) => {
     if (!session?.access_token || !dateFrom || !dateTo) return;
-    setLoadingRecords(true);
-    try {
-      const params = new URLSearchParams({
-        date_from: dateFrom,
-        date_to: dateTo,
-      });
-      if (siteFilter) params.set("site_id", siteFilter);
-      if (statusFilter !== "all") params.set("status", statusFilter);
-      if (geoFilter !== "all") params.set("geo_status", geoFilter);
-      if (flaggedOnly) params.set("needs_review", "true");
-      if (searchQuery.trim()) params.set("search", searchQuery.trim());
+    const params = new URLSearchParams({
+      date_from: dateFrom,
+      date_to: dateTo,
+    });
+    if (siteFilter) params.set("site_id", siteFilter);
+    if (statusFilter !== "all") params.set("status", statusFilter);
+    if (geoFilter !== "all") params.set("geo_status", geoFilter);
+    if (flaggedOnly) params.set("needs_review", "true");
+    if (searchQuery.trim()) params.set("search", searchQuery.trim());
 
+    const cacheKey = `attendance:records:${user?.id || "anon"}:${params.toString()}`;
+    const cached = !forceRefresh
+      ? getPageCache<{ records: AttendanceRecord[]; stats: AttendanceStats }>(cacheKey)
+      : null;
+    if (cached) {
+      setRecords(cached.data.records);
+      setStats(cached.data.stats);
+      setLoadingRecords(false);
+      if (cached.isFresh) return;
+    } else {
+      setLoadingRecords(true);
+    }
+    try {
       const res = await fetch(`/api/attendance/records?${params.toString()}`, {
         headers: authHeaders(),
       });
       if (!res.ok) throw new Error("Failed to load attendance records");
       const data = await res.json();
-      setRecords(data.records || []);
-      setStats(
-        data.stats || {
-          total: 0,
-          present: 0,
-          late: 0,
-          half_day: 0,
-          absent: 0,
-          flagged_for_review: 0,
-        }
-      );
+      const nextRecords = data.records || [];
+      const nextStats = data.stats || {
+        total: 0,
+        present: 0,
+        late: 0,
+        half_day: 0,
+        absent: 0,
+        flagged_for_review: 0,
+      };
+      setRecords(nextRecords);
+      setStats(nextStats);
+      setPageCache(cacheKey, { records: nextRecords, stats: nextStats });
     } catch (e: unknown) {
-      setBannerError(e instanceof Error ? e.message : "Failed to load attendance records");
+      if (!cached) setBannerError(e instanceof Error ? e.message : "Failed to load attendance records");
     } finally {
       setLoadingRecords(false);
     }
   }, [
     session?.access_token,
+    user?.id,
     authHeaders,
     dateFrom,
     dateTo,
@@ -495,9 +525,17 @@ export default function AttendancePage() {
     searchQuery,
   ]);
 
-  const fetchEmployees = useCallback(async () => {
+  const fetchEmployees = useCallback(async (forceRefresh = false) => {
     if (!session?.access_token) return;
-    setLoadingEmployees(true);
+    const cacheKey = `attendance:employees:${user?.id || "anon"}`;
+    const cached = !forceRefresh ? getPageCache<EmployeeSummary[]>(cacheKey) : null;
+    if (cached) {
+      setEmployees(cached.data);
+      setLoadingEmployees(false);
+      if (cached.isFresh) return;
+    } else {
+      setLoadingEmployees(true);
+    }
     try {
       const res = await fetch("/api/employees", { headers: authHeaders() });
       if (!res.ok) throw new Error("Failed to load employees");
@@ -512,57 +550,93 @@ export default function AttendancePage() {
         };
       }
       setAssignDrafts(drafts);
+      setPageCache(cacheKey, list);
     } catch (e: unknown) {
-      setBannerError(e instanceof Error ? e.message : "Failed to load employees");
+      if (!cached) setBannerError(e instanceof Error ? e.message : "Failed to load employees");
     } finally {
       setLoadingEmployees(false);
     }
-  }, [session?.access_token, authHeaders]);
+  }, [session?.access_token, user?.id, authHeaders]);
 
-  const fetchGrid = useCallback(async () => {
+  const fetchGrid = useCallback(async (forceRefresh = false) => {
     if (!session?.access_token || !gridMonth) return;
-    setLoadingGrid(true);
+    const params = new URLSearchParams({
+      month: gridMonth,
+      page: String(gridPage),
+      page_size: "25",
+    });
+    if (gridClientId) params.set("client_id", gridClientId);
+    if (gridSiteId) params.set("attendance_site_id", gridSiteId);
+    if (gridSearch.trim()) params.set("search", gridSearch.trim());
+    if (gridFlaggedOnly) params.set("flagged_only", "true");
+
+    const cacheKey = `attendance:grid:${user?.id || "anon"}:${params.toString()}`;
+    const cached = !forceRefresh
+      ? getPageCache<{ rows: GridRow[]; total: number; daysInMonth: number; masterSites: Array<{ id: string; client_id: string; name: string; address: string; status: string }> }>(cacheKey)
+      : null;
+    if (cached) {
+      setGridRows(cached.data.rows);
+      setGridTotal(cached.data.total);
+      setGridDaysInMonth(cached.data.daysInMonth);
+      setGridMasterSites(cached.data.masterSites);
+      setLoadingGrid(false);
+      if (cached.isFresh) return;
+    } else {
+      setLoadingGrid(true);
+    }
     try {
-      const params = new URLSearchParams({
-        month: gridMonth,
-        page: String(gridPage),
-        page_size: "25",
-      });
-      if (gridClientId) params.set("client_id", gridClientId);
-      if (gridSiteId) params.set("attendance_site_id", gridSiteId);
-      if (gridSearch.trim()) params.set("search", gridSearch.trim());
-      if (gridFlaggedOnly) params.set("flagged_only", "true");
       const [gRes, sRes] = await Promise.all([
         fetch(`/api/attendance/grid?${params.toString()}`, { headers: authHeaders() }),
         fetch("/api/sites", { headers: authHeaders() }),
       ]);
+      let nextRows = cached?.data.rows || [];
+      let nextTotal = cached?.data.total || 0;
+      let nextDays = cached?.data.daysInMonth || 31;
+      let nextMasterSites = cached?.data.masterSites || [];
       if (gRes.ok) {
         const gData = await gRes.json();
-        setGridRows(gData.rows || []);
-        setGridTotal(gData.total || 0);
-        setGridDaysInMonth(gData.days_in_month || 31);
+        nextRows = gData.rows || [];
+        nextTotal = gData.total || 0;
+        nextDays = gData.days_in_month || 31;
+        setGridRows(nextRows);
+        setGridTotal(nextTotal);
+        setGridDaysInMonth(nextDays);
       }
       if (sRes.ok) {
         const sData = await sRes.json();
-        setGridMasterSites(sData.sites || []);
+        nextMasterSites = sData.sites || [];
+        setGridMasterSites(nextMasterSites);
+      }
+      if (gRes.ok || sRes.ok) {
+        setPageCache(cacheKey, { rows: nextRows, total: nextTotal, daysInMonth: nextDays, masterSites: nextMasterSites });
       }
     } finally {
       setLoadingGrid(false);
     }
-  }, [session?.access_token, authHeaders, gridMonth, gridPage, gridClientId, gridSiteId, gridSearch, gridFlaggedOnly]);
+  }, [session?.access_token, user?.id, authHeaders, gridMonth, gridPage, gridClientId, gridSiteId, gridSearch, gridFlaggedOnly]);
 
-  const fetchRoster = useCallback(async () => {
+  const fetchRoster = useCallback(async (forceRefresh = false) => {
     if (!session?.access_token) return;
-    setLoadingRoster(true);
+    const cacheKey = `attendance:roster:${user?.id || "anon"}`;
+    const cached = !forceRefresh ? getPageCache<RosterItem[]>(cacheKey) : null;
+    if (cached) {
+      setRoster(cached.data);
+      setLoadingRoster(false);
+      if (cached.isFresh) return;
+    } else {
+      setLoadingRoster(true);
+    }
     try {
       const res = await fetch("/api/attendance/roster", { headers: authHeaders() });
       if (!res.ok) return;
       const data = await res.json();
-      setRoster(data.roster || []);
+      const nextRoster = data.roster || [];
+      setRoster(nextRoster);
+      setPageCache(cacheKey, nextRoster);
     } finally {
       setLoadingRoster(false);
     }
-  }, [session?.access_token, authHeaders]);
+  }, [session?.access_token, user?.id, authHeaders]);
 
   const fetchShiftRules = useCallback(async () => {
     if (!session?.access_token) return;
@@ -1201,7 +1275,7 @@ export default function AttendancePage() {
               </label>
               <button
                 type="button"
-                onClick={fetchGrid}
+                onClick={() => fetchGrid(true)}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
@@ -1588,7 +1662,7 @@ export default function AttendancePage() {
               </div>
               <button
                 type="button"
-                onClick={fetchRoster}
+                onClick={() => fetchRoster(true)}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 text-xs hover:bg-slate-50 cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3" />
