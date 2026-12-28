@@ -1,6 +1,7 @@
+import hmac
 import os
 from pathlib import Path
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, UploadFile, File, Form
 from typing import Optional
 from datetime import datetime
 from app.services.ingestion_service import IngestionService
@@ -59,7 +60,7 @@ def get_sync_status(
     t_id = resolve_tenant_id(user, tenant_id)
     status = {
         "is_scheduler_active": scheduler.is_running,
-        "sync_interval_hours": 6,
+        "sync_interval_hours": 3,
         "last_synced_at": None,
         "next_scheduled_sync": None,
         "seconds_until_next_sync": None,
@@ -148,7 +149,7 @@ def get_sync_status(
             try:
                 from datetime import timedelta
                 dt = datetime.fromisoformat(str(status["last_synced_at"]).replace("Z", "+00:00"))
-                next_dt = dt + timedelta(hours=6)
+                next_dt = dt + timedelta(hours=3)
                 status["next_scheduled_sync"] = next_dt.isoformat()
                 now = datetime.now(dt.tzinfo)
                 status["seconds_until_next_sync"] = max(0, int((next_dt - now).total_seconds()))
@@ -227,6 +228,27 @@ def trigger_sync(
         "run_id": run_id,
         "message": "Google Drive resume ingestion has started in the background."
     }
+
+@router.post("/scheduled-sync")
+async def trigger_scheduled_sync(
+    tenant_id: Optional[str] = None,
+    x_scheduler_secret: Optional[str] = Header(default=None, alias="X-Scheduler-Secret"),
+):
+    """
+    Cloud Scheduler endpoint for running the Drive sync inline within the HTTP request.
+    Running inline keeps Cloud Run CPU allocated until the sync finishes.
+    """
+    expected = settings.SCHEDULER_SECRET
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="SCHEDULER_SECRET is not configured on this server.",
+        )
+    if not x_scheduler_secret or not hmac.compare_digest(x_scheduler_secret, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing scheduler secret.")
+
+    result = await scheduler.run_sync_once(triggered_by="scheduler", tenant_id=tenant_id)
+    return {"status": "completed", "result": result}
 
 @router.get("/runs")
 def list_sync_runs(

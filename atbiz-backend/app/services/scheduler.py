@@ -6,7 +6,7 @@ from app.database import get_supabase
 from app.config import settings
 
 class SyncScheduler:
-    INTERVAL_SECONDS = 6 * 3600  # 6 hours
+    INTERVAL_SECONDS = 3 * 3600  # 3 hours
     ANALYTICS_INTERVAL_SECONDS = max(60, int(getattr(settings, "ANALYTICS_SYNC_INTERVAL_MINUTES", 10)) * 60)
 
     def __init__(self):
@@ -29,7 +29,7 @@ class SyncScheduler:
 
         return {
             "is_scheduler_active": self.is_running,
-            "sync_interval_hours": 6,
+            "sync_interval_hours": 3,
             "last_synced_at": (self.last_synced_at.isoformat() + "Z") if self.last_synced_at else None,
             "next_scheduled_sync": next_sync,
             "seconds_until_next_sync": seconds_remaining,
@@ -273,8 +273,10 @@ class SyncScheduler:
             await asyncio.sleep(3600)
 
     def start(self):
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._loop())
+        self.is_running = True
+        if getattr(settings, "IN_PROCESS_DRIVE_SCHEDULER_ENABLED", False):
+            if self._task is None or self._task.done():
+                self._task = asyncio.create_task(self._loop())
         if self._attendance_task is None or self._attendance_task.done():
             self._attendance_task = asyncio.create_task(self._attendance_recompute_loop())
         if getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
