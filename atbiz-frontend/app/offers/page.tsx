@@ -124,6 +124,9 @@ interface OfferTemplate {
   logo_storage_path?: string | null;
   letterhead_storage_path?: string | null;
   is_active: boolean;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  created_by_email?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -170,6 +173,9 @@ interface OfferRecord {
     delivery_status: string;
     created_at: string;
   } | null;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  created_by_email?: string | null;
   created_at: string;
   updated_at: string;
   rendered_preview?: string;
@@ -2247,9 +2253,18 @@ export default function OffersPage() {
                               ) : (
                                 <span className="text-slate-400">No PDF yet</span>
                               )}
+                              {o.created_at && (
+                                <span className="text-[10px] text-slate-400">
+                                  Created {formatTime(o.created_at)}{o.created_by_name ? ` by ${o.created_by_name}` : ""}
+                                </span>
+                              )}
                               {o.latest_email && (
-                                <span className="text-[10px] text-slate-500 truncate max-w-[180px]">
+                                <span
+                                  className="text-[10px] text-slate-500 truncate max-w-[260px]"
+                                  title={`Email (${o.latest_email.delivery_status}) → ${o.latest_email.recipient_email}${o.latest_email.created_at ? ` at ${formatTime(o.latest_email.created_at)}` : ""}`}
+                                >
                                   Email ({o.latest_email.delivery_status}) → {o.latest_email.recipient_email}
+                                  {o.latest_email.created_at ? ` • ${formatTime(o.latest_email.created_at)}` : ""}
                                 </span>
                               )}
                             </div>

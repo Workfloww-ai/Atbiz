@@ -1,6 +1,7 @@
 import re
 import io
 import os
+import time
 import difflib
 import logging
 import shutil
@@ -62,6 +63,7 @@ class ParsedResume(BaseModel):
     recruiter_message: Optional[str] = None
     confidence: str = "high"
     confidence_score: float = 1.0
+    timings_ms: Dict[str, float] = Field(default_factory=dict, exclude=True)
 
     def to_json_dict(self) -> Dict[str, Any]:
         """Return a consistent, deterministic JSON representation of all extracted fields."""
@@ -777,7 +779,9 @@ class ResumeParser:
             or cls.extract_phone(text) is None
             or cls.extract_email(text) is None
         )
+        ocr_ms = 0.0
         if needs_ocr and pymupdf is not None:
+            ocr_t0 = time.perf_counter()
             try:
                 doc = pymupdf.open(stream=file_bytes, filetype="pdf")
                 ocr_parts = []
@@ -826,6 +830,7 @@ class ResumeParser:
                         text = f"{text}\n{ocr_text}".strip() if text.strip() else ocr_text
             except Exception as exc:
                 logger.warning("PDF OCR fallback failed: %s", exc)
+            ocr_ms = (time.perf_counter() - ocr_t0) * 1000.0
         if has_cid_garbage and not used_ocr:
             text = re.sub(r'\(cid:\d+\)', ' ', text)
 
@@ -836,6 +841,7 @@ class ResumeParser:
             "text": text,
             "is_password_protected": False,
             "used_ocr": used_ocr,
+            "ocr_ms": round(ocr_ms, 2),
             "ocr_meta": ocr_meta,
             "variant_disagreements": variant_disagreements,
             "is_unreadable": is_unreadable,
@@ -2321,8 +2327,19 @@ class ResumeParser:
                 "cost_usd": llm_res.cost_usd,
                 "latency_ms": llm_res.latency_ms,
                 "status": llm_res.status,
+                "http_status": llm_res.http_status,
+                "error": llm_res.error,
                 "fields_filled": [],
             }
+            if llm_res.status != "success":
+                if "llm_fallback_failed" not in flags:
+                    flags.append("llm_fallback_failed")
+                parsed_obj.resume_status = "llm_fallback_failed"
+                parsed_obj.needs_manual_review = True
+                parsed_obj.extracted_attributes["resume_status"] = "llm_fallback_failed"
+                parsed_obj.extracted_attributes["needs_manual_review"] = True
+                parsed_obj.extracted_attributes["flags"] = flags
+                parsed_obj.extracted_attributes["structured_profile"] = parsed_obj.to_json_dict()
             return parsed_obj
 
         fields_filled: List[str] = []
@@ -2414,6 +2431,8 @@ class ResumeParser:
             "cost_usd": llm_res.cost_usd,
             "latency_ms": llm_res.latency_ms,
             "status": llm_res.status,
+            "http_status": llm_res.http_status,
+            "error": llm_res.error,
             "fields_filled": fields_filled,
         }
 
@@ -2477,12 +2496,18 @@ class ResumeParser:
         variant_disagreements: Dict[str, List[str]] = {"phone": [], "email": []}
         is_unreadable = False
         unreadable_reason: Optional[str] = None
+        text_extraction_ms = 0.0
+        ocr_ms = 0.0
+        llm_ms = 0.0
 
+        extract_t0 = time.perf_counter()
         if fname_lower.endswith(".pdf"):
             pdf_res = cls.extract_text_from_pdf_detailed(file_bytes, quality_thresholds=quality_thresholds)
             raw_text = pdf_res["text"]
             is_pw_protected = pdf_res["is_password_protected"]
             used_ocr = pdf_res["used_ocr"]
+            ocr_ms = float(pdf_res.get("ocr_ms") or 0.0)
+            text_extraction_ms = max(0.0, (time.perf_counter() - extract_t0) * 1000.0 - ocr_ms)
             ocr_meta = pdf_res.get("ocr_meta") or {}
             supplemental_texts = pdf_res.get("supplemental_texts") or []
             oriented_pages = pdf_res.get("oriented_pages") or {}
@@ -2492,9 +2517,15 @@ class ResumeParser:
             base_source = "ocr" if (used_ocr and len(raw_text.strip()) > 0) else "pdf_text"
         elif fname_lower.endswith((".docx", ".doc")):
             raw_text, used_ocr = cls.extract_text_from_docx(file_bytes)
+            elapsed_ms = (time.perf_counter() - extract_t0) * 1000.0
+            if used_ocr:
+                ocr_ms = elapsed_ms
+            else:
+                text_extraction_ms = elapsed_ms
             base_source = "docx_text"
         elif is_image_file:
             ocr_res = cls.ocr_image_bytes_detailed(file_bytes, quality_thresholds=quality_thresholds)
+            ocr_ms = (time.perf_counter() - extract_t0) * 1000.0
             raw_text = ocr_res["text"]
             supplemental_texts = ocr_res.get("supplemental_texts") or []
             if ocr_res.get("oriented_gray") is not None:
@@ -2844,10 +2875,17 @@ class ResumeParser:
         )
         parsed_obj.extracted_attributes["structured_profile"] = parsed_obj.to_json_dict()
         if enable_llm_fallback:
+            llm_t0 = time.perf_counter()
             parsed_obj = cls._apply_llm_fallback(
                 file_bytes=file_bytes,
                 file_name=file_name,
                 mime_type=detected_mime,
                 parsed_obj=parsed_obj,
             )
+            llm_ms = (time.perf_counter() - llm_t0) * 1000.0
+        parsed_obj.timings_ms = {
+            "text_extraction_ms": round(text_extraction_ms, 2),
+            "ocr_ms": round(ocr_ms, 2),
+            "llm_ms": round(llm_ms, 2),
+        }
         return parsed_obj

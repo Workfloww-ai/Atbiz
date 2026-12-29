@@ -581,6 +581,8 @@ def list_onboarding_cases(
             "pending_doc_ids": pending_doc_ids,
             "created_at": c.get("created_at"),
             "updated_at": c.get("updated_at"),
+            "completed_at": c.get("completed_at") or (c.get("updated_at") if overall_status == "approved" else None),
+            "completed_by": c.get("completed_by"),
             **progress,
         }
         enriched.append(item)
@@ -1548,8 +1550,22 @@ def update_onboarding_case_status(
         emp_info = _provision_employee_from_onboarding_case(supabase, t_id, case_row)
         resp.update(emp_info)
 
-    supabase.table("onboarding_cases").update(
-        {"overall_status": target, "updated_at": datetime.now(timezone.utc).isoformat()}
-    ).eq("id", case_id).execute()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    update_fields: Dict[str, Any] = {"overall_status": target, "updated_at": now_iso}
+    if target == "approved":
+        update_fields["completed_at"] = now_iso
+        update_fields["completed_by"] = _actor_id(user)
+        resp["completed_at"] = now_iso
+        resp["completed_by"] = update_fields["completed_by"]
+
+    try:
+        supabase.table("onboarding_cases").update(update_fields).eq("id", case_id).execute()
+    except Exception as upd_err:
+        if "completed_at" in str(upd_err) or "completed_by" in str(upd_err):
+            supabase.table("onboarding_cases").update(
+                {"overall_status": target, "updated_at": now_iso}
+            ).eq("id", case_id).execute()
+        else:
+            raise
 
     return resp

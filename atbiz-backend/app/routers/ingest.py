@@ -172,6 +172,7 @@ def trigger_sync(
     tenant_id: Optional[str] = None,
     force: bool = False,
     force_full: bool = False,
+    force_reprocess: bool = False,
     user: AuthUser = Depends(get_current_user),
 ):
     """
@@ -211,6 +212,7 @@ def trigger_sync(
             stats = service.run_gdrive_sync_delta_first(
                 root_folder_id=effective_root_folder_id,
                 force_full=force_full,
+                force_reprocess=force_reprocess,
             )
             scheduler.last_synced_at = datetime.utcnow()
             scheduler.last_stats = stats
@@ -269,6 +271,7 @@ def list_sync_runs(
 def trigger_local_sync(
     local_path: str,
     tenant_id: Optional[str] = None,
+    force_reprocess: bool = False,
     user: AuthUser = Depends(require_developer),
 ):
     """
@@ -291,7 +294,7 @@ def trigger_local_sync(
     t_id = resolve_tenant_id(user, tenant_id)
     service = IngestionService(tenant_id=t_id)
     try:
-        stats = service.run_local_sync(str(target_dir))
+        stats = service.run_local_sync(str(target_dir), force_reprocess=force_reprocess)
         return {
             "status": "completed",
             "stats": stats
@@ -479,6 +482,66 @@ def get_tenant_llm_usage(
             "logs": [],
             "error": str(e),
         }
+
+
+@router.get("/synced-files")
+def list_synced_files(
+    limit: int = 200,
+    offset: int = 0,
+    tenant_id: Optional[str] = None,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Returns recently synced resume files with candidate name and sync timestamps."""
+    t_id = resolve_tenant_id(user, tenant_id)
+    sb = get_supabase()
+    try:
+        res = (
+            sb.table("candidate_files")
+            .select(
+                "id, candidate_id, drive_file_id, file_name, folder_path, role_name, "
+                "client_id, site_id, created_at, updated_at, "
+                "candidates(first_name, last_name, phone, email), "
+                "clients(name), client_sites(site_name, state)",
+                count="exact",
+            )
+            .eq("tenant_id", t_id)
+            .order("updated_at", desc=True)
+            .range(offset, offset + max(1, min(limit, 500)) - 1)
+            .execute()
+        )
+        rows = res.data or []
+        files = []
+        for r in rows:
+            cand = r.get("candidates")
+            if isinstance(cand, list):
+                cand = cand[0] if cand else {}
+            cand = cand or {}
+            client_rel = r.get("clients")
+            if isinstance(client_rel, list):
+                client_rel = client_rel[0] if client_rel else {}
+            site_rel = r.get("client_sites")
+            if isinstance(site_rel, list):
+                site_rel = site_rel[0] if site_rel else {}
+
+            full_name = f"{cand.get('first_name') or ''} {cand.get('last_name') or ''}".strip() or "Candidate"
+            files.append({
+                "id": r.get("id"),
+                "candidate_id": r.get("candidate_id"),
+                "candidate_name": full_name,
+                "phone": cand.get("phone"),
+                "email": cand.get("email"),
+                "drive_file_id": r.get("drive_file_id"),
+                "file_name": r.get("file_name"),
+                "folder_path": r.get("folder_path"),
+                "role_name": r.get("role_name"),
+                "client_name": (client_rel or {}).get("name"),
+                "site_name": (site_rel or {}).get("site_name") or (site_rel or {}).get("state"),
+                "created_at": r.get("created_at"),
+                "updated_at": r.get("updated_at"),
+            })
+        return {"files": files, "total": res.count if res.count is not None else len(files)}
+    except Exception as e:
+        return {"files": [], "total": 0, "error": str(e)}
 
 
 

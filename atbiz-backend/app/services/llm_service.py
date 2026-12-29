@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,6 +41,7 @@ class LLMResult:
     latency_ms: int = 0
     status: str = "success"
     error: Optional[str] = None
+    http_status: Optional[int] = None
     raw_text: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -142,6 +144,32 @@ class LLMService:
         return round(cost, 8)
 
     @staticmethod
+    def _extract_http_status(exc: Exception) -> Optional[int]:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+            return int(exc.response.status_code)
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            try:
+                return int(resp.status_code)
+            except (TypeError, ValueError):
+                pass
+        for attr in ("status_code", "code"):
+            val = getattr(exc, attr, None)
+            if isinstance(val, int) and 100 <= val <= 599:
+                return val
+        return None
+
+    @staticmethod
+    def _sanitize_error(exc: Any) -> str:
+        msg = str(exc or "")
+        msg = re.sub(r"([?&](?:key|api_key|token|access_token)=)[^&\s'\"]+", r"\1REDACTED", msg, flags=re.IGNORECASE)
+        msg = re.sub(r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1REDACTED", msg, flags=re.IGNORECASE)
+        msg = re.sub(r"\bAIza[A-Za-z0-9_-]{10,}\b", "AIzaREDACTED", msg)
+        msg = re.sub(r"\bsk-[A-Za-z0-9_-]{10,}\b", "sk-REDACTED", msg)
+        msg = re.sub(r"\s+", " ", msg).strip()
+        return msg[:400]
+
+    @staticmethod
     def _parse_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
         txt = (raw_text or "").strip()
         if txt.startswith("```"):
@@ -238,14 +266,23 @@ class LLMService:
             )
         except Exception as exc:
             latency_ms = int((time.monotonic() - started_at) * 1000)
-            logger.warning("LLM call failed (provider=%s, model=%s): %s", prov, mod, exc)
+            http_status = cls._extract_http_status(exc)
+            sanitized_err = cls._sanitize_error(exc)
+            logger.warning(
+                "LLM call failed (provider=%s, model=%s, http_status=%s): %s",
+                prov,
+                mod,
+                http_status,
+                sanitized_err,
+            )
             return LLMResult(
                 data=None,
                 provider=prov,
                 model=mod,
                 latency_ms=latency_ms,
                 status="error",
-                error=str(exc),
+                error=sanitized_err,
+                http_status=http_status,
             )
 
     @staticmethod

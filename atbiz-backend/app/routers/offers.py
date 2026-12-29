@@ -1480,6 +1480,18 @@ def list_offers(
     except Exception:
         pass
 
+    creator_ids = list({str(o["created_by"]) for o in offers if o.get("created_by")})
+    creators_map: Dict[str, Dict[str, Any]] = {}
+    if creator_ids:
+        try:
+            prof_rows = supabase.table("profiles")\
+                .select("id, full_name, email")\
+                .in_("id", creator_ids)\
+                .execute().data or []
+            creators_map = {str(p["id"]): p for p in prof_rows if p.get("id")}
+        except Exception:
+            pass
+
     enriched: List[Dict[str, Any]] = []
     search_q = (search or "").strip().lower()
     for o in offers:
@@ -1496,6 +1508,7 @@ def list_offers(
             if search_q not in haystack:
                 continue
 
+        creator_prof = creators_map.get(str(o.get("created_by") or "")) or {}
         enriched.append({
             **o,
             "candidate_id": app.get("candidate_id"),
@@ -1505,6 +1518,8 @@ def list_offers(
             "client_name": client_name,
             "site_name": site_name,
             "template_name": tpl_map.get(o.get("template_id")) or "Standard Offer Template",
+            "created_by_name": creator_prof.get("full_name") or creator_prof.get("email") or None,
+            "created_by_email": creator_prof.get("email") or None,
             "latest_document": docs_by_offer.get(o["id"]),
             "latest_email": emails_by_offer.get(o["id"]),
             "is_expired": _is_offer_expired(o),

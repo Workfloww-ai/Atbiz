@@ -59,6 +59,8 @@ interface OnboardingCaseSummary {
   verified_count: number;
   rejected_count: number;
   progress_pct: number;
+  completed_at?: string | null;
+  completed_by?: string | null;
 }
 
 interface CandidateDocumentItem {
@@ -965,7 +967,14 @@ export default function OnboardingPage() {
                         </div>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">{renderDocsPill(c)}</td>
-                      <td className="py-3 px-3 whitespace-nowrap">{renderStatusBadge(c)}</td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div>{renderStatusBadge(c)}</div>
+                        {c.overall_status === "approved" && c.completed_at && (
+                          <div className="text-[10px] text-slate-400 mt-0.5">
+                            Onboarded {new Date(c.completed_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
                           {c.overall_status !== "approved" && (isAdmin || hasAccess) && (
@@ -1279,6 +1288,11 @@ export default function OnboardingPage() {
                         <Calendar className="w-3 h-3" />
                         Joining: <strong className="text-slate-800">{formatShortDate(activeCaseDetail.case.target_joining_date)}</strong>
                       </span>
+                      {activeCaseDetail.case.overall_status === "approved" && activeCaseDetail.case.completed_at && (
+                        <span className="inline-flex items-center gap-1">
+                          Onboarded: <strong className="text-slate-800">{new Date(activeCaseDetail.case.completed_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</strong>
+                        </span>
+                      )}
                     </div>
                   </div>
 
