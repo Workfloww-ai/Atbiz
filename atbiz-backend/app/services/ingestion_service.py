@@ -1,9 +1,13 @@
+import logging
 import re
-from typing import Dict, Any, List, Optional
+import time
+from typing import Dict, Any, List, Optional, Tuple
 from app.database import get_supabase
 from app.config import settings
 from app.services.resume_parser import ResumeParser, SUPPORTED_RESUME_EXTENSIONS
 from app.services.gdrive_service import GoogleDriveService
+
+logger = logging.getLogger(__name__)
 
 class IngestionService:
     def __init__(self, tenant_id: Optional[str] = None):
@@ -415,6 +419,8 @@ class IngestionService:
                 "file_hash": file_hash,
                 "file_name": file_data.get("file_name") or "",
                 "folder_path": file_data.get("folder_path") or existing.get("drive_folder_path") or "",
+                "parser_version": ResumeParser.PARSER_VERSION,
+                "resume_status": parsed.resume_status,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }, on_conflict="tenant_id, drive_file_id").execute()
         except Exception:
@@ -466,10 +472,155 @@ class IngestionService:
         except Exception:
             pass
 
-    def ingest_single_file(self, file_data: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _norm_folder_path(path: Optional[str]) -> str:
+        return re.sub(r'/+', '/', (path or '').strip().strip('/'))
+
+    def _prefetch_known_files(self, page_size: int = 1000) -> Optional[Dict[str, Dict[str, Any]]]:
+        """
+        Paginated bulk prefetch of candidate_files for this tenant.
+        Returns None if the prefetch fails so ingestion safely falls back to per-file processing.
+        """
+        known: Dict[str, Dict[str, Any]] = {}
+        offset = 0
+        try:
+            while True:
+                res = (
+                    self.supabase.table("candidate_files")
+                    .select(
+                        "drive_file_id, file_hash, folder_path, parser_version, "
+                        "resume_status, site_id, is_unresolved, candidates(extracted_attributes)"
+                    )
+                    .eq("tenant_id", self.tenant_id)
+                    .order("id")
+                    .range(offset, offset + page_size - 1)
+                    .execute()
+                )
+                rows = res.data or []
+                for row in rows:
+                    drive_id = row.get("drive_file_id")
+                    if not drive_id:
+                        continue
+                    cand_rel = row.get("candidates")
+                    if isinstance(cand_rel, list):
+                        cand_rel = cand_rel[0] if cand_rel else {}
+                    cand_attrs = ((cand_rel or {}).get("extracted_attributes") or {})
+                    known[drive_id] = {
+                        "file_hash": (row.get("file_hash") or "").strip().lower(),
+                        "folder_path": self._norm_folder_path(row.get("folder_path")),
+                        "parser_version": row.get("parser_version"),
+                        "resume_status": row.get("resume_status") or cand_attrs.get("resume_status"),
+                        "site_id": row.get("site_id"),
+                        "is_unresolved": bool(row.get("is_unresolved")),
+                    }
+                if len(rows) < page_size:
+                    break
+                offset += page_size
+            return known
+        except Exception as exc:
+            logger.warning("[IngestionService] Prefetch failed (falling back to full processing): %s", exc)
+            return None
+
+    def _evaluate_skip_before_download(
+        self,
+        file_meta: Dict[str, Any],
+        known_files: Optional[Dict[str, Dict[str, Any]]],
+        force_reprocess: bool = False,
+    ) -> Tuple[bool, str]:
+        """Decide whether a Drive file can be skipped before downloading its bytes."""
+        if force_reprocess:
+            return False, "force_reprocess"
+        if known_files is None:
+            return False, "prefetch_failed"
+
+        drive_id = file_meta.get("file_id")
+        known = known_files.get(drive_id) if drive_id else None
+        if not known:
+            return False, "new_file"
+
+        checksum = (file_meta.get("sha256_checksum") or "").strip().lower()
+        if not checksum:
+            return False, "missing_checksum"
+
+        if not known.get("file_hash") or known["file_hash"] != checksum:
+            return False, "hash_changed"
+
+        if known.get("parser_version") != ResumeParser.PARSER_VERSION:
+            return False, "parser_version_changed"
+
+        curr_path = self._norm_folder_path(file_meta.get("folder_path"))
+        if known.get("folder_path") != curr_path or known.get("is_unresolved") or not known.get("site_id"):
+            return False, "folder_moved_or_unresolved"
+
+        if known.get("resume_status") != "parsed":
+            return False, "previous_status_not_parsed"
+
+        return True, "unchanged_pre_download"
+
+    @staticmethod
+    def _percentile(values: List[float], pct: float) -> float:
+        if not values:
+            return 0.0
+        sorted_vals = sorted(values)
+        if len(sorted_vals) == 1:
+            return round(sorted_vals[0], 2)
+        idx = (len(sorted_vals) - 1) * (pct / 100.0)
+        lo = int(idx)
+        hi = min(lo + 1, len(sorted_vals) - 1)
+        frac = idx - lo
+        return round(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac, 2)
+
+    @classmethod
+    def _summarize_stage_timings(cls, stage_samples: Dict[str, List[float]]) -> Dict[str, Dict[str, Any]]:
+        summary: Dict[str, Dict[str, Any]] = {}
+        for stage, vals in stage_samples.items():
+            if not vals:
+                continue
+            summary[stage] = {
+                "count": len(vals),
+                "p50_ms": cls._percentile(vals, 50.0),
+                "p95_ms": cls._percentile(vals, 95.0),
+                "total_ms": round(sum(vals), 2),
+            }
+        return summary
+
+    @staticmethod
+    def _build_timings(
+        file_data: Dict[str, Any],
+        parse_timings: Dict[str, float],
+        parse_elapsed_ms: float,
+        total_ingest_ms: float,
+    ) -> Dict[str, float]:
+        db_ms = max(0.0, total_ingest_ms - parse_elapsed_ms)
+        download_ms = float(file_data.get("download_ms") or 0.0)
+        timings_ms = {
+            "download_ms": round(download_ms, 2),
+            "text_extraction_ms": round(float(parse_timings.get("text_extraction_ms") or 0.0), 2),
+            "ocr_ms": round(float(parse_timings.get("ocr_ms") or 0.0), 2),
+            "llm_ms": round(float(parse_timings.get("llm_ms") or 0.0), 2),
+            "db_ms": round(db_ms, 2),
+            "total_ms": round(download_ms + total_ingest_ms, 2),
+        }
+        logger.info(
+            "[IngestionTiming] file=%s download_ms=%.1f text_ms=%.1f ocr_ms=%.1f llm_ms=%.1f db_ms=%.1f total_ms=%.1f",
+            file_data.get("file_name"),
+            timings_ms["download_ms"],
+            timings_ms["text_extraction_ms"],
+            timings_ms["ocr_ms"],
+            timings_ms["llm_ms"],
+            timings_ms["db_ms"],
+            timings_ms["total_ms"],
+        )
+        return timings_ms
+
+    def ingest_single_file(self, file_data: Dict[str, Any], force_reprocess: bool = False) -> Dict[str, Any]:
         """Process and save one resume using atomic RPC or safe fallback with rename tracking."""
         import hashlib
         from datetime import datetime, timezone
+
+        ingest_t0 = time.perf_counter()
+        parse_timings: Dict[str, float] = {}
+        parse_elapsed_ms = 0.0
 
         drive_file_id = file_data["file_id"]
         file_bytes = file_data.get("file_bytes")
@@ -521,7 +672,7 @@ class IngestionService:
         existing_cf = None
         try:
             cf_res = self.supabase.table("candidate_files")\
-                .select("id, candidate_id, folder_path, file_hash, client_id, site_id, role_name")\
+                .select("id, candidate_id, folder_path, file_hash, client_id, site_id, role_name, parser_version, resume_status")\
                 .eq("tenant_id", self.tenant_id)\
                 .eq("drive_file_id", drive_file_id)\
                 .execute()
@@ -682,7 +833,8 @@ class IngestionService:
                 if existing_cf
                 else (existing_cand.get("extracted_attributes") or {}).get("file_hash")
             )
-            if existing_hash and existing_hash != file_hash:
+            effective_force_reprocess = bool(force_reprocess or file_data.get("force_reprocess"))
+            if (existing_hash and existing_hash != file_hash) or effective_force_reprocess:
                 cand_full_res = self.supabase.table("candidates")\
                     .select("id, first_name, last_name, email, phone, dob, location, last_qualification, experience_years, drive_file_id, drive_folder_path, raw_resume_text, extracted_attributes")\
                     .eq("tenant_id", self.tenant_id)\
@@ -690,35 +842,92 @@ class IngestionService:
                     .limit(1)\
                     .execute()
                 if cand_full_res.data:
+                    re_t0 = time.perf_counter()
                     parsed_re = ResumeParser.parse(
                         file_bytes=file_bytes,
                         file_name=file_data["file_name"],
                         fallback_site=file_data["site_name"],
                         enable_llm_fallback=self._llm_fallback_enabled(),
                     )
-                    return self._reprocess_existing_candidate(
+                    re_parse_ms = (time.perf_counter() - re_t0) * 1000.0
+                    re_res = self._reprocess_existing_candidate(
                         existing=cand_full_res.data[0],
                         parsed=parsed_re,
                         file_data=file_data,
                         file_hash=file_hash,
                     )
+                    re_res["timings_ms"] = self._build_timings(
+                        file_data,
+                        dict(getattr(parsed_re, "timings_ms", None) or {}),
+                        re_parse_ms,
+                        (time.perf_counter() - ingest_t0) * 1000.0,
+                    )
+                    return re_res
 
             # If folder path is identical and file hash is identical, skip immediately
-            # UNLESS the existing candidate still has a missing/placeholder phone (+91-0000000000).
+            # UNLESS the existing candidate still has a missing/placeholder phone (+91-0000000000),
+            # or the file's parser_version/resume_status cannot be established as current.
             needs_reparse = False
+            cand_attrs_check: Dict[str, Any] = {}
             if not existing_hash or existing_hash == file_hash:
                 try:
                     cand_check = self.supabase.table("candidates")\
-                        .select("id, phone, email, first_name, last_name, location")\
+                        .select("id, phone, email, first_name, last_name, location, extracted_attributes")\
                         .eq("id", candidate_id)\
                         .limit(1)\
                         .execute()
                     if cand_check.data:
                         c_row = cand_check.data[0]
+                        cand_attrs_check = c_row.get("extracted_attributes") or {}
                         if (c_row.get("phone") or "").strip() in ("", "+91-0000000000"):
                             needs_reparse = True
                 except Exception:
                     pass
+
+                if not needs_reparse and existing_cf:
+                    cf_pv = existing_cf.get("parser_version")
+                    cf_rs = existing_cf.get("resume_status")
+                    if cf_pv is None or cf_rs is None:
+                        # Only copy from candidates.extracted_attributes if this candidate has a single file
+                        # and both parser_version and resume_status exist there; never invent current version.
+                        orig_pv = cand_attrs_check.get("parser_version")
+                        orig_rs = cand_attrs_check.get("resume_status")
+                        single_file_for_cand = False
+                        if orig_pv and orig_rs:
+                            try:
+                                sibling_res = self.supabase.table("candidate_files")\
+                                    .select("id")\
+                                    .eq("tenant_id", self.tenant_id)\
+                                    .eq("candidate_id", candidate_id)\
+                                    .limit(2)\
+                                    .execute()
+                                single_file_for_cand = len(sibling_res.data or []) == 1
+                            except Exception:
+                                single_file_for_cand = False
+
+                        if single_file_for_cand:
+                            cf_pv = cf_pv or orig_pv
+                            cf_rs = cf_rs or orig_rs
+                            cf_backfill: Dict[str, Any] = {
+                                "parser_version": cf_pv,
+                                "resume_status": cf_rs,
+                                "updated_at": datetime.utcnow().isoformat(),
+                            }
+                            if not existing_hash:
+                                cf_backfill["file_hash"] = file_hash
+                            try:
+                                self.supabase.table("candidate_files")\
+                                    .update(cf_backfill)\
+                                    .eq("id", existing_cf["id"])\
+                                    .execute()
+                            except Exception:
+                                pass
+                        else:
+                            # Origin cannot be reliably established; leave NULL and reparse once.
+                            needs_reparse = True
+
+                    if not needs_reparse and (cf_pv != ResumeParser.PARSER_VERSION or cf_rs != "parsed"):
+                        needs_reparse = True
 
                 if not needs_reparse:
                     return {
@@ -729,12 +938,34 @@ class IngestionService:
                     }
 
             if needs_reparse:
+                cand_full_res = self.supabase.table("candidates")\
+                    .select("id, first_name, last_name, email, phone, dob, location, last_qualification, experience_years, drive_file_id, drive_folder_path, raw_resume_text, extracted_attributes")\
+                    .eq("tenant_id", self.tenant_id)\
+                    .eq("id", candidate_id)\
+                    .limit(1)\
+                    .execute()
+                re_t0 = time.perf_counter()
                 parsed_re = ResumeParser.parse(
                     file_bytes=file_bytes,
                     file_name=file_data["file_name"],
                     fallback_site=file_data["site_name"],
                     enable_llm_fallback=self._llm_fallback_enabled(),
                 )
+                re_parse_ms = (time.perf_counter() - re_t0) * 1000.0
+                if cand_full_res.data:
+                    re_res = self._reprocess_existing_candidate(
+                        existing=cand_full_res.data[0],
+                        parsed=parsed_re,
+                        file_data=file_data,
+                        file_hash=file_hash,
+                    )
+                    re_res["timings_ms"] = self._build_timings(
+                        file_data,
+                        dict(getattr(parsed_re, "timings_ms", None) or {}),
+                        re_parse_ms,
+                        (time.perf_counter() - ingest_t0) * 1000.0,
+                    )
+                    return re_res
                 re_updates: Dict[str, Any] = {}
                 if parsed_re.phone and parsed_re.phone != "+91-0000000000":
                     re_updates["phone"] = parsed_re.phone
@@ -750,6 +981,15 @@ class IngestionService:
                 if re_updates:
                     re_updates["updated_at"] = datetime.utcnow().isoformat()
                     self.supabase.table("candidates").update(re_updates).eq("id", candidate_id).execute()
+                if existing_cf:
+                    try:
+                        self.supabase.table("candidate_files").update({
+                            "parser_version": ResumeParser.PARSER_VERSION,
+                            "resume_status": parsed_re.resume_status,
+                            "updated_at": datetime.utcnow().isoformat(),
+                        }).eq("id", existing_cf["id"]).execute()
+                    except Exception:
+                        pass
                 return {
                     "status": "success" if re_updates.get("phone") else "skipped",
                     "flag": "reparsed_placeholder" if re_updates.get("phone") else "already_present",
@@ -760,12 +1000,15 @@ class IngestionService:
         # -------------------------------------------------------------
         # STEP 2: Parse Resume Content (Only for new or content-modified files)
         # -------------------------------------------------------------
+        parse_t0 = time.perf_counter()
         parsed = ResumeParser.parse(
             file_bytes=file_bytes,
             file_name=file_data["file_name"],
             fallback_site=file_data["site_name"],
             enable_llm_fallback=self._llm_fallback_enabled(),
         )
+        parse_elapsed_ms = (time.perf_counter() - parse_t0) * 1000.0
+        parse_timings = dict(getattr(parsed, "timings_ms", None) or {})
 
         # Try atomic Postgres RPC first (Migration 05)
         try:
@@ -803,7 +1046,9 @@ class IngestionService:
                 "site_id": site_id,
                 "role_name": file_data["role_name"],
                 "file_size_bytes": file_data.get("file_size_bytes") or len(file_bytes),
-                "mime_type": cand_attrs.get("mime_type")
+                "mime_type": cand_attrs.get("mime_type"),
+                "parser_version": ResumeParser.PARSER_VERSION,
+                "resume_status": parsed.resume_status,
             }
 
             app_payload = {
@@ -865,13 +1110,20 @@ class IngestionService:
                     "application_created": data.get("application_created"),
                 }
             else:
+                timings_ms = self._build_timings(
+                    file_data,
+                    parse_timings,
+                    parse_elapsed_ms,
+                    (time.perf_counter() - ingest_t0) * 1000.0,
+                )
                 return {
                     "status": "success",
                     "candidate_id": data.get("candidate_id"),
                     "application_id": data.get("application_id"),
                     "name": f"{parsed.first_name} {parsed.last_name or ''}".strip(),
                     "client_resolved": client_id is not None,
-                    "site_resolved": site_id is not None
+                    "site_resolved": site_id is not None,
+                    "timings_ms": timings_ms,
                 }
         except Exception as rpc_err:
             # Fallback to direct table queries if RPC is not yet registered in schema cache
@@ -978,6 +1230,8 @@ class IngestionService:
                     "site_id": s_id_rec,
                     "role_name": (file_data.get("role_name") or "").strip() or None,
                     "is_unresolved": (s_id_rec is None),
+                    "parser_version": ResumeParser.PARSER_VERSION,
+                    "resume_status": parsed.resume_status,
                     "updated_at": datetime.utcnow().isoformat()
                 }, on_conflict="tenant_id, drive_file_id").execute()
             except Exception:
@@ -1133,6 +1387,8 @@ class IngestionService:
                     "site_id": s_id_rec,
                     "role_name": (file_data.get("role_name") or "").strip() or None,
                     "is_unresolved": (s_id_rec is None),
+                    "parser_version": ResumeParser.PARSER_VERSION,
+                    "resume_status": parsed.resume_status,
                     "updated_at": datetime.utcnow().isoformat()
                 }, on_conflict="tenant_id, drive_file_id").execute()
             except Exception:
@@ -1687,6 +1943,7 @@ class IngestionService:
         self,
         root_folder_id: Optional[str] = None,
         force_full: bool = False,
+        force_reprocess: bool = False,
     ) -> Dict[str, Any]:
         """
         Runs delta sync using the saved Drive page_token from the last sync so only
@@ -1729,7 +1986,10 @@ class IngestionService:
         except Exception:
             start_token = None
 
-        stats = self.run_gdrive_sync(root_folder_id=root_folder_id)
+        stats = self.run_gdrive_sync(
+            root_folder_id=root_folder_id,
+            force_reprocess=force_reprocess,
+        )
         stats["sync_mode"] = "full"
 
         if start_token:
@@ -1737,20 +1997,38 @@ class IngestionService:
 
         return stats
 
-    def run_gdrive_sync(self, root_folder_id: Optional[str] = None) -> Dict[str, Any]:
+    def run_gdrive_sync(
+        self,
+        root_folder_id: Optional[str] = None,
+        force_reprocess: bool = False,
+    ) -> Dict[str, Any]:
         """Crawl Google Drive and ingest all resumes with duplicate and deletion tracking."""
         from datetime import datetime, timezone
 
         # 1. Run auto-reconciliation on any unmapped files from previous runs
         reconciled = self.reconcile_unresolved_candidates()
 
+        known_files = None if force_reprocess else self._prefetch_known_files()
         gdrive = GoogleDriveService()
+        stage_samples: Dict[str, List[float]] = {
+            "download": [],
+            "text_extraction": [],
+            "ocr": [],
+            "llm": [],
+            "db": [],
+            "total": [],
+        }
+        skip_reasons: Dict[str, int] = {}
         stats = {
             "total_scanned": 0,
             "newly_ingested": 0,
+            "reprocessed_files": 0,
             "skipped_duplicates": 0,
             "renamed_in_drive": 0,
             "unchanged_files": 0,
+            "skipped_pre_download": 0,
+            "skip_reasons": skip_reasons,
+            "force_reprocess": force_reprocess,
             "deleted_from_drive": 0,
             "deleted_candidates": 0,
             "reconciled_files": reconciled,
@@ -1758,12 +2036,38 @@ class IngestionService:
             "errors": []
         }
 
-        for file_item in gdrive.crawl_resumes(root_folder_id):
+        def _skip_predicate(meta: Dict[str, Any]) -> Tuple[bool, str]:
+            return self._evaluate_skip_before_download(
+                meta,
+                known_files,
+                force_reprocess=force_reprocess,
+            )
+
+        for file_item in gdrive.crawl_resumes(root_folder_id, skip_check_fn=_skip_predicate):
             stats["total_scanned"] += 1
+            reason = file_item.get("skip_reason")
+            if reason:
+                skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+
+            if file_item.get("skip_download"):
+                stats["unchanged_files"] += 1
+                stats["skipped_pre_download"] += 1
+                continue
+
             try:
-                res = self.ingest_single_file(file_item)
+                res = self.ingest_single_file(file_item, force_reprocess=force_reprocess)
+                timings = res.get("timings_ms")
+                if timings:
+                    stage_samples["download"].append(float(timings.get("download_ms") or 0.0))
+                    stage_samples["text_extraction"].append(float(timings.get("text_extraction_ms") or 0.0))
+                    stage_samples["ocr"].append(float(timings.get("ocr_ms") or 0.0))
+                    stage_samples["llm"].append(float(timings.get("llm_ms") or 0.0))
+                    stage_samples["db"].append(float(timings.get("db_ms") or 0.0))
+                    stage_samples["total"].append(float(timings.get("total_ms") or 0.0))
                 if res["status"] == "success":
                     stats["newly_ingested"] += 1
+                elif res["status"] == "reprocessed":
+                    stats["reprocessed_files"] += 1
                 elif res["status"] == "renamed":
                     stats["renamed_in_drive"] += 1
                 elif res["status"] in ("duplicate_content", "duplicate_identity"):
@@ -1777,6 +2081,10 @@ class IngestionService:
                     "error": str(e)
                 })
 
+        stats["stage_timings_ms"] = self._summarize_stage_timings(stage_samples)
+        if stats["stage_timings_ms"]:
+            logger.info("[IngestionSyncSummary] stage_timings_ms=%s skip_reasons=%s", stats["stage_timings_ms"], skip_reasons)
+
         # 2. Prune files/candidates deleted from Google Drive
         if getattr(gdrive, "last_crawl_metadata", {}).get("completed"):
             prune_stats = self.prune_deleted_drive_items(gdrive.last_crawl_metadata)
@@ -1785,31 +2093,86 @@ class IngestionService:
 
         return stats
 
-    def run_local_sync(self, local_path: str) -> Dict[str, Any]:
+    def run_local_sync(self, local_path: str, force_reprocess: bool = False) -> Dict[str, Any]:
         """Test crawler using a local directory with the same folder hierarchy."""
-        stats = {
+        import hashlib
+        from datetime import datetime
+
+        wall_t0 = time.perf_counter()
+        known_files = None if force_reprocess else self._prefetch_known_files()
+        stage_samples: Dict[str, List[float]] = {
+            "download": [],
+            "text_extraction": [],
+            "ocr": [],
+            "llm": [],
+            "db": [],
+            "total": [],
+        }
+        skip_reasons: Dict[str, int] = {}
+        stats: Dict[str, Any] = {
             "total_scanned": 0,
             "newly_ingested": 0,
+            "reprocessed_files": 0,
             "skipped_duplicates": 0,
+            "unchanged_files": 0,
+            "skipped_pre_download": 0,
+            "skip_reasons": skip_reasons,
+            "force_reprocess": force_reprocess,
             "deleted_from_drive": 0,
             "deleted_candidates": 0,
+            "synced_at": datetime.utcnow().isoformat() + "Z",
             "errors": []
         }
 
         for file_item in GoogleDriveService.crawl_local_directory(local_path):
             stats["total_scanned"] += 1
+            file_bytes = file_item.get("file_bytes")
+            sha = hashlib.sha256(file_bytes).hexdigest() if file_bytes is not None else None
+            meta = {
+                "file_id": file_item.get("file_id"),
+                "folder_path": file_item.get("folder_path"),
+                "sha256_checksum": sha,
+            }
+            should_skip, reason = self._evaluate_skip_before_download(
+                meta,
+                known_files,
+                force_reprocess=force_reprocess,
+            )
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+            if should_skip:
+                stats["unchanged_files"] += 1
+                stats["skipped_pre_download"] += 1
+                continue
+
             try:
-                res = self.ingest_single_file(file_item)
+                res = self.ingest_single_file(file_item, force_reprocess=force_reprocess)
+                timings = res.get("timings_ms")
+                if timings:
+                    stage_samples["download"].append(float(timings.get("download_ms") or 0.0))
+                    stage_samples["text_extraction"].append(float(timings.get("text_extraction_ms") or 0.0))
+                    stage_samples["ocr"].append(float(timings.get("ocr_ms") or 0.0))
+                    stage_samples["llm"].append(float(timings.get("llm_ms") or 0.0))
+                    stage_samples["db"].append(float(timings.get("db_ms") or 0.0))
+                    stage_samples["total"].append(float(timings.get("total_ms") or 0.0))
                 if res["status"] == "success":
                     stats["newly_ingested"] += 1
-                elif res["status"] == "skipped":
+                elif res["status"] == "reprocessed":
+                    stats["reprocessed_files"] += 1
+                elif res["status"] in ("duplicate_content", "duplicate_identity"):
                     stats["skipped_duplicates"] += 1
+                elif res["status"] == "skipped":
+                    stats["unchanged_files"] += 1
             except Exception as e:
                 stats["errors"].append({
                     "file": file_item["file_name"],
                     "path": file_item["folder_path"],
                     "error": str(e)
                 })
+
+        stats["total_wall_ms"] = round((time.perf_counter() - wall_t0) * 1000.0, 2)
+        stats["stage_timings_ms"] = self._summarize_stage_timings(stage_samples)
+        if stats["stage_timings_ms"]:
+            logger.info("[LocalIngestionSummary] total_wall_ms=%.1f stage_timings_ms=%s skip_reasons=%s", stats["total_wall_ms"], stats["stage_timings_ms"], skip_reasons)
 
         # Prune deleted items from local sync test
         if getattr(GoogleDriveService, "last_crawl_metadata", {}).get("completed"):

@@ -3,7 +3,7 @@ import io
 import time
 import random
 import tempfile
-from typing import List, Dict, Any, Generator, Optional
+from typing import Callable, List, Dict, Any, Generator, Optional, Tuple
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -140,7 +140,7 @@ class GoogleDriveService:
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
                     spaces='drive',
-                    fields='nextPageToken, files(id, name, mimeType, webViewLink, size)',
+                    fields='nextPageToken, files(id, name, mimeType, webViewLink, size, sha256Checksum)',
                     pageToken=page_token
                 ).execute()
 
@@ -287,7 +287,11 @@ class GoogleDriveService:
                 except OSError:
                     pass
 
-    def crawl_resumes(self, root_folder_id: Optional[str] = None) -> Generator[Dict[str, Any], None, None]:
+    def crawl_resumes(
+        self,
+        root_folder_id: Optional[str] = None,
+        skip_check_fn: Optional[Callable[[Dict[str, Any]], Tuple[bool, str]]] = None,
+    ) -> Generator[Dict[str, Any], None, None]:
         """
         Traverses nested folders (3 levels deep):
         [Root: Atbiz] -> [1. Client] -> [2. Site / State] -> [3. Role] -> [Resumes]
@@ -347,46 +351,59 @@ class GoogleDriveService:
                             if is_gdoc and not f_display_name.lower().endswith(('.docx', '.doc', '.pdf')):
                                 f_display_name = f"{f_display_name}.docx"
 
+                            folder_path = f"/{client_name}/{site_name}/{role_name}/{f_display_name}"
+                            candidate_meta = {
+                                "file_id": f['id'],
+                                "file_name": f_display_name,
+                                "client_name": client_name,
+                                "site_name": site_name,
+                                "role_name": role_name,
+                                "folder_path": folder_path,
+                                "sha256_checksum": f.get('sha256Checksum'),
+                                "mime_type": mime,
+                                "is_gdoc": is_gdoc,
+                                "web_link": f.get('webViewLink'),
+                            }
+
                             # Check metadata size if available
                             reported_size = int(f.get('size', 0)) if f.get('size') else 0
                             if reported_size > max_bytes and not is_gdoc:
                                 yield {
-                                    "file_id": f['id'],
-                                    "file_name": f_display_name,
-                                    "client_name": client_name,
-                                    "site_name": site_name,
-                                    "role_name": role_name,
-                                    "folder_path": f"/{client_name}/{site_name}/{role_name}/{f_display_name}",
+                                    **candidate_meta,
                                     "error": f"File exceeds {settings.MAX_RESUME_SIZE_MB}MB limit (Reported: {reported_size // (1024*1024)}MB)",
-                                    "web_link": f.get('webViewLink'),
                                     "file_bytes": None
                                 }
                                 continue
 
+                            skip_reason = None
+                            if skip_check_fn is not None:
+                                should_skip, skip_reason = skip_check_fn(candidate_meta)
+                                if should_skip:
+                                    yield {
+                                        **candidate_meta,
+                                        "skip_download": True,
+                                        "skip_reason": skip_reason,
+                                        "file_bytes": None,
+                                    }
+                                    continue
+
                             try:
+                                dl_start = time.perf_counter()
                                 file_bytes = self.download_file_bytes(f['id'], mime_type=mime)
+                                download_ms = round((time.perf_counter() - dl_start) * 1000.0, 2)
                                 yield {
-                                    "file_id": f['id'],
-                                    "file_name": f_display_name,
-                                    "client_name": client_name,
-                                    "site_name": site_name,
-                                    "role_name": role_name,
-                                    "folder_path": f"/{client_name}/{site_name}/{role_name}/{f_display_name}",
+                                    **candidate_meta,
                                     "file_bytes": file_bytes,
-                                    "web_link": f.get('webViewLink'),
-                                    "file_size_bytes": len(file_bytes)
+                                    "file_size_bytes": len(file_bytes),
+                                    "download_ms": download_ms,
+                                    "skip_reason": skip_reason,
                                 }
                             except Exception as dl_err:
                                 yield {
-                                    "file_id": f['id'],
-                                    "file_name": f_display_name,
-                                    "client_name": client_name,
-                                    "site_name": site_name,
-                                    "role_name": role_name,
-                                    "folder_path": f"/{client_name}/{site_name}/{role_name}/{f_display_name}",
+                                    **candidate_meta,
                                     "error": f"Download failed: {str(dl_err)}",
-                                    "web_link": f.get('webViewLink'),
-                                    "file_bytes": None
+                                    "file_bytes": None,
+                                    "skip_reason": skip_reason,
                                 }
 
         self.last_crawl_metadata["completed"] = True

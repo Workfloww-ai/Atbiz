@@ -357,7 +357,8 @@ export default function ResumeDeskDashboard() {
     location: 120,
     email: 200,
     status: 195,
-    comments: 110,
+    comments: 145,
+    added: 125,
   });
 
   const startSidebarResize = (e: React.MouseEvent) => {
@@ -476,6 +477,22 @@ export default function ResumeDeskDashboard() {
   const [showDuplicateAuditModal, setShowDuplicateAuditModal] = useState(false);
   const [duplicateAuditEvents, setDuplicateAuditEvents] = useState<DuplicateAuditEvent[]>([]);
   const [loadingDuplicateAudit, setLoadingDuplicateAudit] = useState(false);
+  const [showSyncedFilesModal, setShowSyncedFilesModal] = useState(false);
+  const [loadingSyncedFiles, setLoadingSyncedFiles] = useState(false);
+  const [syncedFiles, setSyncedFiles] = useState<{
+    id: string;
+    candidate_id?: string | null;
+    candidate_name: string;
+    phone?: string | null;
+    email?: string | null;
+    file_name?: string | null;
+    folder_path?: string | null;
+    role_name?: string | null;
+    client_name?: string | null;
+    site_name?: string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+  }[]>([]);
   const [duplicateTypeFilter, setDuplicateTypeFilter] = useState<string>("all");
   const [statusHistory, setStatusHistory] = useState<StatusHistoryEntry[]>([]);
   const [loadingStatusHistory, setLoadingStatusHistory] = useState(false);
@@ -2039,6 +2056,11 @@ export default function ResumeDeskDashboard() {
                                         )}
                                       </div>
                                     )}
+                                    {c.created_at && (
+                                      <div className="text-[10px] text-slate-400 pt-0.5">
+                                        Added {new Date(c.created_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+                                      </div>
+                                    )}
                                   </div>
 
                                   {/* Card Footer: View Resume, Notes & Quick Move */}
@@ -2224,7 +2246,29 @@ export default function ResumeDeskDashboard() {
                       : "Not synced yet"}
                   </span>
                   <span className="text-slate-300">•</span>
-                  <span className="inline-flex items-center gap-1 text-slate-800 font-medium bg-slate-100 px-2 py-0.5 rounded-full border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setShowSyncedFilesModal(true);
+                      setLoadingSyncedFiles(true);
+                      try {
+                        const headers: Record<string, string> = {};
+                        if (session?.access_token) headers["Authorization"] = `Bearer ${session.access_token}`;
+                        if (isDeveloper && profile?.tenant_id) headers["X-Tenant-Id"] = profile.tenant_id;
+                        const res = await fetch(`${API_BASE}/api/ingest/synced-files?limit=200`, { headers });
+                        if (res.ok) {
+                          const data = await res.json();
+                          setSyncedFiles(data.files || []);
+                        }
+                      } catch (e) {
+                        console.error("Failed to fetch synced files", e);
+                      } finally {
+                        setLoadingSyncedFiles(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-slate-800 font-medium bg-slate-100 hover:bg-blue-50 hover:border-blue-200 px-2 py-0.5 rounded-full border border-slate-200 transition-colors cursor-pointer"
+                    title="Click to see who was synced and when"
+                  >
                     <span className="w-1.5 h-1.5 rounded-full bg-blue-500" />
                     <span className="font-semibold text-slate-900">
                       {syncStatus?.total_scanned ?? syncStatus?.last_synced_resumes_count ?? 0}
@@ -2233,7 +2277,7 @@ export default function ResumeDeskDashboard() {
                     <span className="text-slate-400 font-normal">
                       ({syncStatus?.total_candidates ?? 0} unique)
                     </span>
-                  </span>
+                  </button>
                   <button
                     type="button"
                     onClick={async () => {
@@ -2314,6 +2358,7 @@ export default function ResumeDeskDashboard() {
                       <col style={{ width: `${colWidths.email}px` }} />
                       <col style={{ width: `${colWidths.status}px` }} />
                       <col style={{ width: `${colWidths.comments}px` }} />
+                      <col style={{ width: `${colWidths.added}px` }} />
                     </colgroup>
                     <thead className="bg-[#f8fafc] border-b border-slate-200 text-slate-600 font-medium">
                       <tr>
@@ -2517,20 +2562,44 @@ export default function ResumeDeskDashboard() {
                             className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
                           />
                         </th>
+
+                        {/* Added Header (Sortable) */}
+                        <th
+                          onClick={() => handleSort("created_at")}
+                          className="relative py-2.5 px-3 font-medium text-right cursor-pointer hover:bg-slate-100/80 transition-colors select-none group whitespace-nowrap"
+                          title="Click to sort by Added date & time"
+                        >
+                          <div className="flex items-center justify-end gap-1.5 overflow-hidden">
+                            <span className={`truncate ${sortBy === "created_at" ? "text-slate-900 font-semibold" : ""}`}>Added</span>
+                            <span className="text-[10px] shrink-0">
+                              {sortBy === "created_at" ? (
+                                sortOrder === "asc" ? <span className="text-rose-600 font-bold">▲</span> : <span className="text-rose-600 font-bold">▼</span>
+                              ) : (
+                                <span className="text-slate-300 group-hover:text-slate-500">⇅</span>
+                              )}
+                            </span>
+                          </div>
+                          <div
+                            onMouseDown={(e) => startColResize("added", e)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Drag to resize column"
+                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-rose-400 active:bg-rose-500 z-10"
+                          />
+                        </th>
                       </tr>
                     </thead>
 
                     <tbody className="divide-y divide-slate-100 text-slate-700">
                       {loading ? (
                         <tr>
-                          <td colSpan={7} className="py-12 text-center text-slate-400">
+                          <td colSpan={8} className="py-12 text-center text-slate-400">
                             <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-rose-400" />
                             Loading resumes...
                           </td>
                         </tr>
                       ) : candidates.length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="py-12 text-center text-slate-400">
+                          <td colSpan={8} className="py-12 text-center text-slate-400">
                             No resumes found matching the selected filters.
                           </td>
                         </tr>
@@ -2809,6 +2878,29 @@ export default function ResumeDeskDashboard() {
                                     <span>Edit</span>
                                   </button>
                                 </div>
+                              </td>
+
+                              {/* Added Date & Time */}
+                              <td
+                                className="py-2 px-3 text-right whitespace-nowrap text-[11px] tabular-nums"
+                                title={c.created_at ? new Date(c.created_at).toLocaleString() : ""}
+                              >
+                                {c.created_at ? (() => {
+                                  const d = new Date(c.created_at);
+                                  const isToday = d.toDateString() === new Date().toDateString();
+                                  const timeStr = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+                                  return isToday ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+                                      Today, {timeStr}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">
+                                      {d.toLocaleDateString(undefined, { day: "numeric", month: "short" })}, {timeStr}
+                                    </span>
+                                  );
+                                })() : (
+                                  <span className="text-slate-300">—</span>
+                                )}
                               </td>
                             </tr>
                           );
@@ -4102,6 +4194,91 @@ export default function ResumeDeskDashboard() {
         onDownloadPdf={handleDownloadReportPdf}
         downloadingPdf={downloadingReportPdf}
       />
+
+      {/* Synced Resumes Log Modal */}
+      {showSyncedFilesModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[85vh] flex flex-col">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-blue-500" />
+                  <span>Synced Resumes Log</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Showing which candidates &amp; files were synced and when ({syncedFiles.length} loaded).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSyncedFilesModal(false)}
+                className="text-slate-400 hover:text-slate-700 text-sm font-semibold px-2 py-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="overflow-y-auto flex-1 p-4">
+              {loadingSyncedFiles ? (
+                <div className="py-12 text-center text-xs text-slate-400">
+                  <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-blue-500" />
+                  Loading synced resumes...
+                </div>
+              ) : syncedFiles.length === 0 ? (
+                <div className="py-12 text-center text-xs text-slate-400">
+                  No synced resumes recorded yet.
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th className="py-2 px-3 font-semibold">Candidate</th>
+                      <th className="py-2 px-3 font-semibold">File &amp; Folder</th>
+                      <th className="py-2 px-3 font-semibold">Client / Site / Role</th>
+                      <th className="py-2 px-3 font-semibold text-right">Synced At</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {syncedFiles.map((f) => {
+                      const ts = f.updated_at || f.created_at;
+                      return (
+                        <tr key={f.id} className="hover:bg-slate-50/80">
+                          <td className="py-2 px-3">
+                            <div className="font-semibold text-slate-900">{f.candidate_name}</div>
+                            <div className="text-[11px] text-slate-400">
+                              {f.phone || f.email || "—"}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3">
+                            <div className="font-medium text-slate-800 truncate max-w-[240px]" title={f.file_name || ""}>
+                              {f.file_name || "—"}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate max-w-[240px]" title={f.folder_path || ""}>
+                              {f.folder_path || "—"}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3 text-[11px] text-slate-600">
+                            {[f.client_name, f.site_name, f.role_name].filter(Boolean).join(" • ") || "—"}
+                          </td>
+                          <td className="py-2 px-3 text-right whitespace-nowrap tabular-nums text-[11px]">
+                            {ts ? (
+                              <span className="text-slate-700">
+                                {new Date(ts).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+                              </span>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Global Duplicate Audit Modal */}
       {showDuplicateAuditModal && (
