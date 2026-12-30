@@ -151,15 +151,6 @@ def home():
     }
 
 
-
-
-
-@app.post("/")
-async def root_post_fallback(request: Request, background_tasks: BackgroundTasks):
-    """Fallback handler in case external webhook callback is configured without path suffix"""
-    from app.routers.whatsapp import handle_whatsapp_message
-    return await handle_whatsapp_message(request, background_tasks)
-
 @app.get("/health")
 def health():
     return {"status": "healthy"}
