@@ -9,6 +9,7 @@ import TeamManagementModal from "@/src/components/TeamManagementModal";
 import AiScreeningModal from "@/src/components/AiScreeningModal";
 import ScreeningReportModal, { ScreeningReportData } from "@/src/components/ScreeningReportModal";
 import AppHeader from "@/src/components/AppHeader";
+import ConfirmDialog from "@/src/components/ConfirmDialog";
 import {
   Search,
   RefreshCw,
@@ -510,6 +511,12 @@ export default function ResumeDeskDashboard() {
   });
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [noticeDialog, setNoticeDialog] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    variant: "warning" | "danger" | "primary";
+  }>({ open: false, title: "", message: "", variant: "warning" });
   const [aiScreeningCandidates, setAiScreeningCandidates] = useState<Candidate[] | null>(null);
   const [screeningReport, setScreeningReport] = useState<any | null>(null);
   const [screeningReportLoading, setScreeningReportLoading] = useState(false);
@@ -854,12 +861,20 @@ export default function ResumeDeskDashboard() {
       setActiveCandidate((prev) => (prev ? patchLocal(prev) : null));
       const dups = data?.duplicate_email_candidates || [];
       if (dups.length > 0) {
-        alert(
-          `Email saved, but ${dups.length} existing candidate(s) already have ${emailToConfirm} (${dups.map((d: any) => d.name || d.id).join(", ")}). Not merged automatically.`
-        );
+        setNoticeDialog({
+          open: true,
+          title: "Duplicate Email Detected",
+          message: `Email saved, but ${dups.length} existing candidate(s) already have ${emailToConfirm} (${dups.map((d: any) => d.name || d.id).join(", ")}).\n\nRecords were not merged automatically.`,
+          variant: "warning",
+        });
       }
     } catch (err: any) {
-      alert(err?.message || "Failed to confirm email");
+      setNoticeDialog({
+        open: true,
+        title: "Failed to Confirm Email",
+        message: err?.message || "Failed to confirm email.",
+        variant: "danger",
+      });
     }
   };
 
@@ -927,9 +942,12 @@ export default function ResumeDeskDashboard() {
       setEditingCandidate(null);
       const dups = data?.duplicate_email_candidates || [];
       if (dups.length > 0) {
-        alert(
-          `Saved, but ${dups.length} existing candidate(s) already use this email (${dups.map((d: any) => d.name || d.id).join(", ")}). Not merged automatically.`
-        );
+        setNoticeDialog({
+          open: true,
+          title: "Duplicate Email Detected",
+          message: `Saved, but ${dups.length} existing candidate(s) already use this email (${dups.map((d: any) => d.name || d.id).join(", ")}).\n\nRecords were not merged automatically.`,
+          variant: "warning",
+        });
       }
     } catch (err: any) {
       setEditError(err?.message || "Failed to update candidate");
@@ -4407,6 +4425,17 @@ export default function ResumeDeskDashboard() {
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={noticeDialog.open}
+        title={noticeDialog.title}
+        message={noticeDialog.message}
+        confirmLabel="OK"
+        variant={noticeDialog.variant}
+        alertOnly
+        onConfirm={() => setNoticeDialog((prev) => ({ ...prev, open: false }))}
+        onCancel={() => setNoticeDialog((prev) => ({ ...prev, open: false }))}
+      />
     </div>
   );
 }
