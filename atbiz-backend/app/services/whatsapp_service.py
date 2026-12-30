@@ -681,12 +681,15 @@ class WhatsAppService:
             return result
         except Exception as exc:
             err_name = type(exc).__name__
+            http_status = getattr(getattr(exc, "resp", None), "status", None)
+            err_reason = getattr(exc, "reason", None)
+            err_detail = f"{err_name}({http_status}:{err_reason})" if http_status else err_name
             next_status = "dead_letter" if attempts >= max_attempts else "failed"
             backoff_seconds = min(300, 15 * (2 ** (attempts - 1)))
             next_retry = (datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)).isoformat()
             supabase.table("whatsapp_inbound_jobs").update({
                 "status": next_status,
-                "last_error": err_name,
+                "last_error": err_detail[:200],
                 "next_retry_at": next_retry,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }).eq("id", job_id).execute()
@@ -697,9 +700,9 @@ class WhatsAppService:
                 job_id=job_id,
                 tenant_id=job["tenant_id"],
                 attempt=attempts,
-                error=err_name,
+                error=err_detail,
             )
-            return {"status": next_status, "error": err_name}
+            return {"status": next_status, "error": err_detail}
 
     def process_incoming_event(self, event_data: Dict[str, Any], raw_body: bytes = b"") -> Dict[str, Any]:
         """Enqueue and immediately process incoming WhatsApp webhook event."""
