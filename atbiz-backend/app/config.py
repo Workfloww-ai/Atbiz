@@ -14,6 +14,7 @@ class Settings:
     
     SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY", "")
     SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")
+    TENANT_SETTINGS_ENCRYPTION_KEY = os.getenv("TENANT_SETTINGS_ENCRYPTION_KEY", "")
     AUTH_CACHE_TTL_SECONDS = int(os.getenv("AUTH_CACHE_TTL_SECONDS", "45"))
 
     # Default Organization Tenant (from Phase 1 seed data)

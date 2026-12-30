@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/src/context/AuthContext";
 import AppHeader from "@/src/components/AppHeader";
+import ConfirmDialog from "@/src/components/ConfirmDialog";
 import OfferEmailSettingsModal from "@/src/components/OfferEmailSettingsModal";
 import {
   AlertCircle,
@@ -570,6 +571,20 @@ export default function OffersPage() {
 
   // Feedback Notice
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void> | void;
+  }>({
+    open: false,
+    title: "",
+    message: "",
+    confirmLabel: "Delete",
+    onConfirm: () => {},
+  });
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
   // Create Offer Modal
@@ -1186,10 +1201,7 @@ export default function OffersPage() {
     }
   };
 
-  const handleDeleteOffer = async (offer: OfferRecord) => {
-    if (!confirm(`Delete offer letter for "${offer.candidate_name}" (${offer.designation})? This cannot be undone.`)) {
-      return;
-    }
+  const executeDeleteOffer = async (offer: OfferRecord) => {
     setActionBusy(`delete-${offer.id}`);
     setBannerError(null);
     try {
@@ -1217,6 +1229,16 @@ export default function OffersPage() {
     }
   };
 
+  const handleDeleteOffer = (offer: OfferRecord) => {
+    setConfirmDialog({
+      open: true,
+      title: "Delete Offer Letter",
+      message: `Are you sure you want to delete the offer letter for "${offer.candidate_name}" (${offer.designation})?\n\nThis action cannot be undone.`,
+      confirmLabel: "Delete Offer",
+      onConfirm: () => executeDeleteOffer(offer),
+    });
+  };
+
   const toggleSelectOffer = (offerId: string) => {
     setSelectedOfferIds((prev) =>
       prev.includes(offerId) ? prev.filter((id) => id !== offerId) : [...prev, offerId]
@@ -1231,12 +1253,8 @@ export default function OffersPage() {
     }
   };
 
-  const handleBulkDeleteOffers = async () => {
+  const executeBulkDeleteOffers = async () => {
     if (selectedOfferIds.length === 0) return;
-    const count = selectedOfferIds.length;
-    if (!confirm(`Delete ${count} selected offer letter${count > 1 ? "s" : ""}? This cannot be undone.`)) {
-      return;
-    }
     setActionBusy("bulk-delete");
     setBannerError(null);
     let deletedCount = 0;
@@ -1270,6 +1288,18 @@ export default function OffersPage() {
     }
     await fetchOffers();
     setActionBusy(null);
+  };
+
+  const handleBulkDeleteOffers = () => {
+    if (selectedOfferIds.length === 0) return;
+    const count = selectedOfferIds.length;
+    setConfirmDialog({
+      open: true,
+      title: "Delete Selected Offer Letters",
+      message: `Are you sure you want to delete ${count} selected offer letter${count > 1 ? "s" : ""}?\n\nThis action cannot be undone.`,
+      confirmLabel: `Delete (${count})`,
+      onConfirm: executeBulkDeleteOffers,
+    });
   };
 
   const handleAddCopyEmail = async (type: "cc" | "bcc") => {
@@ -1767,8 +1797,7 @@ export default function OffersPage() {
     }
   };
 
-  const handleDeleteTemplate = async (tplId: string) => {
-    if (!confirm("Delete this offer template?")) return;
+  const executeDeleteTemplate = async (tplId: string) => {
     try {
       const res = await fetch(`/api/offers/templates/${tplId}`, {
         method: "DELETE",
@@ -1785,6 +1814,16 @@ export default function OffersPage() {
     } catch (err: any) {
       setBannerError(err.message || "Error deleting template.");
     }
+  };
+
+  const handleDeleteTemplate = (tplId: string) => {
+    setConfirmDialog({
+      open: true,
+      title: "Delete Offer Template",
+      message: "Are you sure you want to delete this offer template? This action cannot be undone.",
+      confirmLabel: "Delete Template",
+      onConfirm: () => executeDeleteTemplate(tplId),
+    });
   };
 
   const insertPlaceholder = (key: string) => {
@@ -3465,6 +3504,27 @@ export default function OffersPage() {
         accessToken={session?.access_token}
         defaultTenantId={profile?.tenant_id || undefined}
         onSaved={(msg) => setBannerSuccess(msg)}
+      />
+
+      <ConfirmDialog
+        open={confirmDialog.open}
+        title={confirmDialog.title}
+        message={confirmDialog.message}
+        confirmLabel={confirmDialog.confirmLabel}
+        variant="danger"
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setConfirmDialog((prev) => ({ ...prev, open: false }));
+        }}
+        onConfirm={async () => {
+          setConfirmBusy(true);
+          try {
+            await confirmDialog.onConfirm();
+          } finally {
+            setConfirmBusy(false);
+            setConfirmDialog((prev) => ({ ...prev, open: false }));
+          }
+        }}
       />
     </div>
   );

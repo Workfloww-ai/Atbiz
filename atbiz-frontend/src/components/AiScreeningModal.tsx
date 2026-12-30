@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import ConfirmDialog from "@/src/components/ConfirmDialog";
 import {
   Mic,
   CheckCircle2,
@@ -81,6 +82,10 @@ export default function AiScreeningModal({
   const [results, setResults] = useState<ScreeningBatchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [noticeDialog, setNoticeDialog] = useState<{ open: boolean; message: string }>({
+    open: false,
+    message: "",
+  });
   const [isCancelled, setIsCancelled] = useState(false);
   const [forceRescreen, setForceRescreen] = useState(false);
 
@@ -167,11 +172,11 @@ export default function AiScreeningModal({
         if (onSuccess) onSuccess();
       } else {
         const errData = await res.json().catch(() => ({}));
-        alert(errData.detail || "Failed to cancel cohort.");
+        setNoticeDialog({ open: true, message: errData.detail || "Failed to cancel cohort." });
       }
     } catch (err: any) {
       console.error("Cancel cohort error:", err);
-      alert(err.message || "Failed to cancel cohort.");
+      setNoticeDialog({ open: true, message: err.message || "Failed to cancel cohort." });
     } finally {
       setCancelling(false);
     }
@@ -478,6 +483,17 @@ export default function AiScreeningModal({
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={noticeDialog.open}
+        title="Unable to Cancel Cohort"
+        message={noticeDialog.message}
+        confirmLabel="OK"
+        variant="danger"
+        alertOnly
+        onConfirm={() => setNoticeDialog({ open: false, message: "" })}
+        onCancel={() => setNoticeDialog({ open: false, message: "" })}
+      />
     </div>
   );
 }

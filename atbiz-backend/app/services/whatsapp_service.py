@@ -3,11 +3,12 @@ import re
 import time
 import base64
 import requests
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 from app.config import settings
 from app.database import get_supabase
 from app.services.gdrive_service import GoogleDriveService
 from app.services.ingestion_service import IngestionService
+from app.utils.secret_crypto import decrypt_secret
 
 GRAPH_API_URL = "https://graph.facebook.com/v21.0"
 
@@ -20,9 +21,72 @@ class WhatsAppService:
         self.tenant_id = tenant_id
         self.api_token = settings.WHATSAPP_API_TOKEN
         self.phone_number_id = settings.WHATSAPP_PHONE_NUMBER_ID
-        self.dovesoft_key = settings.DOVESOFT_API_KEY
-        self.dovesoft_waba = settings.DOVESOFT_WABA_NUMBER
+        self.dovesoft_key = None if tenant_id else settings.DOVESOFT_API_KEY
+        self.dovesoft_waba = None if tenant_id else settings.DOVESOFT_WABA_NUMBER
+        self._tenant_dovesoft_config: Optional[Dict[str, Any]] = None
+        self._tenant_dovesoft_loaded: bool = False
         self.gdrive = GoogleDriveService()
+
+    def _normalize_recipient_phone(self, phone: Optional[str]) -> str:
+        digits = self._normalize_digits(phone)
+        if len(digits) == 10:
+            return f"91{digits}"
+        return digits
+
+    def get_tenant_dovesoft_config(self) -> Optional[Dict[str, Any]]:
+        """
+        Load and decrypt per-tenant Dovesoft settings from tenants.settings.
+        Strict multi-tenancy: returns None when tenant_id has no tenant-level config
+        (no fallback to global .env credentials).
+        """
+        if not self.tenant_id:
+            if settings.DOVESOFT_API_KEY and settings.DOVESOFT_WABA_NUMBER:
+                return {
+                    "api_key": settings.DOVESOFT_API_KEY,
+                    "waba_number": self._normalize_digits(settings.DOVESOFT_WABA_NUMBER),
+                    "template_name": None,
+                    "template_language": "en",
+                    "auto_notify_on_resume_sync": False,
+                }
+            return None
+
+        if self._tenant_dovesoft_loaded:
+            return self._tenant_dovesoft_config
+
+        self._tenant_dovesoft_loaded = True
+        try:
+            supabase = get_supabase()
+            res = supabase.table("tenants").select("settings").eq("id", self.tenant_id).execute()
+            t_settings = (res.data[0].get("settings") or {}) if res.data else {}
+        except Exception as e:
+            print(f"[WhatsApp] Failed to load tenant settings for {self.tenant_id}: {type(e).__name__}")
+            self._tenant_dovesoft_config = None
+            return None
+
+        api_key = decrypt_secret(t_settings.get("dovesoft_api_key"))
+        waba_number = self._normalize_digits(
+            t_settings.get("dovesoft_waba_number") or t_settings.get("whatsapp_waba_number")
+        )
+        template_name = decrypt_secret(t_settings.get("dovesoft_screening_template_name"))
+        template_language = (
+            str(t_settings.get("dovesoft_screening_template_language") or "en").strip() or "en"
+        )
+        auto_notify = bool(t_settings.get("auto_notify_on_resume_sync", False))
+
+        if not api_key or not waba_number:
+            self._tenant_dovesoft_config = None
+            return None
+
+        self.dovesoft_key = api_key
+        self.dovesoft_waba = waba_number
+        self._tenant_dovesoft_config = {
+            "api_key": api_key,
+            "waba_number": waba_number,
+            "template_name": template_name,
+            "template_language": template_language,
+            "auto_notify_on_resume_sync": auto_notify,
+        }
+        return self._tenant_dovesoft_config
 
     def _normalize_digits(self, value: Optional[str]) -> str:
         return re.sub(r"\D", "", str(value or ""))
@@ -130,7 +194,9 @@ class WhatsAppService:
 
     def send_text_message(self, to_phone: str, message: str) -> Dict[str, Any]:
         """Send a WhatsApp text message to a sender (Meta Cloud API or Dovesoft)."""
-        clean_phone = re.sub(r'\D', '', to_phone)
+        clean_phone = self._normalize_recipient_phone(to_phone)
+        if self.tenant_id:
+            self.get_tenant_dovesoft_config()
 
         # 1. If Dovesoft is configured, send via Dovesoft REST API
         if self.dovesoft_key and self.dovesoft_waba:
@@ -179,6 +245,63 @@ class WhatsAppService:
         except Exception as e:
             print(f"[WhatsApp] Error sending message: {type(e).__name__}")
             return {"error": str(e)}
+
+    def send_template_message(
+        self,
+        to_phone: str,
+        template_name: str,
+        body_params: List[str],
+        language_code: str = "en",
+    ) -> Dict[str, Any]:
+        """
+        Send a pre-approved WhatsApp template message via per-tenant Dovesoft credentials.
+        Skips sending when the tenant has no Dovesoft credentials configured.
+        """
+        clean_phone = self._normalize_recipient_phone(to_phone)
+        if len(clean_phone) < 10:
+            return {"status": "skipped_invalid_phone"}
+
+        cfg = self.get_tenant_dovesoft_config()
+        if not cfg or not cfg.get("api_key") or not cfg.get("waba_number"):
+            return {"status": "skipped_no_tenant_config"}
+
+        tpl_name = (template_name or "").strip()
+        if not tpl_name:
+            return {"status": "skipped_no_template"}
+
+        headers = {
+            "key": cfg["api_key"],
+            "wabaNumber": cfg["waba_number"],
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "to": clean_phone,
+            "type": "template",
+            "template": {
+                "name": tpl_name,
+                "language": {"code": (language_code or "en").strip() or "en"},
+                "components": [
+                    {
+                        "type": "body",
+                        "parameters": [
+                            {"type": "text", "text": str(p or "").strip() or "-"}
+                            for p in body_params
+                        ],
+                    }
+                ],
+            },
+        }
+        try:
+            resp = requests.post(settings.DOVESOFT_SEND_URL, headers=headers, json=payload, timeout=15)
+            try:
+                body = resp.json()
+            except Exception:
+                body = {"text": resp.text}
+            if 200 <= resp.status_code < 300:
+                return {"status": "sent", "http_status": resp.status_code, "response": body}
+            return {"status": "failed", "http_status": resp.status_code, "response": body}
+        except Exception as e:
+            return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
 
     def download_dovesoft_media(self, media_id: str) -> Tuple[Optional[bytes], Optional[str]]:
         """

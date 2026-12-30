@@ -1499,14 +1499,97 @@ class IngestionService:
             }
             self.supabase.table("work_tasks").insert(task_payload).execute()
 
+        candidate_name = f"{parsed.first_name or ''} {parsed.last_name or ''}".strip() or "Candidate"
+        role_name = (file_data.get("role_name") or "").strip() or "the applied"
+        wa_notification = self._notify_candidate_resume_synced(
+            candidate_id=candidate_id,
+            application_id=application_id,
+            candidate_name=candidate_name,
+            role_name=role_name,
+            phone=parsed.phone,
+        )
+
         return {
             "status": "success",
             "candidate_id": candidate_id,
             "application_id": application_id,
-            "name": f"{parsed.first_name} {parsed.last_name or ''}".strip(),
+            "name": candidate_name,
             "client_resolved": client_id is not None,
-            "site_resolved": site_id is not None
+            "site_resolved": site_id is not None,
+            "whatsapp_notification": wa_notification,
         }
+
+    def _notify_candidate_resume_synced(
+        self,
+        candidate_id: str,
+        application_id: Optional[str],
+        candidate_name: str,
+        role_name: str,
+        phone: Optional[str],
+    ) -> Dict[str, Any]:
+        """
+        Send a per-tenant Dovesoft WhatsApp template notification when a new resume
+        is synced into the resume desk. Never raises into Drive ingestion.
+        """
+        from datetime import datetime, timezone
+        from app.services.whatsapp_service import WhatsAppService
+
+        digits = re.sub(r"\D", "", str(phone or ""))
+        if len(digits) < 10 or digits.endswith("0000000000"):
+            return {"status": "skipped_invalid_phone"}
+
+        try:
+            wa = WhatsAppService(tenant_id=self.tenant_id)
+            cfg = wa.get_tenant_dovesoft_config()
+            if not cfg or not cfg.get("auto_notify_on_resume_sync") or not cfg.get("template_name"):
+                return {"status": "skipped_unconfigured"}
+
+            log_id: Optional[str] = None
+            try:
+                log_res = self.supabase.table("whatsapp_notification_logs").insert({
+                    "tenant_id": self.tenant_id,
+                    "candidate_id": candidate_id,
+                    "application_id": application_id,
+                    "event_type": "resume_synced_screening",
+                    "recipient_phone": digits,
+                    "waba_number": cfg.get("waba_number"),
+                    "template_name": cfg.get("template_name"),
+                    "role_name": role_name,
+                    "status": "pending",
+                }).execute()
+                if log_res.data:
+                    log_id = log_res.data[0].get("id")
+            except Exception as log_err:
+                err_lower = str(log_err).lower()
+                if "duplicate" in err_lower or "unique" in err_lower or "23505" in err_lower:
+                    return {"status": "skipped_duplicate"}
+                # If migration 46 is not yet applied, proceed without blocking notification
+
+            send_res = wa.send_template_message(
+                to_phone=digits,
+                template_name=cfg["template_name"],
+                body_params=[candidate_name, role_name],
+                language_code=cfg.get("template_language") or "en",
+            )
+
+            if log_id:
+                final_status = "sent" if send_res.get("status") == "sent" else "failed"
+                patch: Dict[str, Any] = {
+                    "status": final_status,
+                    "provider_response": send_res.get("response"),
+                    "error_message": send_res.get("error"),
+                }
+                if final_status == "sent":
+                    patch["sent_at"] = datetime.now(timezone.utc).isoformat()
+                try:
+                    self.supabase.table("whatsapp_notification_logs").update(patch).eq("id", log_id).execute()
+                except Exception:
+                    pass
+
+            return send_res
+        except Exception as e:
+            logger.warning("Resume sync WhatsApp notification failed for candidate %s: %s", candidate_id, e)
+            return {"status": "failed", "error": str(e)}
 
     def reconcile_unresolved_candidates(self) -> int:
         """

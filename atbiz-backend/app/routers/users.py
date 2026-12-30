@@ -18,6 +18,7 @@ from app.dependencies.auth import (
 from app.database import get_supabase
 from app.config import settings
 from app.services.email_service import EmailService
+from app.utils.secret_crypto import decrypt_secret, encrypt_secret, mask_secret
 
 router = APIRouter(prefix="/api/users", tags=["User Management & Auth"])
 
@@ -1148,4 +1149,117 @@ def update_role_permissions(
         "message": f"Updated permissions for role '{role_row.get('name')}'.",
         "role_id": role_id,
         "permission_ids": requested_ids,
+    }
+
+
+class TenantWhatsAppSettingsUpdate(BaseModel):
+    dovesoft_api_key: Optional[str] = None
+    dovesoft_waba_number: Optional[str] = None
+    dovesoft_screening_template_name: Optional[str] = None
+    dovesoft_screening_template_language: Optional[str] = None
+    auto_notify_on_resume_sync: Optional[bool] = None
+    clear_dovesoft_api_key: bool = False
+    clear_screening_template_name: bool = False
+
+
+def _authorize_tenant_settings_access(user: AuthUser, tenant_id: str) -> str:
+    """Allow Developers for any tenant, or Tenant Super Admin / Admin for their own tenant."""
+    if user.is_developer:
+        return tenant_id
+    if not user.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin or Developer privileges required to manage tenant WhatsApp settings.",
+        )
+    if (user.tenant_id or "") != tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only manage WhatsApp settings for your own tenant.",
+        )
+    return tenant_id
+
+
+def _format_whatsapp_settings_response(tenant_id: str, tenant_settings: Dict[str, Any]) -> Dict[str, Any]:
+    raw_key = tenant_settings.get("dovesoft_api_key")
+    raw_template = tenant_settings.get("dovesoft_screening_template_name")
+    waba = "".join(ch for ch in str(tenant_settings.get("dovesoft_waba_number") or "") if ch.isdigit()) or None
+    plain_key = decrypt_secret(raw_key)
+    plain_template = decrypt_secret(raw_template)
+    return {
+        "tenant_id": tenant_id,
+        "configured": bool(plain_key and waba and plain_template),
+        "auto_notify_on_resume_sync": bool(tenant_settings.get("auto_notify_on_resume_sync", False)),
+        "dovesoft_waba_number": waba,
+        "has_dovesoft_api_key": bool(plain_key),
+        "dovesoft_api_key_masked": mask_secret(raw_key),
+        "has_screening_template_name": bool(plain_template),
+        "dovesoft_screening_template_name_masked": mask_secret(raw_template),
+        "dovesoft_screening_template_language": (
+            str(tenant_settings.get("dovesoft_screening_template_language") or "en").strip() or "en"
+        ),
+    }
+
+
+@router.get("/tenants/{tenant_id}/whatsapp-settings")
+def get_tenant_whatsapp_settings(
+    tenant_id: str,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Return masked per-tenant Dovesoft WhatsApp settings from tenants.settings."""
+    _authorize_tenant_settings_access(user, tenant_id)
+    supabase = get_supabase()
+    t_res = supabase.table("tenants").select("id, settings").eq("id", tenant_id).execute()
+    if not t_res.data:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    t_settings = t_res.data[0].get("settings") or {}
+    return {
+        "status": "success",
+        "whatsapp_settings": _format_whatsapp_settings_response(tenant_id, t_settings),
+    }
+
+
+@router.put("/tenants/{tenant_id}/whatsapp-settings")
+def update_tenant_whatsapp_settings(
+    tenant_id: str,
+    req: TenantWhatsAppSettingsUpdate,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Encrypt and store per-tenant Dovesoft API key, WABA number, and template config in tenants.settings."""
+    _authorize_tenant_settings_access(user, tenant_id)
+    supabase = get_supabase()
+    t_res = supabase.table("tenants").select("id, settings").eq("id", tenant_id).execute()
+    if not t_res.data:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+
+    new_settings = dict(t_res.data[0].get("settings") or {})
+
+    if req.clear_dovesoft_api_key:
+        new_settings.pop("dovesoft_api_key", None)
+    elif req.dovesoft_api_key is not None and req.dovesoft_api_key.strip():
+        new_settings["dovesoft_api_key"] = encrypt_secret(req.dovesoft_api_key)
+
+    if req.dovesoft_waba_number is not None:
+        cleaned_waba = "".join(ch for ch in req.dovesoft_waba_number if ch.isdigit())
+        if cleaned_waba:
+            new_settings["dovesoft_waba_number"] = cleaned_waba
+        else:
+            new_settings.pop("dovesoft_waba_number", None)
+
+    if req.clear_screening_template_name:
+        new_settings.pop("dovesoft_screening_template_name", None)
+    elif req.dovesoft_screening_template_name is not None and req.dovesoft_screening_template_name.strip():
+        new_settings["dovesoft_screening_template_name"] = encrypt_secret(req.dovesoft_screening_template_name)
+
+    if req.dovesoft_screening_template_language is not None:
+        lang = req.dovesoft_screening_template_language.strip() or "en"
+        new_settings["dovesoft_screening_template_language"] = lang
+
+    if req.auto_notify_on_resume_sync is not None:
+        new_settings["auto_notify_on_resume_sync"] = bool(req.auto_notify_on_resume_sync)
+
+    supabase.table("tenants").update({"settings": new_settings}).eq("id", tenant_id).execute()
+    return {
+        "status": "success",
+        "message": "Tenant WhatsApp settings updated.",
+        "whatsapp_settings": _format_whatsapp_settings_response(tenant_id, new_settings),
     }
