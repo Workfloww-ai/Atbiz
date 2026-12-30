@@ -411,8 +411,32 @@ class WhatsAppService:
             )
         )
         if target_url:
-            raw_bytes = safe_stream_download(target_url)
-            return raw_bytes, None
+            dl_headers = None
+            if (
+                self.dovesoft_key
+                and self.dovesoft_waba
+                and "dovesoft.io" in target_url.lower()
+            ):
+                dl_headers = {
+                    "key": self.dovesoft_key,
+                    "wabaNumber": self.dovesoft_waba,
+                }
+            try:
+                raw_bytes = safe_stream_download(target_url, headers=dl_headers)
+                return raw_bytes, None
+            except MediaSizeLimitError:
+                raise
+            except MediaSecurityError as exc:
+                # If direct URL returned HTTP 401/403 but Dovesoft mediaId is present, fall back to Dovesoft API
+                can_fallback_dovesoft = (
+                    "Media download failed with HTTP" in str(exc)
+                    and media_id
+                    and not str(media_id).lower().startswith(("http://", "https://"))
+                    and self.dovesoft_key
+                    and self.dovesoft_waba
+                )
+                if not can_fallback_dovesoft:
+                    raise
 
         if self.dovesoft_key and self.dovesoft_waba:
             if not media_id:
