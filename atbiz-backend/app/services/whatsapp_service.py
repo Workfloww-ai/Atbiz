@@ -1,14 +1,26 @@
+import hashlib
 import json
+import logging
 import re
 import time
 import base64
+from datetime import datetime, timedelta, timezone
 import requests
 from typing import Dict, Any, List, Optional, Tuple
 from app.config import settings
 from app.database import get_supabase
 from app.services.gdrive_service import GoogleDriveService
 from app.services.ingestion_service import IngestionService
+from app.services.whatsapp_resume_flow import WhatsAppResumeWorkflow
 from app.utils.secret_crypto import decrypt_secret
+from app.utils.structured_logging import log_event
+from app.utils.whatsapp_media_security import (
+    MediaSecurityError,
+    MediaSizeLimitError,
+    safe_stream_download,
+)
+
+logger = logging.getLogger(__name__)
 
 GRAPH_API_URL = "https://graph.facebook.com/v21.0"
 
@@ -121,8 +133,11 @@ class WhatsAppService:
 
         return phone_number_id, waba_number
 
-    def _resolve_tenant_for_event(self, event_data: Dict[str, Any]) -> str:
-        """Map incoming WhatsApp WABA number or phone_number_id to its tenant_id."""
+    def _resolve_tenant_for_event(self, event_data: Dict[str, Any]) -> Optional[str]:
+        """
+        Map incoming WhatsApp WABA number or phone_number_id to its tenant_id.
+        Never falls back to DEFAULT_TENANT_ID for unmatched numbers.
+        """
         if self.tenant_id:
             return self.tenant_id
 
@@ -164,9 +179,9 @@ class WhatsAppService:
                     if waba_number and cfg_waba and waba_number == cfg_waba:
                         return t_id
             except Exception as e:
-                print(f"[WhatsApp] Tenant routing lookup warning: {type(e).__name__}")
+                log_event(logger, logging.WARNING, "wa_tenant_routing_lookup_failed", error=type(e).__name__)
 
-        return settings.DEFAULT_TENANT_ID
+        return None
 
     def _is_duplicate_and_mark(self, msg_id: str, tenant_id: str) -> bool:
         """Atomically record msg_id in Postgres; returns True if already processed."""
@@ -377,25 +392,31 @@ class WhatsAppService:
 
         return None, "Dovesoft download retries exhausted"
 
-    def download_media_bytes(self, media_id: str, direct_url: Optional[str] = None) -> Tuple[Optional[bytes], Optional[str]]:
+    def download_media_bytes(self, media_id: Optional[str], direct_url: Optional[str] = None) -> Tuple[Optional[bytes], Optional[str]]:
         """
-        Download media bytes:
-        - If direct URL is present or media_id is an HTTP URL, download directly.
-        - Otherwise uses Dovesoft if configured, else Meta Cloud API.
+        Download media bytes using the resolved tenant's credentials:
+        - Direct URLs are validated (HTTPS, allowlisted host, public IP, redirect checks) and streamed with size cap.
+        - Otherwise uses tenant Dovesoft credentials, else Meta Cloud API.
         """
-        target_url = direct_url if (direct_url and direct_url.startswith("http")) else (media_id if (media_id and media_id.startswith("http")) else None)
+        if self.tenant_id:
+            self.get_tenant_dovesoft_config()
+
+        target_url = (
+            direct_url
+            if (direct_url and isinstance(direct_url, str) and direct_url.lower().startswith(("http://", "https://")))
+            else (
+                media_id
+                if (media_id and isinstance(media_id, str) and media_id.lower().startswith(("http://", "https://")))
+                else None
+            )
+        )
         if target_url:
-            try:
-                print("[WhatsApp] Downloading media from direct URL...")
-                res = requests.get(target_url, timeout=30)
-                if res.status_code == 200:
-                    mime_type = res.headers.get("Content-Type", "application/pdf")
-                    return res.content, mime_type
-                print(f"[WhatsApp] Direct download returned HTTP {res.status_code}")
-            except Exception as e:
-                print(f"[WhatsApp] Direct download error: {e}")
+            raw_bytes = safe_stream_download(target_url)
+            return raw_bytes, None
 
         if self.dovesoft_key and self.dovesoft_waba:
+            if not media_id:
+                return None, "Missing media ID"
             return self.download_dovesoft_media(media_id)
 
         if not self.api_token:
@@ -403,44 +424,35 @@ class WhatsAppService:
 
         headers = {"Authorization": f"Bearer {self.api_token}"}
         try:
-            # 1. Get media URL
             media_info_url = f"{GRAPH_API_URL}/{media_id}"
             res = requests.get(media_info_url, headers=headers, timeout=10)
             if res.status_code != 200:
-                return None, f"Failed to get media info: {res.text}"
+                return None, f"Failed to get media info: HTTP {res.status_code}"
 
-            download_url = res.json().get("url")
-            mime_type = res.json().get("mime_type", "application/pdf")
+            meta_json = res.json()
+            download_url = meta_json.get("url")
+            mime_type = meta_json.get("mime_type", "application/pdf")
             if not download_url:
                 return None, "No download URL returned by Meta"
 
-            # 2. Download binary bytes
-            media_res = requests.get(download_url, headers=headers, timeout=30)
-            if media_res.status_code != 200:
-                return None, f"Failed to download media bytes: {media_res.status_code}"
-
-            return media_res.content, mime_type
+            raw_bytes = safe_stream_download(download_url, headers=headers)
+            return raw_bytes, mime_type
+        except (MediaSizeLimitError, MediaSecurityError):
+            raise
         except Exception as e:
-            return None, str(e)
+            return None, type(e).__name__
 
-    def process_incoming_event(self, event_data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Processes standard incoming WhatsApp webhook payload (compatible with Dovesoft & Meta).
-        Handles forwarded documents (resumes) and text queries.
-        Saves files directly into Google Drive 'WhatsApp' folder without touching Supabase.
-        """
-        now = time.time()
-        resolved_tenant_id = self._resolve_tenant_for_event(event_data)
-        self.ingestion = IngestionService(tenant_id=resolved_tenant_id)
-
+    def extract_normalized_messages(
+        self,
+        event_data: Dict[str, Any],
+        raw_body: bytes = b"",
+    ) -> List[Dict[str, Any]]:
+        """Normalize Meta and Dovesoft webhook payloads into a uniform message list."""
         entries = event_data.get("entry") or []
-        results = []
 
-        # Case 1: Unwrapped Meta format where event_data directly contains "messages"
         if not entries and "messages" in event_data:
             entries = [{"changes": [{"value": event_data}]}]
 
-        # Case 2: Nested under "data"
         if not entries and isinstance(event_data.get("data"), dict):
             nested_data = event_data["data"]
             if "messages" in nested_data:
@@ -450,7 +462,6 @@ class WhatsAppService:
             else:
                 event_data = {**event_data, **nested_data}
 
-        # Case 3: Flat Dovesoft webhook payloads
         if not entries and any(k in event_data for k in ("mediaId", "from", "mobileNo", "media_id", "phone", "sender")):
             sender = (
                 event_data.get("from")
@@ -463,123 +474,216 @@ class WhatsAppService:
                 event_data.get("mediaId")
                 or event_data.get("media_id")
                 or (event_data.get("document") or {}).get("id")
-                or event_data.get("id")
+            )
+            doc_url = (
+                event_data.get("url")
+                or event_data.get("link")
+                or event_data.get("attachmentUrl")
+                or event_data.get("fileUrl")
+                or (event_data.get("document") or {}).get("url")
             )
             filename = (
                 event_data.get("filename")
                 or event_data.get("fileName")
                 or (event_data.get("document") or {}).get("filename")
-                or f"Resume_{sender}.pdf"
+                or "resume.pdf"
             )
+            raw_text = event_data.get("text")
+            if isinstance(raw_text, dict):
+                text_body = str(raw_text.get("body") or "")
+            else:
+                text_body = str(raw_text or "")
+
             msg_type = (
                 event_data.get("type")
-                or ("document" if (media_id or event_data.get("caption") or "pdf" in str(filename).lower()) else "text")
+                or ("document" if (media_id or doc_url or event_data.get("caption")) else "text")
             )
+            provider_msg_id = (
+                event_data.get("id")
+                or event_data.get("messageId")
+                or event_data.get("msgId")
+            )
+            if not provider_msg_id:
+                digest_src = raw_body or json.dumps(event_data, sort_keys=True, default=str).encode("utf-8")
+                provider_msg_id = f"dovesoft_{hashlib.sha256(digest_src).hexdigest()[:24]}"
+
             normalized_msg = {
-                "id": event_data.get("id") or f"dovesoft_{int(now)}_{sender}",
+                "id": str(provider_msg_id),
                 "from": str(sender),
                 "type": msg_type,
-                "document": {"id": media_id, "filename": filename} if media_id else {},
-                "text": {"body": event_data.get("text", "")} if msg_type == "text" else {}
+                "document": {
+                    "id": media_id,
+                    "url": doc_url,
+                    "filename": filename,
+                } if (media_id or doc_url or msg_type == "document") else {},
+                "text": {"body": text_body} if msg_type == "text" else {},
             }
-            entries = [{
-                "changes": [{
-                    "value": {
-                        "messages": [normalized_msg],
-                        "contacts": [{"wa_id": str(sender), "profile": {"name": event_data.get("name", "Team Member")}}]
-                    }
-                }]
-            }]
+            entries = [{"changes": [{"value": {"messages": [normalized_msg]}}]}]
 
+        normalized: List[Dict[str, Any]] = []
         for entry in entries:
             for change in entry.get("changes", []):
                 value = change.get("value", {})
-                messages = value.get("messages", [])
-                contacts = {c.get("wa_id"): c.get("profile", {}).get("name") for c in value.get("contacts", [])}
-
-                for msg in messages:
+                for msg in value.get("messages", []):
+                    msg_type = msg.get("type") or "other"
+                    event_type = msg_type if msg_type in ("document", "text") else "other"
+                    doc = msg.get("document") or {}
+                    text_obj = msg.get("text") or {}
                     msg_id = msg.get("id")
-                    # Deduplication: ignore if message ID was already processed
-                    if msg_id and self._is_duplicate_and_mark(msg_id, resolved_tenant_id):
-                        print("[WhatsApp Webhook] Skipping duplicate message.")
-                        continue
+                    if not msg_id:
+                        digest_src = raw_body or json.dumps(msg, sort_keys=True, default=str).encode("utf-8")
+                        msg_id = f"msg_{hashlib.sha256(digest_src).hexdigest()[:24]}"
 
-                    sender_wa_id = msg.get("from")
-                    sender_name = contacts.get(sender_wa_id) or "Team Member"
-                    msg_type = msg.get("type")
-                    formatted_phone = f"+{sender_wa_id}" if sender_wa_id else "+91-0000000000"
+                    normalized.append({
+                        "message_id": str(msg_id),
+                        "sender_wa_id": str(msg.get("from") or ""),
+                        "event_type": event_type,
+                        "payload": {
+                            "media_id": doc.get("id"),
+                            "direct_url": doc.get("url") or doc.get("link") or doc.get("attachmentUrl") or doc.get("fileUrl"),
+                            "filename": doc.get("filename"),
+                            "text_body": text_obj.get("body") if isinstance(text_obj, dict) else str(text_obj or ""),
+                        },
+                    })
+        return normalized
 
-                    # 1. Document / Resume uploaded (or forwarded)
-                    if msg_type == "document":
-                        doc = msg.get("document", {})
-                        media_id = doc.get("id")
-                        doc_url = doc.get("url") or doc.get("link") or doc.get("attachmentUrl") or doc.get("fileUrl")
-                        orig_filename = doc.get("filename") or f"Resume_{sender_wa_id}.pdf"
-                        clean_filename = re.sub(r'[^\w\.\-]', '_', orig_filename)
-                        safe_file_name = f"{sender_wa_id}_{clean_filename}"
+    def enqueue_inbound_jobs(
+        self,
+        event_data: Dict[str, Any],
+        raw_body: bytes = b"",
+    ) -> Dict[str, Any]:
+        """
+        Resolve tenant strictly (no DEFAULT_TENANT_ID fallback) and persist
+        incoming messages to whatsapp_inbound_jobs BEFORE returning 200.
+        """
+        resolved_tenant_id = self._resolve_tenant_for_event(event_data)
+        if not resolved_tenant_id:
+            log_event(logger, logging.WARNING, "wa_unmatched_tenant_rejected")
+            return {"status": "unmatched_tenant", "job_ids": [], "duplicates": 0}
 
-                        print("[WhatsApp] Processing incoming document...")
-                        file_bytes, mime_or_err = self.download_media_bytes(media_id, direct_url=doc_url)
-                        if not file_bytes:
-                            print(f"❌ [WhatsApp] Media download failed: {mime_or_err}")
-                            self.send_text_message(
-                                sender_wa_id,
-                                f"⚠️ Could not download {clean_filename}. Please try forwarding it again."
-                            )
-                            results.append({"status": "download_failed", "error": mime_or_err})
-                            continue
+        self.tenant_id = resolved_tenant_id
+        messages = self.extract_normalized_messages(event_data, raw_body=raw_body)
+        if not messages:
+            return {"status": "no_messages", "tenant_id": resolved_tenant_id, "job_ids": [], "duplicates": 0}
 
-                        # Save to Google Drive 'WhatsApp' folder
-                        drive_file_id = None
-                        try:
-                            whatsapp_folder_id = self.gdrive.get_whatsapp_folder_id()
-                            print(f"[WhatsApp] Uploading to Google Drive folder '{whatsapp_folder_id}'...")
-                            drive_file = self.gdrive.upload_file(
-                                folder_id=whatsapp_folder_id,
-                                file_name=safe_file_name,
-                                file_bytes=file_bytes,
-                                mime_type=mime_or_err or "application/pdf"
-                            )
-                            drive_file_id = drive_file.get("id")
-                            print(f"✅ [WhatsApp] Resume successfully saved to Drive 'WhatsApp' folder (ID: {drive_file_id})")
-                        except Exception as drive_err:
-                            print(f"❌ [WhatsApp] Failed to save to Drive: {drive_err}")
-                            results.append({"status": "drive_upload_failed", "error": str(drive_err)})
-                            continue
+        supabase = get_supabase()
+        job_ids: List[str] = []
+        duplicates = 0
 
-                        # Auto-reply confirmation to the team member who forwarded it
-                        reply_text = (
-                            f"✅ Uploaded successfully in your Drive!\n\n"
-                            f"📄 File: {clean_filename}\n"
-                            f"📁 Folder: Google Drive > WhatsApp"
-                        )
-                        self.send_text_message(sender_wa_id, reply_text)
+        for item in messages:
+            if not item["sender_wa_id"]:
+                continue
+            try:
+                ins = supabase.table("whatsapp_inbound_jobs").insert({
+                    "tenant_id": resolved_tenant_id,
+                    "message_id": item["message_id"],
+                    "sender_wa_id": item["sender_wa_id"],
+                    "event_type": item["event_type"],
+                    "payload": item["payload"],
+                    "status": "pending",
+                }).execute()
+                if ins.data and ins.data[0].get("id"):
+                    job_ids.append(ins.data[0]["id"])
+            except Exception as exc:
+                err_lower = str(exc).lower()
+                if "duplicate" in err_lower or "unique" in err_lower or "23505" in err_lower:
+                    duplicates += 1
+                    continue
+                raise
 
-                        results.append({
-                            "status": "saved_to_drive",
-                            "sender": sender_wa_id,
-                            "file_name": safe_file_name,
-                            "drive_file_id": drive_file_id,
-                            "drive_folder": "WhatsApp"
-                        })
+        return {
+            "status": "enqueued",
+            "tenant_id": resolved_tenant_id,
+            "job_ids": job_ids,
+            "duplicates": duplicates,
+        }
 
-                    # 2. Text message
-                    elif msg_type == "text":
-                        reply_text = (
-                            f"Hi {sender_name}! 👋\n\n"
-                            f"To submit a referral resume, simply **forward the PDF or Word document** here. "
-                            f"It will be automatically saved to Google Drive."
-                        )
-                        self.send_text_message(sender_wa_id, reply_text)
-                        results.append({"status": "text_reply_sent", "sender": sender_wa_id})
+    def process_inbound_job(self, job_id: str) -> Dict[str, Any]:
+        """Process a persisted whatsapp_inbound_jobs row with retry/backoff."""
+        supabase = get_supabase()
+        job_res = supabase.table("whatsapp_inbound_jobs").select("*").eq("id", job_id).limit(1).execute()
+        if not job_res.data:
+            return {"status": "job_not_found"}
 
-                    # 3. Image received
-                    elif msg_type == "image":
-                        reply_text = (
-                            f"Hi {sender_name}! We received your photo/image. "
-                            f"For best results, please send your resume in **PDF** or **Word document** format."
-                        )
-                        self.send_text_message(sender_wa_id, reply_text)
-                        results.append({"status": "image_notified", "sender": sender_wa_id})
+        job = job_res.data[0]
+        if job.get("status") == "completed":
+            return {"status": "already_completed"}
 
-        return {"processed": len(results), "results": results}
+        attempts = int(job.get("attempts") or 0) + 1
+        max_attempts = int(job.get("max_attempts") or 5)
+        now = datetime.now(timezone.utc)
+
+        supabase.table("whatsapp_inbound_jobs").update({
+            "status": "processing",
+            "attempts": attempts,
+            "locked_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+        }).eq("id", job_id).execute()
+
+        # Bind tenant context & load tenant credentials from DB
+        self.tenant_id = job["tenant_id"]
+        self.get_tenant_dovesoft_config()
+
+        workflow = WhatsAppResumeWorkflow(supabase=supabase, gdrive=self.gdrive)
+        payload = job.get("payload") or {}
+        event_type = job.get("event_type")
+
+        try:
+            if event_type == "document":
+                result = workflow.handle_document_job(
+                    tenant_id=job["tenant_id"],
+                    sender_wa_id=job["sender_wa_id"],
+                    message_id=job["message_id"],
+                    media_id=payload.get("media_id"),
+                    direct_url=payload.get("direct_url"),
+                    orig_filename=payload.get("filename"),
+                    wa_service=self,
+                )
+            elif event_type == "text":
+                result = workflow.handle_text_job(
+                    tenant_id=job["tenant_id"],
+                    sender_wa_id=job["sender_wa_id"],
+                    text_body=payload.get("text_body") or "",
+                    wa_service=self,
+                )
+            else:
+                result = {"status": "ignored_event_type"}
+
+            supabase.table("whatsapp_inbound_jobs").update({
+                "status": "completed",
+                "last_error": None,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("id", job_id).execute()
+            return result
+        except Exception as exc:
+            err_name = type(exc).__name__
+            next_status = "dead_letter" if attempts >= max_attempts else "failed"
+            backoff_seconds = min(300, 15 * (2 ** (attempts - 1)))
+            next_retry = (datetime.now(timezone.utc) + timedelta(seconds=backoff_seconds)).isoformat()
+            supabase.table("whatsapp_inbound_jobs").update({
+                "status": next_status,
+                "last_error": err_name,
+                "next_retry_at": next_retry,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("id", job_id).execute()
+            log_event(
+                logger,
+                logging.ERROR,
+                "wa_inbound_job_failed",
+                job_id=job_id,
+                tenant_id=job["tenant_id"],
+                attempt=attempts,
+                error=err_name,
+            )
+            return {"status": next_status, "error": err_name}
+
+    def process_incoming_event(self, event_data: Dict[str, Any], raw_body: bytes = b"") -> Dict[str, Any]:
+        """Enqueue and immediately process incoming WhatsApp webhook event."""
+        enq = self.enqueue_inbound_jobs(event_data, raw_body=raw_body)
+        results = [self.process_inbound_job(jid) for jid in enq.get("job_ids", [])]
+        return {
+            "status": enq.get("status"),
+            "processed": len(results),
+            "duplicates": enq.get("duplicates", 0),
+            "results": results,
+        }

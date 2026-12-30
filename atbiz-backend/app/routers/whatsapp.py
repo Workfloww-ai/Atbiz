@@ -120,8 +120,9 @@ async def handle_whatsapp_message(
         return {"status": "received", "success": True, **punch_res}
 
     wa_service = WhatsAppService()
-    # Process in background task to never block caller timeout
-    background_tasks.add_task(wa_service.process_incoming_event, body)
+    enq = wa_service.enqueue_inbound_jobs(body, raw_body=raw_body)
+    for job_id in enq.get("job_ids", []):
+        background_tasks.add_task(wa_service.process_inbound_job, job_id)
 
     return {"status": "received", "success": True}
 

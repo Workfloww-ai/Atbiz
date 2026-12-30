@@ -16,6 +16,7 @@ class SyncScheduler:
         self._task: Optional[asyncio.Task] = None
         self._analytics_task: Optional[asyncio.Task] = None
         self._attendance_task: Optional[asyncio.Task] = None
+        self._whatsapp_task: Optional[asyncio.Task] = None
         self.current_run_id: Optional[str] = None
 
     def get_status(self) -> Dict[str, Any]:
@@ -272,6 +273,23 @@ class SyncScheduler:
                 print(f"Error during scheduled attendance recompute: {e}")
             await asyncio.sleep(3600)
 
+    async def _whatsapp_recovery_loop(self):
+        from app.services.whatsapp_resume_flow import WhatsAppResumeWorkflow
+        from app.services.whatsapp_service import WhatsAppService
+
+        await asyncio.sleep(10)
+        tick = 0
+        while self.is_running:
+            try:
+                wf = WhatsAppResumeWorkflow()
+                await asyncio.to_thread(wf.recover_stuck_jobs, WhatsAppService)
+                if tick % 15 == 0:
+                    await asyncio.to_thread(wf.run_retention_sweep, WhatsAppService)
+                tick += 1
+            except Exception as e:
+                print(f"[WhatsAppRecovery] Error: {type(e).__name__}")
+            await asyncio.sleep(60)
+
     def start(self):
         self.is_running = True
         if getattr(settings, "IN_PROCESS_DRIVE_SCHEDULER_ENABLED", False):
@@ -282,6 +300,8 @@ class SyncScheduler:
         if getattr(settings, "ANALYTICS_SYNC_ENABLED", False):
             if self._analytics_task is None or self._analytics_task.done():
                 self._analytics_task = asyncio.create_task(self._analytics_loop())
+        if self._whatsapp_task is None or self._whatsapp_task.done():
+            self._whatsapp_task = asyncio.create_task(self._whatsapp_recovery_loop())
 
     def stop(self):
         self.is_running = False
@@ -291,5 +311,7 @@ class SyncScheduler:
             self._attendance_task.cancel()
         if self._analytics_task and not self._analytics_task.done():
             self._analytics_task.cancel()
+        if self._whatsapp_task and not self._whatsapp_task.done():
+            self._whatsapp_task.cancel()
 
 scheduler = SyncScheduler()

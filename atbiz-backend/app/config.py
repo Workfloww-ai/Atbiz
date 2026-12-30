@@ -41,6 +41,14 @@ class Settings:
     WHATSAPP_TENANT_MAP = os.getenv("WHATSAPP_TENANT_MAP", "")
     DOVESOFT_DOWNLOAD_URL = os.getenv("DOVESOFT_DOWNLOAD_URL", "https://api.dovesoft.io/REST/directApi/downloadAttachmentFile")
     DOVESOFT_SEND_URL = os.getenv("DOVESOFT_SEND_URL") or os.getenv("DOVESOFT_WHATSAPP_URL") or "https://api.dovesoft.io/REST/directApi/message"
+    WHATSAPP_RATE_LIMIT_PER_HOUR = int(os.getenv("WHATSAPP_RATE_LIMIT_PER_HOUR", "50"))
+    WHATSAPP_MAX_MEDIA_BYTES = int(os.getenv("WHATSAPP_MAX_MEDIA_BYTES", str(10 * 1024 * 1024)))
+    WHATSAPP_ALLOWED_MEDIA_HOSTS = os.getenv(
+        "WHATSAPP_ALLOWED_MEDIA_HOSTS",
+        "lookaside.fbsbx.com,graph.facebook.com,scontent.whatsapp.net,api.dovesoft.io,dovesoft.io",
+    )
+    WHATSAPP_SESSION_REMIND_HOURS = int(os.getenv("WHATSAPP_SESSION_REMIND_HOURS", "24"))
+    WHATSAPP_SESSION_EXPIRE_DAYS = int(os.getenv("WHATSAPP_SESSION_EXPIRE_DAYS", "7"))
 
     # Email / Resend Configuration (used for user welcome emails & Resend fallback)
     RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")

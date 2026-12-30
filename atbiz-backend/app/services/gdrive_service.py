@@ -3,6 +3,7 @@ import io
 import time
 import random
 import tempfile
+import threading
 from typing import Callable, List, Dict, Any, Generator, Optional, Tuple
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -207,12 +208,90 @@ class GoogleDriveService:
             current_parent = self.get_or_create_folder(segment, current_parent)
         return current_parent
 
-    def get_whatsapp_folder_id(self) -> str:
-        """Get or create the dedicated 'WhatsApp' folder under the root Google Drive folder."""
-        root_id = settings.GOOGLE_DRIVE_ROOT_FOLDER_ID
+    def get_whatsapp_folder_id(self, root_folder_id: Optional[str] = None) -> str:
+        """Get or create the dedicated 'WhatsApp' folder under the given root Google Drive folder."""
+        root_id = (root_folder_id or "").strip() or settings.GOOGLE_DRIVE_ROOT_FOLDER_ID
         if not root_id:
-            raise ValueError("GOOGLE_DRIVE_ROOT_FOLDER_ID is not configured in .env")
-        return self.get_or_create_folder("WhatsApp", root_id)
+            raise ValueError("GOOGLE_DRIVE_ROOT_FOLDER_ID is not configured")
+        return self.get_or_create_folder_cached("WhatsApp", root_id)
+
+    _folder_lock = threading.Lock()
+    _folder_cache: Dict[Tuple[str, str], str] = {}
+
+    def get_or_create_folder_cached(self, folder_name: str, parent_id: str) -> str:
+        """Thread-safe folder resolver to prevent duplicate folders under concurrent uploads."""
+        key = (parent_id, folder_name.strip().lower())
+        with self._folder_lock:
+            cached = self._folder_cache.get(key)
+            if cached:
+                return cached
+            folder_id = self.get_or_create_folder(folder_name, parent_id)
+            self._folder_cache[key] = folder_id
+            return folder_id
+
+    def find_file_in_folder(self, file_name: str, folder_id: str) -> Optional[Dict[str, Any]]:
+        """Check if a non-folder file with this exact name already exists in folder_id."""
+        service = self._get_service()
+        safe_name = file_name.replace("'", "\\'")
+        query = (
+            f"'{folder_id}' in parents and "
+            f"name = '{safe_name}' and "
+            f"mimeType != 'application/vnd.google-apps.folder' and "
+            f"trashed = false"
+        )
+
+        def req():
+            return service.files().list(
+                q=query,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+                spaces='drive',
+                fields='files(id, name, webViewLink)',
+                pageSize=1,
+            ).execute()
+
+        response = self.execute_with_retry(req)
+        files = response.get('files', [])
+        return files[0] if files else None
+
+    def copy_file(
+        self,
+        file_id: str,
+        target_folder_id: str,
+        new_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Server-side copy of an existing Drive file into target_folder_id with retry."""
+        service = self._get_service()
+        body: Dict[str, Any] = {"parents": [target_folder_id]}
+        if new_name:
+            body["name"] = new_name
+
+        def req():
+            return service.files().copy(
+                fileId=file_id,
+                body=body,
+                supportsAllDrives=True,
+                fields='id, name, webViewLink, parents',
+            ).execute()
+
+        return self.execute_with_retry(req)
+
+    def delete_file(self, file_id: str) -> None:
+        """Delete a file from Google Drive (ignores 404 if already removed)."""
+        service = self._get_service()
+
+        def req():
+            return service.files().delete(
+                fileId=file_id,
+                supportsAllDrives=True,
+            ).execute()
+
+        try:
+            self.execute_with_retry(req)
+        except HttpError as exc:
+            if getattr(exc, "resp", None) and exc.resp.status == 404:
+                return
+            raise
 
     def upload_file(
         self,
