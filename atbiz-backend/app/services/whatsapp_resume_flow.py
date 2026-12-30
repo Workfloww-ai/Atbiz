@@ -72,8 +72,9 @@ class WhatsAppResumeWorkflow:
 
     def authorize_sender(self, tenant_id: str, sender_wa_id: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """
-        Allow only active profiles in `tenant_id` with Resume Desk access.
-        A phone number matching 0 or >1 profiles (across any tenant) is rejected.
+        Validate sender phone number for open resume intake.
+        If a single active profile in `tenant_id` matches, attach it; otherwise
+        allow as a public applicant (profile=None) so anyone can apply.
         """
         norm_sender = _normalize_phone_last10(sender_wa_id)
         if not norm_sender or len(norm_sender) < 10:
@@ -82,6 +83,8 @@ class WhatsAppResumeWorkflow:
         res = (
             self.supabase.table("profiles")
             .select("id, tenant_id, account_tier, status, phone")
+            .eq("tenant_id", tenant_id)
+            .eq("status", "active")
             .ilike("phone", f"%{norm_sender[-4:]}%")
             .execute()
         )
@@ -91,40 +94,7 @@ class WhatsAppResumeWorkflow:
             if _normalize_phone_last10(row.get("phone")) == norm_sender
         ]
 
-        if len(matches) == 0:
-            return False, None, "unknown_sender"
-        if len(matches) > 1:
-            return False, None, "ambiguous_sender"
-
-        profile = matches[0]
-        if profile.get("tenant_id") != tenant_id:
-            return False, None, "cross_tenant_sender"
-        if profile.get("status") != "active":
-            return False, None, "inactive_sender"
-
-        tier = profile.get("account_tier")
-        if tier in ("tenant_admin", "tenant_super_admin", "developer"):
-            return True, profile, "authorized"
-
-        mod_res = (
-            self.supabase.table("user_module_assignments")
-            .select("module_ids, module_id")
-            .eq("user_id", profile["id"])
-            .execute()
-        )
-        has_resume_desk = False
-        for row in mod_res.data or []:
-            mod_ids = row.get("module_ids") or []
-            if isinstance(mod_ids, list) and "resume_desk" in mod_ids:
-                has_resume_desk = True
-                break
-            if row.get("module_id") == "resume_desk":
-                has_resume_desk = True
-                break
-
-        if not has_resume_desk:
-            return False, None, "missing_resume_desk_access"
-
+        profile = matches[0] if len(matches) == 1 else None
         return True, profile, "authorized"
 
     def check_document_rate_limit(self, tenant_id: str, sender_wa_id: str) -> bool:
@@ -311,7 +281,7 @@ class WhatsAppResumeWorkflow:
         self,
         tenant_id: str,
         sender_wa_id: str,
-        profile_id: str,
+        profile_id: Optional[str],
         staged_file_id: str,
         staged_folder_id: str,
         file_name: str,
@@ -481,13 +451,14 @@ class WhatsAppResumeWorkflow:
         )
         staged_file_id = drive_file["id"]
 
+        profile_id = profile["id"] if profile else None
         active_session = self._get_active_session(tenant_id, sender_wa_id)
         if active_session:
             try:
                 self.supabase.table("whatsapp_resume_queue").insert({
                     "tenant_id": tenant_id,
                     "sender_wa_id": sender_wa_id,
-                    "profile_id": profile["id"],
+                    "profile_id": profile_id,
                     "source_message_id": message_id,
                     "staged_drive_file_id": staged_file_id,
                     "staged_folder_id": whatsapp_folder_id,
@@ -510,7 +481,7 @@ class WhatsAppResumeWorkflow:
         return self._start_session_for_staged_file(
             tenant_id=tenant_id,
             sender_wa_id=sender_wa_id,
-            profile_id=profile["id"],
+            profile_id=profile_id,
             staged_file_id=staged_file_id,
             staged_folder_id=whatsapp_folder_id,
             file_name=clean_name,
